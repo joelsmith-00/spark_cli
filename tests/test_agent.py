@@ -1,0 +1,784 @@
+"""Tests for Stage 5 Agent Loop, Planner, Prompts, Guardrails, Safety Gate, and Run Logs."""
+
+from __future__ import annotations
+
+import asyncio
+from io import StringIO
+import json
+import os
+from pathlib import Path
+from typing import Any, Optional
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from rich.console import Console
+from typer.testing import CliRunner
+
+from spark_cli.agent.loop import RunResult, run_task
+from spark_cli.agent.prompts import SYSTEM_PROMPT, build_step_prompt
+from spark_cli.agent.runlog import list_runs, load_run
+from spark_cli.agent.safety import needs_confirmation
+from spark_cli.agent.actions import ClickAction, UploadFileAction
+from spark_cli.agent.snapshot import Snapshot, SnapshotElement, estimate_tokens
+from spark_cli.browser import BrowserSession
+from spark_cli.browser.test_page import LocalTestServer
+from spark_cli.config import SparkConfig
+from spark_cli.main import app
+from spark_cli.providers.base import BaseProvider
+from spark_cli.providers.factory import get_provider
+
+runner = CliRunner()
+
+
+class ScriptedProvider(BaseProvider):
+    """Fake deterministic LLM provider returning scripted JSON responses."""
+
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    @property
+    def name(self) -> str:
+        return "scripted"
+
+    @property
+    def supports_vision(self) -> bool:
+        return False
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        json_schema: Optional[dict[str, Any]] = None,
+    ) -> str:
+        self.calls.append({"messages": messages, "schema": json_schema, "temperature": 0.1})
+        if not self._responses:
+            return json.dumps({"action": "finish", "success": True, "result": "Auto finished"})
+        return self._responses.pop(0)
+
+    def chat_json(
+        self,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        temperature: float = 0.1,
+    ) -> str:
+        self.calls.append({"messages": messages, "schema": schema, "temperature": temperature})
+        if not self._responses:
+            return json.dumps({"action": "finish", "success": True, "result": "Auto finished"})
+        return self._responses.pop(0)
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        return [[0.1] * 8 for _ in texts]
+
+
+@pytest.fixture(scope="module")
+def test_server() -> LocalTestServer:
+    """Start local HTTP test server for agent loop tests."""
+    server = LocalTestServer()
+    server.start()
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+def test_prompt_budgets_under_limits() -> None:
+    """Verify SYSTEM_PROMPT < 400 tokens and build_step_prompt < 2500 tokens."""
+    assert estimate_tokens(SYSTEM_PROMPT) < 400
+
+    from spark_cli.agent.planner import Plan
+
+    huge_text = "word " * 3000
+    snap = Snapshot(
+        title="Big Page",
+        url="https://example.com",
+        elements=[
+            SnapshotElement(id=i, tag="button", role="button", label=f"Button {i}")
+            for i in range(1, 61)
+        ],
+        visible_text=huge_text,
+    )
+    plan = Plan(subgoals=["Step 1", "Step 2", "Step 3"])
+    prompt = build_step_prompt(
+        task="Fill out the form",
+        plan=plan,
+        snapshot=snap,
+        recent_actions=[f"{i}. click [{i}] -> ok" for i in range(1, 6)],
+        warning="Be careful",
+        hints=["Hint 1", "Hint 2", "Hint 3"],
+        done_so_far=["Fields filled: Full Name=\"Joel\""],
+        no_effect_warning="Those actions had no effect. Choose a DIFFERENT action.",
+    )
+    assert estimate_tokens(prompt) < 2500
+    assert prompt.index("CURRENT SUB-GOAL:") < prompt.index("PAGE:")
+    assert prompt.index("DONE SO FAR:") < prompt.index("PAGE:")
+    assert "Those actions had no effect. Choose a DIFFERENT action." in prompt
+
+
+def test_agent_full_form_run_and_logs(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test full successful form fill, finish guard, run logs, and secret redaction."""
+    spark_dir = tmp_path / ".spark"
+    monkeypatch.setenv("SPARK_HOME", str(spark_dir))
+
+    # Inspect /form element layout dynamically in first call or use known IDs from /form:
+    # Let's drive a provider that picks IDs from the snapshot prompt dynamically!
+    class DynamicFormProvider(ScriptedProvider):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.step = 0
+
+        def chat_json(
+            self,
+            messages: list[dict[str, Any]],
+            schema: dict[str, Any],
+            temperature: float = 0.1,
+        ) -> str:
+            self.calls.append({"messages": messages, "schema": schema, "temperature": temperature})
+            user_msg = messages[-1]["content"]
+            # Planner call
+            if "Break the browser task" in messages[0]["content"]:
+                return json.dumps({"subgoals": ["Enter name", "Agree terms", "Submit form", "Finish"]})
+            # Finish verification call
+            if "Verify if the browser task" in messages[0]["content"]:
+                return json.dumps({"done": True, "reason": "Form submitted successfully."})
+
+            # Parse IDs from ELEMENTS section
+            def _find_id(needle: str) -> int:
+                for line in user_msg.splitlines():
+                    if needle in line and line.startswith("["):
+                        return int(line.split("]", 1)[0][1:])
+                return 1
+
+            self.step += 1
+            if self.step == 1:
+                return json.dumps({
+                    "action": "type",
+                    "id": _find_id('"Full Name"'),
+                    "text": "Joel",
+                    "thought": "Enter full name Joel",
+                    "done_subgoal": 1,
+                })
+            if self.step == 2:
+                return json.dumps({
+                    "action": "click",
+                    "id": _find_id('"Subscribe to newsletter"'),
+                    "done_subgoal": 2,
+                })
+            if self.step == 3:
+                return json.dumps({
+                    "action": "click",
+                    "id": _find_id('"Submit Form"'),
+                    "done_subgoal": 3,
+                })
+            return json.dumps({
+                "action": "finish",
+                "success": True,
+                "result": "Form filled and submitted!",
+                "done_subgoal": 4,
+            })
+
+    cfg = SparkConfig(headless=True, safe_mode=True)
+    prov = DynamicFormProvider()
+    console = Console(file=StringIO(), no_color=True)
+
+    async def _run() -> RunResult:
+        return await run_task(
+            task="Fill form with name Joel and submit",
+            url=f"{test_server.base_url}/form",
+            provider=prov,
+            config=cfg,
+            ui=console,
+            headless=True,
+            yolo=True,
+            fastpath=False,
+        )
+
+    res = asyncio.run(_run())
+    assert res.success is True
+    assert res.steps == 4
+    assert "submitted" in res.result_text.lower()
+
+    # Verify run logs written
+    runs = list_runs()
+    assert len(runs) == 1
+    run_data = load_run(res.run_id)
+    assert len(run_data["steps"]) == 4
+    assert run_data["result"]["success"] is True
+    assert (Path(res.run_dir) / "step_001.jpg").exists()
+    assert (spark_dir / "dataset" / "steps.jsonl").exists()
+
+
+def test_agent_invalid_id_correction_counts_as_one_step(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify invalid-id triggers re-prompt with valid IDs and counts as one step."""
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+
+    prov = ScriptedProvider([
+        # Invalid ID 999 -> should trigger re-prompt inside step 1 (short task skips planning)
+        json.dumps({"action": "click", "id": 999}),
+        # Corrected valid ID 1
+        json.dumps({"action": "click", "id": 1}),
+        json.dumps({"action": "finish", "success": True, "result": "Clicked"}),
+        json.dumps({"done": True, "reason": "Done"}),
+    ])
+    cfg = SparkConfig(headless=True)
+    console = Console(file=StringIO(), no_color=True)
+
+    res = asyncio.run(
+        run_task(
+            task="Click the button",
+            url=test_server.base_url,
+            provider=prov,
+            config=cfg,
+            ui=console,
+            headless=True,
+            yolo=True,
+        )
+    )
+    assert res.success is True
+    assert res.steps == 2
+    # Check that the re-prompt contained the invalid ID error message
+    reprompt_msg = prov.calls[1]["messages"][-1]["content"]
+    assert "999" in reprompt_msg and "does not exist" in reprompt_msg
+
+
+def test_agent_repeat_detection_and_stuck_escalation(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify repeat detector injects hint + raises temp, and escalates to ask_user after 3 hints."""
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+
+    # Repeat scroll up at top (unchanged page & identical action) 5 times -> triggers hints & stuck escalation
+    responses = []
+    for _ in range(5):
+        responses.append(json.dumps({"action": "scroll", "direction": "up", "amount": 100}))
+    responses.append(json.dumps({"action": "finish", "success": True, "result": "Unstuck"}))
+    responses.append(json.dumps({"done": True, "reason": "Finished after user hint"}))
+
+    prov = ScriptedProvider(responses)
+    cfg = SparkConfig(headless=True, max_steps=10)
+    out_buf = StringIO()
+    console = Console(file=out_buf, no_color=True)
+
+    with patch("builtins.input", return_value="Try clicking link 1") as mock_input:
+        res = asyncio.run(
+            run_task(
+                task="Test stuck",
+                url=test_server.base_url,
+                provider=prov,
+                config=cfg,
+                ui=console,
+                headless=True,
+                yolo=True,
+            )
+        )
+
+    assert res.success is True
+    assert mock_input.called
+    # Verify temperature was raised above 0.1 after repeat hint
+    assert any(c["temperature"] > 0.1 for c in prov.calls)
+    # Verify user guidance was fed back into prompt
+    assert any("Try clicking link 1" in c["messages"][-1]["content"] for c in prov.calls)
+
+
+def test_agent_blocker_handling_on_login_page(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify detect_blocker triggers wait_for_human when navigating to login page."""
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+
+    prov = ScriptedProvider([
+        json.dumps({"action": "goto", "url": f"{test_server.base_url}/login"}),
+        json.dumps({"action": "finish", "success": True, "result": "Logged in"}),
+        json.dumps({"done": True, "reason": "Complete"}),
+    ])
+    cfg = SparkConfig(headless=True)
+    console = Console(file=StringIO(), no_color=True)
+
+    with patch("spark_cli.agent.loop.wait_for_human", new=AsyncMock()) as mock_handoff:
+        res = asyncio.run(
+            run_task(
+                task="Go to login and finish",
+                url=test_server.base_url,
+                provider=prov,
+                config=cfg,
+                ui=console,
+                headless=True,
+                yolo=True,
+            )
+        )
+
+    assert res.success is True
+    mock_handoff.assert_awaited_once()
+    assert mock_handoff.call_args.args[1] == "login"
+
+
+def test_safety_gate_refuses_delete_click(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify safety gate prompts on sensitive actions and tells model when refused."""
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+
+    # Unit check on needs_confirmation
+    snap = Snapshot(
+        elements=[
+            SnapshotElement(id=1, tag="button", role="button", label="Delete Account"),
+            SnapshotElement(id=2, tag="input", role="file", label="File"),
+        ]
+    )
+    assert needs_confirmation(ClickAction(id=1), snap)[0] is True
+    assert needs_confirmation(UploadFileAction(id=2, path="/tmp/a.txt"), snap)[0] is True
+
+    # End-to-end refusal on Submit Form
+    class RefusalProvider(ScriptedProvider):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.step = 0
+
+        def chat_json(
+            self,
+            messages: list[dict[str, Any]],
+            schema: dict[str, Any],
+            temperature: float = 0.1,
+        ) -> str:
+            self.calls.append({"messages": messages, "schema": schema, "temperature": temperature})
+            if "Break the browser task" in messages[0]["content"]:
+                return json.dumps({"subgoals": ["Submit form"]})
+            if "Verify if the browser task" in messages[0]["content"]:
+                return json.dumps({"done": True, "reason": "Handled refusal"})
+
+            user_msg = messages[-1]["content"]
+            self.step += 1
+            if self.step == 1:
+                submit_id = 1
+                for line in user_msg.splitlines():
+                    if '"Submit Form"' in line and line.startswith("["):
+                        submit_id = int(line.split("]", 1)[0][1:])
+                return json.dumps({"action": "click", "id": submit_id})
+            return json.dumps({
+                "action": "finish",
+                "success": True,
+                "result": "Stopped after user refused submit",
+            })
+
+    prov = RefusalProvider()
+    cfg = SparkConfig(headless=True, safe_mode=True)
+    console = Console(file=StringIO(), no_color=True)
+
+    with patch("spark_cli.agent.safety.typer.confirm", return_value=False) as mock_confirm:
+        res = asyncio.run(
+            run_task(
+                task="Submit the form",
+                url=f"{test_server.base_url}/form",
+                provider=prov,
+                config=cfg,
+                ui=console,
+                headless=True,
+                yolo=False,
+            )
+        )
+
+    assert res.success is True
+    assert mock_confirm.called
+    # Verify model received "the user refused this action"
+    assert any("the user refused this action" in c["messages"][-1]["content"] for c in prov.calls)
+
+
+def test_max_steps_and_dry_run_and_secret_redaction(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify max_steps limit, --dry-run touches nothing, and password typing is redacted in logs."""
+    spark_dir = tmp_path / ".spark"
+    monkeypatch.setenv("SPARK_HOME", str(spark_dir))
+
+    # 1. Dry-run touches no browser and writes no run logs
+    prov_dry = ScriptedProvider([])
+    res_dry = asyncio.run(
+        run_task(
+            task="Dry run test",
+            url=test_server.base_url,
+            provider=prov_dry,
+            config=SparkConfig(),
+            ui=Console(file=StringIO(), no_color=True),
+            dry_run=True,
+        )
+    )
+    assert res_dry.success is True
+    assert res_dry.steps == 0
+    assert list_runs() == []
+
+    # 2. Password redaction in run logs + max_steps stop
+    prov_max = ScriptedProvider([
+        json.dumps({"action": "scroll", "direction": "down", "amount": 100}),
+        json.dumps({"action": "scroll", "direction": "up", "amount": 100}),
+    ])
+    res_max = asyncio.run(
+        run_task(
+            task="Max steps test",
+            url=test_server.base_url,
+            provider=prov_max,
+            config=SparkConfig(headless=True, max_steps=2),
+            ui=Console(file=StringIO(), no_color=True),
+            headless=True,
+            yolo=True,
+            max_steps=2,
+        )
+    )
+    assert res_max.success is False
+    assert res_max.steps == 2
+    assert "Maximum steps" in res_max.result_text
+
+    # 3. Secret redaction in run logs & dataset/steps.jsonl on password input
+    prov_secret = ScriptedProvider([
+        json.dumps({"action": "type", "id": 2, "text": "SuperSecret123!"}),
+        json.dumps({"action": "finish", "success": True, "result": "Done"}),
+        json.dumps({"done": True, "reason": "Done"}),
+    ])
+    with patch("spark_cli.agent.loop.wait_for_human", new=AsyncMock()):
+        res_sec = asyncio.run(
+            run_task(
+                task="Login test",
+                url=f"{test_server.base_url}/login",
+                provider=prov_secret,
+                config=SparkConfig(headless=True),
+                ui=Console(file=StringIO(), no_color=True),
+                headless=True,
+                yolo=True,
+            )
+        )
+    assert res_sec.success is True
+
+    steps_raw = (Path(res_sec.run_dir) / "steps.jsonl").read_text(encoding="utf-8")
+    assert "SuperSecret123!" not in steps_raw
+    assert "[REDACTED]" in steps_raw
+
+    dataset_raw = (spark_dir / "dataset" / "steps.jsonl").read_text(encoding="utf-8")
+    assert "SuperSecret123!" not in dataset_raw
+
+
+@pytest.mark.live
+@pytest.mark.skipif(
+    not os.environ.get("SPARK_LIVE_TEST"),
+    reason="Set SPARK_LIVE_TEST=1 to run live local LLM browser test",
+)
+def test_live_local_model_on_local_page(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Optional live test using the real local Ollama model on a simple local page."""
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    cfg = SparkConfig(headless=True, max_steps=6)
+    prov = get_provider(cfg)
+
+    res = asyncio.run(
+        run_task(
+            task="Read the heading on this page and finish with its text.",
+            url=test_server.base_url,
+            provider=prov,
+            config=cfg,
+            ui=Console(file=StringIO(), no_color=True),
+            headless=True,
+            yolo=True,
+        )
+    )
+    assert res.steps >= 1
+
+
+def test_noop_detector_repeats_same_type_and_still_finishes(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fake provider repeats the same type 5x -> code detects no-op, marks field done, and finishes."""
+    spark_dir = tmp_path / ".spark"
+    monkeypatch.setenv("SPARK_HOME", str(spark_dir))
+
+    exec_calls: list[str] = []
+    from spark_cli.agent import loop as loop_mod
+
+    orig_execute = loop_mod.execute
+
+    async def spy_execute(action: Any, session: Any, snapshot: Any, *args: Any, **kwargs: Any) -> Any:
+        exec_calls.append(action.action)
+        return await orig_execute(action, session, snapshot, *args, **kwargs)
+
+    class RepeatingProvider(ScriptedProvider):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.turn = 0
+
+        def chat_json(
+            self,
+            messages: list[dict[str, Any]],
+            schema: dict[str, Any],
+            temperature: float = 0.1,
+            max_tokens: Optional[int] = None,
+        ) -> str:
+            self.calls.append({"messages": messages, "schema": schema, "temperature": temperature})
+            if "Verify if the browser task" in messages[0]["content"]:
+                return json.dumps({"done": True, "reason": "Completed after no-ops"})
+            user_msg = messages[-1]["content"]
+            name_id = 1
+            for line in user_msg.splitlines():
+                if '"Full Name"' in line and line.startswith("["):
+                    name_id = int(line.split("]", 1)[0][1:])
+            self.turn += 1
+            if self.turn <= 5:
+                # Deliberately try to repeat type 5 times in a row (omitting done_subgoal)
+                return json.dumps({"action": "type", "id": name_id, "text": "Joel"})
+            return json.dumps({"action": "finish", "success": True, "result": "Name typed once"})
+
+    prov = RepeatingProvider()
+    cfg = SparkConfig(headless=True, max_steps=10)
+    console = Console(file=StringIO(), no_color=True)
+
+    with (
+        patch("spark_cli.agent.loop.execute", side_effect=spy_execute),
+        patch("builtins.input", return_value="Stop typing and finish"),
+    ):
+        res = asyncio.run(
+            run_task(
+                task="Enter Joel in name",
+                url=f"{test_server.base_url}/form",
+                provider=prov,
+                config=cfg,
+                ui=console,
+                headless=True,
+                yolo=True,
+                fastpath=False,
+            )
+        )
+
+    assert res.success is True
+    # Only the very first `type` should actually execute; the remaining 4 are blocked as no-ops!
+    assert exec_calls.count("type") == 1
+    prompts_seen = [c["messages"][-1]["content"] for c in prov.calls]
+    assert any("already contains 'Joel' - this field is DONE" in p for p in prompts_seen)
+    assert any("✓filled" in p and "⚠empty" in p and "FORM STATUS:" in p for p in prompts_seen)
+    assert any("Those actions had no effect. Choose a DIFFERENT action." in p for p in prompts_seen)
+
+
+def test_fastpath_fills_form_leaves_null_empty_and_preserves_safety_gate(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fast-path fills mapped fields in 1 LLM call, leaves null fields empty, and keeps safety gate."""
+    spark_dir = tmp_path / ".spark"
+    monkeypatch.setenv("SPARK_HOME", str(spark_dir))
+
+    class FastPathProvider(ScriptedProvider):
+        def __init__(self) -> None:
+            super().__init__([])
+
+        def chat_json(
+            self,
+            messages: list[dict[str, Any]],
+            schema: dict[str, Any],
+            temperature: float = 0.1,
+            max_tokens: Optional[int] = None,
+        ) -> str:
+            self.calls.append({"messages": messages, "schema": schema, "temperature": temperature})
+            sys_msg = messages[0]["content"]
+            user_msg = messages[-1]["content"]
+            if "concrete UI outcome sub-goals" in sys_msg:
+                return json.dumps({
+                    "subgoals": ["Fields filled", "Form submitted"],
+                    "start_url": f"{test_server.base_url}/form",
+                })
+            if "Extract values from the user task" in sys_msg:
+                # Map IDs dynamically from the field lines; leave Email as null
+                mapping: dict[str, Any] = {}
+                for line in user_msg.splitlines():
+                    if 'id="' not in line:
+                        continue
+                    fid = line.split('id="', 1)[1].split('"', 1)[0]
+                    if 'label="Full Name"' in line:
+                        mapping[fid] = "Joel"
+                    elif 'label="Email"' in line:
+                        mapping[fid] = None
+                    elif 'label="Color"' in line:
+                        mapping[fid] = "Blue"
+                    elif "newsletter" in line.lower():
+                        mapping[fid] = True
+                return json.dumps(mapping)
+            if "Decide if the current sub-goal" in sys_msg:
+                return json.dumps({"done": True})
+            if "Verify if the browser task" in sys_msg:
+                return json.dumps({"done": True, "reason": "Submitted!"})
+
+            # Normal loop resumes AFTER fast-path -> check prompt markers & click Submit Form
+            assert "4 of" not in user_msg  # Email was left null, so 3 of 4 filled!
+            assert "3 of 4 fields filled" in user_msg
+            if "Submitted!" in user_msg:
+                return json.dumps({"action": "finish", "success": True, "result": "Submitted!"})
+            submit_id = 1
+            for line in user_msg.splitlines():
+                if '"Submit Form"' in line and line.startswith("["):
+                    submit_id = int(line.split("]", 1)[0][1:])
+            return json.dumps({"action": "click", "id": submit_id})
+
+    prov = FastPathProvider()
+    cfg = SparkConfig(headless=True, safe_mode=True)
+    console = Console(file=StringIO(), no_color=True)
+
+    async def _run_and_inspect() -> tuple[RunResult, dict[str, Any]]:
+        async with BrowserSession(
+            profile="fp_test",
+            headless=True,
+            channel="chromium",
+            downloads_dir=tmp_path / "dl",
+        ) as session:
+            with patch("spark_cli.agent.safety.typer.confirm", return_value=True) as mock_confirm:
+                res = await run_task(
+                    task="Fill the form with name Joel, pick blue color, tick newsletter, and submit it",
+                    url=f"{test_server.base_url}/form",
+                    session=session,
+                    provider=prov,
+                    config=cfg,
+                    ui=console,
+                    headless=True,
+                    yolo=False,
+                    fastpath=True,
+                )
+            dom_state = await session.page.evaluate(
+                """() => ({
+                    name: document.getElementById('f-name').value,
+                    email: document.getElementById('f-email').value,
+                    color: document.getElementById('f-color').value,
+                    newsletter: document.getElementById('f-newsletter').checked,
+                    status: document.getElementById('form-status').textContent,
+                })"""
+            )
+            assert mock_confirm.called is True
+            return res, dom_state
+
+    res, dom_state = asyncio.run(_run_and_inspect())
+    assert res.success is True
+    assert res.steps == 3  # 1 fast-path step + click Submit + finish
+    assert dom_state == {
+        "name": "Joel",
+        "email": "",
+        "color": "blue",
+        "newsletter": True,
+        "status": "Submitted!",
+    }
+
+
+def test_planner_limits_subgoal_verification_and_cli_flags(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify short-task plan skip, 4-goal cap, loop-owned advance, --no-fastpath, and recommend cmd."""
+    from spark_cli.agent.loop import RunResult
+    from spark_cli.agent.planner import Plan, create_plan
+
+    spark_dir = tmp_path / ".spark"
+    monkeypatch.setenv("SPARK_HOME", str(spark_dir))
+
+    # 1. Short task (<12 words) skips LLM planner call
+    class FailIfCalledProvider(ScriptedProvider):
+        def chat_json(self, *args: Any, **kwargs: Any) -> str:
+            raise AssertionError("Should not invoke LLM planner for short tasks")
+
+    short_plan = asyncio.run(
+        create_plan("Fill form with Joel", "https://example.com", FailIfCalledProvider([]))
+    )
+    assert short_plan.subgoals == ["Fill form with Joel"]
+
+    # 2. Long task caps subgoals at 4
+    long_prov = ScriptedProvider([
+        json.dumps({"subgoals": ["S1", "S2", "S3", "S4", "S5", "S6"]}),
+    ])
+    long_plan = asyncio.run(
+        create_plan(
+            "One two three four five six seven eight nine ten eleven twelve thirteen",
+            "https://example.com",
+            long_prov,
+        )
+    )
+    assert len(long_plan.subgoals) == 4
+
+    # 3. Code ignores model done_subgoal and advances via loop verify_subgoal
+    class IgnoreDoneSubgoalProvider(ScriptedProvider):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.step = 0
+
+        def chat_json(
+            self,
+            messages: list[dict[str, Any]],
+            schema: dict[str, Any],
+            temperature: float = 0.1,
+            max_tokens: Optional[int] = None,
+        ) -> str:
+            self.calls.append({"messages": messages, "schema": schema, "max_tokens": max_tokens})
+            sys_msg = messages[0]["content"]
+            if "concrete UI outcome sub-goals" in sys_msg:
+                return json.dumps({"subgoals": ["Button clicked", "Done"]})
+            if "Decide if the current sub-goal" in sys_msg:
+                return json.dumps({"done": True})
+            if "Verify if the browser task" in sys_msg:
+                return json.dumps({"done": True, "reason": "Finished"})
+            self.step += 1
+            if self.step == 1:
+                # Explicitly omit done_subgoal
+                return json.dumps({"action": "click", "id": 1})
+            return json.dumps({"action": "finish", "success": True, "result": "Clicked"})
+
+    prov_sub = IgnoreDoneSubgoalProvider()
+    res_sub = asyncio.run(
+        run_task(
+            task="Please click the main action button on this test page and finish now",
+            url=test_server.base_url,
+            provider=prov_sub,
+            config=SparkConfig(headless=True),
+            ui=Console(file=StringIO(), no_color=True),
+            headless=True,
+            yolo=True,
+            fastpath=False,
+        )
+    )
+    assert res_sub.success is True
+    # Confirm verify_subgoal saw CURRENT SUB-GOAL advance to "Done" by step 2
+    assert any("CURRENT SUB-GOAL: Done" in c["messages"][-1]["content"] for c in prov_sub.calls)
+
+    # 4. --no-fastpath forwards fastpath=False
+    fake_res = RunResult(success=True, result_text="OK", steps=1)
+    with patch("spark_cli.main.agent_run_task", new=AsyncMock(return_value=fake_res)) as mock_agent:
+        res_cli = runner.invoke(app, [test_server.base_url, "fill form", "--no-fastpath"])
+    assert res_cli.exit_code == 0
+    assert mock_agent.call_args.kwargs["fastpath"] is False
+
+    # 5. spark models recommend displays RAM and Q4 advice
+    with (
+        patch("spark_cli.main.get_recommended_model", return_value=(6.6, "qwen2.5:3b-instruct")),
+        patch("spark_cli.main.get_local_ollama_models", return_value=["qwen2.5:3b-instruct", "qwen3:4b"]),
+    ):
+        res_rec = runner.invoke(app, ["models", "recommend"])
+    assert res_rec.exit_code == 0
+    assert "6.6 GB" in res_rec.stdout
+    assert "qwen2.5:7b-instruct" in res_rec.stdout
+    assert "spark models use" in res_rec.stdout
+
+
+@pytest.mark.live
+@pytest.mark.skipif(
+    not os.environ.get("SPARK_LIVE_TEST"),
+    reason="Set SPARK_LIVE_TEST=1 to run live local LLM form test",
+)
+def test_live_ollama_form_task(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live local-model test filling /form with fast-path and submitting."""
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    cfg = SparkConfig(headless=True, max_steps=10)
+    prov = get_provider(cfg)
+    res = asyncio.run(
+        run_task(
+            task="fill the form with name Joel, email joel@example.com, pick blue, tick newsletter, and submit it",
+            url=f"{test_server.base_url}/form",
+            provider=prov,
+            config=cfg,
+            ui=Console(file=StringIO(), no_color=True),
+            headless=True,
+            yolo=True,
+        )
+    )
+    assert res.success is True

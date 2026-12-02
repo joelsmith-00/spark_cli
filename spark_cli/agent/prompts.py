@@ -1,0 +1,109 @@
+"""Compact prompt construction for small local LLM browser agents."""
+
+from __future__ import annotations
+
+from typing import Optional, Sequence
+
+from spark_cli.agent.planner import Plan
+from spark_cli.agent.snapshot import Snapshot, estimate_tokens
+
+SYSTEM_PROMPT = """You are Spark, a browser agent. Reply with ONE JSON action object per turn.
+
+RULES:
+- Use ONLY element IDs from CURRENT snapshot; never repeat `goto` on current URL.
+- Act on ELEMENTS (`type`, `select`, `click`) or call `finish` when complete. Never repeat `extract`, re-type a `✓filled` value, or re-select an already selected option.
+- Call `ask_user` ONLY for login/CAPTCHA/2FA (never ask_user after submitting—check TEXT in snapshot and call `finish`).
+- Optional: `thought` (<=20 words).
+
+EXAMPLES:
+- {"action":"type","id":1,"text":"Joel","clear":true,"submit":false}
+- {"action":"select","id":3,"option":"Blue"}
+
+ACTIONS:
+- {"action":"goto","url":"https://..."}
+- {"action":"click","id":5}
+- {"action":"type","id":2,"text":"...","clear":true,"submit":false}
+- {"action":"select","id":4,"option":"..."}
+- {"action":"press_key","key":"Enter"}
+- {"action":"scroll","direction":"down","amount":500}
+- {"action":"wait","seconds":2}
+- {"action":"go_back"}
+- {"action":"new_tab","url":"https://..."}
+- {"action":"switch_tab","index":0}
+- {"action":"extract","what":"text"}
+- {"action":"download","id":6}
+- {"action":"upload_file","id":7,"path":"/path/file"}
+- {"action":"screenshot"}
+- {"action":"ask_user","question":"..."}
+- {"action":"finish","success":true,"result":"..."}"""
+
+
+def build_step_prompt(
+    task: str,
+    plan: Plan,
+    snapshot: Snapshot,
+    recent_actions: Sequence[str] = (),
+    warning: Optional[str] = None,
+    hints: Sequence[str] = (),
+    done_so_far: Sequence[str] = (),
+    no_effect_warning: Optional[str] = None,
+    max_total_tokens: int = 2400,
+) -> str:
+    """Build a compact per-step USER prompt bounded strictly under ~2500 tokens.
+
+    Places CURRENT SUB-GOAL and DONE SO FAR at the top above the snapshot, and
+    trims action history first, then hints, then snapshot TEXT if needed.
+    """
+    max_chars = max_total_tokens * 4
+    current_goal = plan.current_subgoal() or task
+
+    def _assemble(
+        hist: Sequence[str],
+        hint_items: Sequence[str],
+        snap_prompt: str,
+    ) -> str:
+        sections: list[str] = [
+            f"CURRENT SUB-GOAL: {current_goal}",
+        ]
+        if done_so_far:
+            sections.append("DONE SO FAR:\n" + "\n".join(f"- {item}" for item in done_so_far))
+        sections.append(f"TASK: {task}")
+        sections.append(f"PLAN:\n{plan.to_prompt()}")
+        if hist:
+            sections.append("LAST ACTIONS:\n" + "\n".join(hist))
+        warnings: list[str] = []
+        if no_effect_warning:
+            warnings.append(no_effect_warning)
+        if warning:
+            warnings.append(warning)
+        if warnings:
+            sections.append("WARNING: " + " | ".join(warnings))
+        if hint_items:
+            sections.append("HINTS:\n" + "\n".join(f"- {h}" for h in hint_items))
+        sections.append(snap_prompt)
+        return "\n\n".join(sections)
+
+    hist_slice = list(recent_actions[-5:])
+    hint_slice = list(hints[:3])
+    snap_budget = 5600
+    prompt = _assemble(hist_slice, hint_slice, snapshot.to_prompt(max_prompt_chars=snap_budget))
+
+    # 1. Trim action history first
+    while estimate_tokens(prompt) > max_total_tokens and hist_slice:
+        hist_slice.pop(0)
+        prompt = _assemble(hist_slice, hint_slice, snapshot.to_prompt(max_prompt_chars=snap_budget))
+
+    # 2. Trim hints if still over budget
+    while estimate_tokens(prompt) > max_total_tokens and hint_slice:
+        hint_slice.pop()
+        prompt = _assemble(hist_slice, hint_slice, snapshot.to_prompt(max_prompt_chars=snap_budget))
+
+    # 3. Trim snapshot TEXT budget
+    while estimate_tokens(prompt) > max_total_tokens and snap_budget > 1200:
+        snap_budget = max(1200, snap_budget - 800)
+        prompt = _assemble(hist_slice, hint_slice, snapshot.to_prompt(max_prompt_chars=snap_budget))
+
+    if len(prompt) > max_chars:
+        prompt = prompt[: max_chars - 3] + "..."
+
+    return prompt

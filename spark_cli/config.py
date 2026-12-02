@@ -1,0 +1,269 @@
+"""Configuration management for Spark CLI.
+
+Handles loading, validating, and persisting user configuration stored in
+~/.spark/config.toml, as well as initializing required directory structures.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any, ClassVar
+import tomllib
+
+from pydantic import BaseModel, Field
+import tomli_w
+
+
+class SparkConfig(BaseModel):
+    """Configuration model for Spark CLI settings."""
+
+    provider: str = Field(
+        default="ollama",
+        description="LLM provider name (e.g., ollama, gemini, anthropic, openai).",
+    )
+    model: str = Field(
+        default="qwen2.5:7b-instruct",
+        description="Default model identifier to use with the provider.",
+    )
+    embed_model: str = Field(
+        default="nomic-embed-text",
+        description="Default embedding model identifier to use.",
+    )
+    ollama_host: str = Field(
+        default="http://localhost:11434",
+        description="Base URL for local Ollama server.",
+    )
+    headless: bool = Field(
+        default=False,
+        description="Whether to run the browser in headless mode by default.",
+    )
+    max_steps: int = Field(
+        default=40,
+        ge=1,
+        description="Maximum execution steps allowed per task run.",
+    )
+    safe_mode: bool = Field(
+        default=True,
+        description="Whether safe mode is enabled (requires confirmation on sensitive actions).",
+    )
+    profile: str = Field(
+        default="default",
+        description="Default browser profile name.",
+    )
+    browser_channel: str = Field(
+        default="auto",
+        description="Browser channel preference (auto, chrome, chromium).",
+    )
+    viewport: str = Field(
+        default="1280x800",
+        description="Default browser viewport dimensions (WxH).",
+    )
+    lite_mode: bool = Field(
+        default=False,
+        description="Block images, fonts, and media to reduce memory usage.",
+    )
+    downloads_dir: str = Field(
+        default="./downloads",
+        description="Directory where browser downloads are saved.",
+    )
+    screenshots_dir: str = Field(
+        default="~/.spark/screenshots",
+        description="Directory where browser screenshots are saved.",
+    )
+
+    REQUIRED_SUBDIRECTORIES: ClassVar[tuple[str, ...]] = (
+        "runs",
+        "profiles",
+        "memory",
+        "plugins",
+        "rag",
+        "screenshots",
+        "snapshots",
+        "dataset",
+    )
+
+
+def parse_viewport(viewport_str: str) -> tuple[int, int]:
+    """Parse a 'WIDTHxHEIGHT' viewport string into (width, height) integers."""
+    cleaned = viewport_str.strip().lower()
+    if "x" not in cleaned:
+        raise ValueError(
+            f"Invalid viewport '{viewport_str}'. Expected format WIDTHxHEIGHT (e.g. 1280x800)."
+        )
+    parts = cleaned.split("x", maxsplit=1)
+    try:
+        width = int(parts[0].strip())
+        height = int(parts[1].strip())
+    except ValueError as err:
+        raise ValueError(
+            f"Invalid viewport '{viewport_str}'. Expected integers WIDTHxHEIGHT (e.g. 1280x800)."
+        ) from err
+    if width < 100 or height < 100:
+        raise ValueError(
+            f"Invalid viewport '{viewport_str}'. Width and height must be >= 100."
+        )
+    return width, height
+
+
+def get_screenshots_dir(config: SparkConfig | None = None) -> Path:
+    """Resolve the screenshots output directory, honoring SPARK_HOME for the default path."""
+    cfg = config or load_config()
+    if cfg.screenshots_dir in ("", "~/.spark/screenshots"):
+        return get_spark_home() / "screenshots"
+    return Path(cfg.screenshots_dir).expanduser().resolve()
+
+
+def get_snapshots_dir() -> Path:
+    """Return the snapshots output directory under SPARK_HOME."""
+    ensure_spark_home()
+    return get_spark_home() / "snapshots"
+
+
+def get_spark_home() -> Path:
+    """Return the Spark home directory path.
+
+    Honors the SPARK_HOME environment variable if set; otherwise defaults
+    to ~/.spark in the current user's home directory.
+    """
+    env_home = os.environ.get("SPARK_HOME")
+    if env_home:
+        return Path(env_home).expanduser().resolve()
+    return (Path.home() / ".spark").expanduser().resolve()
+
+
+def get_config_path() -> Path:
+    """Return the path to config.toml in the Spark home directory."""
+    return get_spark_home() / "config.toml"
+
+
+def ensure_spark_home() -> Path:
+    """Ensure ~/.spark and its subfolders (runs, profiles, memory, plugins) exist.
+
+    If config.toml does not exist, initialize it with default values.
+    Returns the resolved Path to the Spark home directory.
+    """
+    spark_home = get_spark_home()
+    spark_home.mkdir(parents=True, exist_ok=True)
+
+    for subfolder in SparkConfig.REQUIRED_SUBDIRECTORIES:
+        (spark_home / subfolder).mkdir(parents=True, exist_ok=True)
+
+    config_path = get_config_path()
+    if not config_path.exists():
+        default_config = SparkConfig()
+        save_config(default_config)
+
+    return spark_home
+
+
+def load_config() -> SparkConfig:
+    """Load configuration from ~/.spark/config.toml.
+
+    If the configuration file or directory does not exist, they will be
+    created with default settings.
+    """
+    ensure_spark_home()
+    config_path = get_config_path()
+
+    try:
+        with open(config_path, "rb") as f:
+            data = tomllib.load(f)
+        return SparkConfig(**data)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to load configuration from {config_path}: {exc}"
+        ) from exc
+
+
+def save_config(config: SparkConfig) -> None:
+    """Save the given SparkConfig instance to ~/.spark/config.toml."""
+    spark_home = get_spark_home()
+    spark_home.mkdir(parents=True, exist_ok=True)
+    config_path = get_config_path()
+
+    data = config.model_dump()
+    toml_bytes = tomli_w.dumps(data)
+    config_path.write_text(toml_bytes, encoding="utf-8")
+
+
+def parse_and_cast_value(key: str, raw_value: str) -> Any:
+    """Parse and validate a raw string value for a given configuration key.
+
+    Args:
+        key: The configuration attribute name.
+        raw_value: The string value passed from the CLI.
+
+    Returns:
+        The cast value matching the target field type.
+
+    Raises:
+        KeyError: If key is not a recognized configuration attribute.
+        ValueError: If raw_value cannot be converted to the required type.
+    """
+    if key not in SparkConfig.model_fields:
+        valid_keys = ", ".join(sorted(SparkConfig.model_fields.keys()))
+        raise KeyError(
+            f"Unknown configuration key '{key}'. Valid keys are: {valid_keys}"
+        )
+
+    field_info = SparkConfig.model_fields[key]
+    expected_type = field_info.annotation
+
+    if expected_type is bool:
+        normalized = raw_value.strip().lower()
+        if normalized in ("true", "1", "yes", "y", "t", "on"):
+            return True
+        if normalized in ("false", "0", "no", "n", "f", "off"):
+            return False
+        raise ValueError(
+            f"Invalid boolean value '{raw_value}' for key '{key}'. "
+            "Use 'true' or 'false'."
+        )
+
+    if expected_type is int:
+        try:
+            val = int(raw_value.strip())
+            if val < 1:
+                raise ValueError(f"Key '{key}' must be an integer >= 1.")
+            return val
+        except ValueError as err:
+            if "must be an integer" in str(err):
+                raise
+            raise ValueError(
+                f"Invalid integer value '{raw_value}' for key '{key}'."
+            ) from err
+
+    cleaned = raw_value.strip()
+    if key == "browser_channel":
+        lowered = cleaned.lower()
+        if lowered not in ("auto", "chrome", "chromium"):
+            raise ValueError(
+                f"Invalid browser_channel '{raw_value}'. Use 'auto', 'chrome', or 'chromium'."
+            )
+        return lowered
+
+    if key == "viewport":
+        w, h = parse_viewport(cleaned)
+        return f"{w}x{h}"
+
+    return cleaned
+
+
+def set_config_value(key: str, raw_value: str) -> tuple[SparkConfig, Any]:
+    """Update a single configuration key with a new value and save to disk.
+
+    Args:
+        key: Configuration setting name.
+        raw_value: String representation of the new value.
+
+    Returns:
+        Tuple of (updated SparkConfig, converted typed value).
+    """
+    typed_value = parse_and_cast_value(key, raw_value)
+    current_config = load_config()
+    updated_dict = current_config.model_dump()
+    updated_dict[key] = typed_value
+    new_config = SparkConfig(**updated_dict)
+    save_config(new_config)
+    return new_config, typed_value

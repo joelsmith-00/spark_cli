@@ -1,0 +1,2070 @@
+"""Spark CLI - Autonomous Browser Agent.
+
+Stage 2: Local-first brain powered by Ollama and ChromaDB RAG.
+Works completely offline with no API keys or paid services required.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+from datetime import datetime
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+from dotenv import load_dotenv
+import httpx
+import psutil
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+from rich.progress import Progress, SpinnerColumn, TextColumn
+from rich.table import Table
+from rich.text import Text
+import typer
+from typer.core import TyperGroup
+
+from spark_cli import __version__
+from spark_cli.agent import (
+    ActionParseError,
+    ClickAction,
+    ExtractAction,
+    GoBackAction,
+    GotoAction,
+    PressKeyAction,
+    ScrollAction,
+    SelectAction,
+    SparkAction,
+    TypeAction,
+    WaitAction,
+    estimate_tokens,
+    execute,
+    parse_action,
+    run_task as agent_run_task,
+    take_snapshot,
+)
+from spark_cli.agent.runlog import list_runs, load_run
+from spark_cli.browser import (
+    BrowserSession,
+    SparkBrowserError,
+    find_system_chrome,
+)
+from spark_cli.browser.test_page import LocalTestServer
+from spark_cli.config import (
+    SparkConfig,
+    ensure_spark_home,
+    get_config_path,
+    get_screenshots_dir,
+    get_snapshots_dir,
+    get_spark_home,
+    load_config,
+    set_config_value,
+)
+from spark_cli.providers.factory import get_provider
+from spark_cli.providers.ollama import OllamaConnectionError, OllamaError
+from spark_cli.rag.loader import ingest_path
+from spark_cli.rag.retriever import retrieve
+from spark_cli.rag.store import DEFAULT_COLLECTIONS, RAGStore
+from spark_cli.ui.theme import CYAN, GREEN, PURPLE, YELLOW, create_console
+
+# Load environment variables from local .env and ~/.spark/.env
+load_dotenv()
+spark_env_file = get_spark_home() / ".env"
+if spark_env_file.exists():
+    load_dotenv(spark_env_file)
+
+console = create_console()
+
+
+def print_banner() -> None:
+    """Print the small styled SPARK CLI banner with correctly rendered markup."""
+    banner_content = Text()
+    banner_content.append("⚡ ", style="bold yellow")
+    banner_content.append("SPARK", style="bold cyan")
+    banner_content.append(" CLI ⚡", style="bold yellow")
+    banner_content.append(f"  v{__version__}", style="dim")
+    console.print(
+        Panel(
+            banner_content,
+            border_style="cyan",
+            expand=False,
+            padding=(0, 2),
+        )
+    )
+
+
+def is_url(text: str) -> bool:
+    """Determine whether a given string is a URL.
+
+    Args:
+        text: Input string to test.
+
+    Returns:
+        True if the string has a web URL scheme or domain pattern, False otherwise.
+    """
+    if not text or not isinstance(text, str):
+        return False
+
+    cleaned = text.strip()
+    if cleaned.startswith(("http://", "https://")):
+        parsed = urlparse(cleaned)
+        return bool(parsed.netloc)
+
+    if cleaned.startswith("www."):
+        return True
+
+    return False
+
+
+def parse_task_input(
+    target_or_task: str,
+    extra_args: Optional[list[str]] = None,
+) -> tuple[Optional[str], str]:
+    """Parse positional arguments into an optional URL and task description.
+
+    Args:
+        target_or_task: First positional argument (URL or task).
+        extra_args: Additional task words if URL was provided first.
+
+    Returns:
+        Tuple of (target_url, task_string).
+    """
+    if is_url(target_or_task):
+        url: Optional[str] = target_or_task
+        task: str = " ".join(extra_args) if extra_args else ""
+    else:
+        url = None
+        task_parts = [target_or_task]
+        if extra_args:
+            task_parts.extend(extra_args)
+        task = " ".join(task_parts)
+
+    return url, task
+
+
+def get_recommended_model() -> tuple[float, str]:
+    """Calculate system RAM and determine the recommended model size.
+
+    Returns:
+        Tuple of (total_ram_gb, recommended_model_name).
+    """
+    total_gb = psutil.virtual_memory().total / (1024**3)
+    if total_gb < 8.0:
+        return total_gb, "qwen2.5:3b-instruct"
+    elif total_gb <= 16.0:
+        return total_gb, "qwen2.5:7b-instruct"
+    else:
+        return total_gb, "qwen2.5:14b-instruct"
+
+
+def get_local_ollama_models(host: str = "http://localhost:11434") -> list[str]:
+    """Fetch list of model tags installed locally on Ollama.
+
+    Args:
+        host: Ollama server base URL.
+
+    Returns:
+        List of installed model tag strings.
+    """
+    try:
+        resp = httpx.get(f"{host.rstrip('/')}/api/tags", timeout=3.0)
+        if resp.status_code == 200:
+            data = resp.json()
+            return [m.get("name", "") for m in data.get("models", [])]
+    except Exception:
+        pass
+    return []
+
+
+class DefaultTyperGroup(TyperGroup):
+    """Typer/Click Group that forwards unknown commands to default task execution."""
+
+    default_cmd_name: str = "run"
+
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        """Intercept arguments to route task strings to default execution command."""
+        if not args:
+            return super().parse_args(ctx, args)
+
+        first_non_option = None
+        for arg in args:
+            if not arg.startswith("-"):
+                first_non_option = arg
+                break
+
+        if first_non_option is not None and first_non_option not in self.commands:
+            if not any(arg in ("--help", "-h") for arg in args):
+                args = [self.default_cmd_name] + list(args)
+
+        return super().parse_args(ctx, args)
+
+
+app = typer.Typer(
+    cls=DefaultTyperGroup,
+    invoke_without_command=True,
+    add_completion=False,
+    help="⚡ Spark CLI - Autonomous Browser Agent with Local-First Brain.\n\n"
+    "Usage:\n"
+    '  spark                  Launch interactive welcome & prompt\n'
+    '  spark "<task>"         Run a browser task\n'
+    '  spark <url> "<task>"   Run a browser task at URL\n'
+    "  spark [COMMAND]",
+)
+
+
+@app.callback(invoke_without_command=True)
+def main_callback(
+    ctx: typer.Context,
+    no_anim: bool = typer.Option(
+        False,
+        "--no-anim",
+        help="Skip the welcome screen intro animation.",
+    ),
+) -> None:
+    """Launch welcome screen and interactive prompt when invoked with no command."""
+    if ctx.invoked_subcommand is None:
+        from spark_cli.ui.session import run_interactive_session
+        from spark_cli.ui.welcome import show_welcome
+
+        show_welcome(no_anim=no_anim)
+        run_interactive_session()
+
+
+@app.command(name="welcome")
+def welcome_cmd(
+    no_anim: bool = typer.Option(
+        False,
+        "--no-anim",
+        help="Skip the welcome screen intro animation.",
+    ),
+) -> None:
+    """Display the Spark welcome screen."""
+    from spark_cli.ui.welcome import show_welcome
+
+    show_welcome(no_anim=no_anim)
+
+# Subcommands
+config_app = typer.Typer(
+    name="config",
+    help="Inspect and modify Spark CLI settings.",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(config_app, name="config")
+
+models_app = typer.Typer(
+    name="models",
+    help="Manage local Ollama models.",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(models_app, name="models")
+
+rag_app = typer.Typer(
+    name="rag",
+    help="Manage Spark's local knowledge base and RAG index.",
+    add_completion=False,
+)
+app.add_typer(rag_app, name="rag")
+
+profiles_app = typer.Typer(
+    name="profiles",
+    help="Inspect and manage persistent browser profiles.",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(profiles_app, name="profiles")
+
+runs_app = typer.Typer(
+    name="runs",
+    help="Inspect past agent run logs.",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(runs_app, name="runs")
+
+SITE_LOGIN_URLS: dict[str, str] = {
+    "google": "https://accounts.google.com",
+    "github": "https://github.com/login",
+    "linkedin": "https://www.linkedin.com/login",
+    "classroom": "https://classroom.google.com",
+}
+
+
+def _run_async(coro: Any) -> Any:
+    """Execute an async coroutine safely from synchronous CLI commands."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+# ============================================================================
+# Default Command: Task Execution
+# ============================================================================
+
+
+@app.command(name="run", hidden=True)
+def run_task(
+    target_or_task: str = typer.Argument(
+        ...,
+        metavar="[URL] <TASK>",
+        help="Target URL or task instruction.",
+    ),
+    extra_args: Optional[list[str]] = typer.Argument(
+        None,
+        metavar="[EXTRA_ARGS]...",
+        help="Additional task words if URL was provided first.",
+    ),
+    headless: Optional[bool] = typer.Option(
+        None,
+        "--headless/--show",
+        help="Run browser in headless or visible window mode.",
+    ),
+    provider: Optional[str] = typer.Option(
+        None,
+        "--provider",
+        help="LLM provider override (e.g. ollama, gemini, anthropic, openai).",
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        help="Model identifier override.",
+    ),
+    max_steps: Optional[int] = typer.Option(
+        None,
+        "--max-steps",
+        help="Maximum action steps allowed.",
+    ),
+    yolo: bool = typer.Option(
+        False,
+        "--yolo",
+        help="Run autonomously without step confirmations.",
+    ),
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        help="Browser profile name override.",
+    ),
+    out: Optional[str] = typer.Option(
+        None,
+        "--out",
+        help="Output directory path for execution artifacts.",
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        help="Enable detailed diagnostic logging.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Plan actions without launching or touching the browser.",
+    ),
+    no_fastpath: bool = typer.Option(
+        False,
+        "--no-fastpath",
+        help="Disable two-phase form fast-path and let the step loop handle every field.",
+    ),
+) -> None:
+    """Execute an autonomous browser task (Default Command)."""
+    cfg = load_config()
+    url, task = parse_task_input(target_or_task, extra_args)
+
+    if not task:
+        console.print(
+            "[bold red]✘ Error:[/bold red] Missing task instruction.\n"
+            "Usage: [cyan]spark \"<task>\"[/cyan] or "
+            "[cyan]spark <url> \"<task>\"[/cyan]"
+        )
+        raise typer.Exit(code=1)
+
+    print_banner()
+
+    run_cfg = cfg.model_copy(
+        update={
+            "provider": provider or cfg.provider,
+            "model": model or cfg.model,
+            "max_steps": max_steps if max_steps is not None else cfg.max_steps,
+            "profile": profile or cfg.profile,
+        }
+    )
+
+    try:
+        result = _run_async(
+            agent_run_task(
+                task=task,
+                url=url,
+                config=run_cfg,
+                ui=console,
+                headless=headless,
+                max_steps=max_steps,
+                yolo=yolo,
+                dry_run=dry_run,
+                verbose=verbose,
+                profile=profile,
+                out_dir=out,
+                fastpath=not no_fastpath,
+            )
+        )
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Aborted by user.[/yellow]")
+        raise typer.Exit(code=130)
+    except Exception as exc:
+        console.print(f"[bold red]✘ Agent Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    if not result.success:
+        raise typer.Exit(code=1)
+
+
+# ============================================================================
+# Doctor Command
+# ============================================================================
+
+
+@app.command(name="doctor")
+def doctor_cmd() -> None:
+    """Check Python version, Playwright, Chromium, Ollama, and RAG status."""
+    print_banner()
+
+    cfg = load_config()
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Spark System Health & Environment Check[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+        title_justify="center",
+    )
+    table.add_column("Component", style=f"bold {CYAN}", min_width=20)
+    table.add_column("Status", justify="center", no_wrap=True)
+    table.add_column("Details", style="dim", min_width=24)
+    table.add_column("Fix Hint", style="yellow", min_width=24)
+
+    all_core_passed = True
+
+    # 1. Python version (>= 3.11)
+    py_ver = sys.version_info
+    py_str = f"{py_ver.major}.{py_ver.minor}.{py_ver.micro}"
+    if py_ver >= (3, 11):
+        table.add_row(
+            "Python Version",
+            "[bold green]✔ Passed[/bold green]",
+            f"Python {py_str} (>= 3.11)",
+            "—",
+        )
+    else:
+        all_core_passed = False
+        table.add_row(
+            "Python Version",
+            "[bold red]✘ Failed[/bold red]",
+            f"Python {py_str} (< 3.11)",
+            "Install Python 3.11 or higher",
+        )
+
+    # 2. Playwright library
+    pw_installed = False
+    try:
+        import importlib.metadata
+        pw_ver = importlib.metadata.version("playwright")
+        table.add_row(
+            "Playwright Package",
+            "[bold green]✔ Passed[/bold green]",
+            f"Installed (v{pw_ver})",
+            "—",
+        )
+        pw_installed = True
+    except Exception:
+        all_core_passed = False
+        table.add_row(
+            "Playwright Package",
+            "[bold red]✘ Failed[/bold red]",
+            "Package not found",
+            "pip install playwright",
+        )
+
+    # 3. Chromium browser
+    if pw_installed:
+        try:
+            from playwright.sync_api import sync_playwright
+
+            with sync_playwright() as p:
+                exec_path = p.chromium.executable_path
+                if exec_path and Path(exec_path).exists():
+                    table.add_row(
+                        "Chromium Browser",
+                        "[bold green]✔ Passed[/bold green]",
+                        f"Installed ({Path(exec_path).name})",
+                        "—",
+                    )
+                else:
+                    all_core_passed = False
+                    table.add_row(
+                        "Chromium Browser",
+                        "[bold red]✘ Failed[/bold red]",
+                        "Executable not found",
+                        "playwright install chromium",
+                    )
+        except Exception as exc:
+            all_core_passed = False
+            table.add_row(
+                "Chromium Browser",
+                "[bold red]✘ Failed[/bold red]",
+                f"Check failed: {exc}",
+                "playwright install chromium",
+            )
+    else:
+        all_core_passed = False
+        table.add_row(
+            "Chromium Browser",
+            "[bold red]✘ Failed[/bold red]",
+            "Requires Playwright library",
+            "pip install playwright && playwright install chromium",
+        )
+
+    # 4. ~/.spark Directory
+    spark_home = get_spark_home()
+    if spark_home.exists() and spark_home.is_dir():
+        table.add_row(
+            "~/.spark Directory",
+            "[bold green]✔ Passed[/bold green]",
+            f"Exists ({spark_home})",
+            "—",
+        )
+    else:
+        all_core_passed = False
+        table.add_row(
+            "~/.spark Directory",
+            "[bold red]✘ Failed[/bold red]",
+            f"Missing ({spark_home})",
+            "Run 'spark config' to initialize ~/.spark",
+        )
+
+    # 4b. System Chrome detection (optional preference over bundled Chromium)
+    chrome_path = find_system_chrome()
+    if chrome_path:
+        table.add_row(
+            "System Chrome",
+            "[bold green]✔ Found[/bold green]",
+            chrome_path,
+            "—",
+        )
+    else:
+        table.add_row(
+            "System Chrome",
+            "[bold yellow]optional (using Chromium)[/bold yellow]",
+            "Google Chrome not found",
+            "Install Chrome or use bundled Chromium",
+        )
+
+    # 4c. Profiles directory writable check
+    profiles_dir = spark_home / "profiles"
+    profiles_writable = False
+    try:
+        profiles_dir.mkdir(parents=True, exist_ok=True)
+        probe = profiles_dir / ".spark_write_test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        profiles_writable = True
+    except Exception:
+        profiles_writable = False
+
+    if profiles_writable:
+        table.add_row(
+            "Profiles Folder",
+            "[bold green]✔ Writable[/bold green]",
+            str(profiles_dir),
+            "—",
+        )
+    else:
+        all_core_passed = False
+        table.add_row(
+            "Profiles Folder",
+            "[bold red]✘ Not Writable[/bold red]",
+            str(profiles_dir),
+            f"Ensure write permissions on {profiles_dir}",
+        )
+
+    # 4d. Quick headless browser launch test
+    async def _quick_launch_check() -> str:
+        async with BrowserSession(
+            profile="__doctor_check__",
+            headless=True,
+            config=cfg,
+        ) as session:
+            await session.goto("about:blank")
+            info = await session.get_page_info()
+            return str(info.get("url", "about:blank"))
+
+    doctor_profile_dir = profiles_dir / "__doctor_check__"
+    try:
+        if pw_installed:
+            _run_async(_quick_launch_check())
+            table.add_row(
+                "Headless Launch",
+                "[bold green]✔ Passed[/bold green]",
+                "Browser launched & shut down cleanly",
+                "—",
+            )
+        else:
+            all_core_passed = False
+            table.add_row(
+                "Headless Launch",
+                "[bold red]✘ Failed[/bold red]",
+                "Playwright unavailable",
+                "pip install playwright && playwright install chromium",
+            )
+    except Exception as exc:
+        all_core_passed = False
+        table.add_row(
+            "Headless Launch",
+            "[bold red]✘ Failed[/bold red]",
+            f"{exc}"[:60],
+            "Run: playwright install chromium",
+        )
+    finally:
+        if doctor_profile_dir.exists():
+            shutil.rmtree(doctor_profile_dir, ignore_errors=True)
+
+    # 5. Ollama Installed
+    ollama_path = shutil.which("ollama")
+    if ollama_path:
+        table.add_row(
+            "Ollama Installed",
+            "[bold green]✔ Passed[/bold green]",
+            f"Binary found ({Path(ollama_path).name})",
+            "—",
+        )
+    else:
+        all_core_passed = False
+        table.add_row(
+            "Ollama Installed",
+            "[bold red]✘ Failed[/bold red]",
+            "Ollama CLI not found in PATH",
+            "curl -fsSL https://ollama.com/install.sh | sh",
+        )
+
+    # 6. Ollama Server Running
+    ollama_running = False
+    local_models: list[str] = []
+    try:
+        resp = httpx.get(f"{cfg.ollama_host.rstrip('/')}/api/tags", timeout=2.0)
+        if resp.status_code == 200:
+            ollama_running = True
+            data = resp.json()
+            local_models = [m.get("name", "") for m in data.get("models", [])]
+            table.add_row(
+                "Ollama Server",
+                "[bold green]✔ Passed[/bold green]",
+                f"Running at {cfg.ollama_host}",
+                "—",
+            )
+        else:
+            all_core_passed = False
+            table.add_row(
+                "Ollama Server",
+                "[bold red]✘ Failed[/bold red]",
+                f"HTTP {resp.status_code} returned",
+                "Run: ollama serve",
+            )
+    except Exception:
+        all_core_passed = False
+        table.add_row(
+            "Ollama Server",
+            "[bold red]✘ Failed[/bold red]",
+            f"Unreachable at {cfg.ollama_host}",
+            "Run: ollama serve",
+        )
+
+    # 7. Chat Model Pulled (match exact, size-tag, or base name)
+    def _match_ollama_model(target: str, installed: list[str]) -> Optional[str]:
+        if not installed:
+            return None
+        t_lower = target.strip().lower()
+        t_size_base = t_lower.split("-", 1)[0]
+        t_family = t_lower.split(":", 1)[0]
+        for m in installed:
+            ml = m.lower()
+            if ml == t_lower or ml == f"{t_lower}:latest":
+                return m
+        for m in installed:
+            ml = m.lower()
+            if ml.split("-", 1)[0] == t_size_base:
+                return m
+        for m in installed:
+            ml = m.lower()
+            if ml.split(":", 1)[0] == t_family:
+                return m
+        return None
+
+    target_chat = cfg.model
+    matched_chat = _match_ollama_model(target_chat, local_models)
+    if matched_chat:
+        table.add_row(
+            "Chat Model",
+            "[bold green]✔ Passed[/bold green]",
+            f"Pulled ({matched_chat})",
+            "—",
+        )
+    else:
+        all_core_passed = False
+        table.add_row(
+            "Chat Model",
+            "[bold red]✘ Failed[/bold red]",
+            f"Not pulled: {target_chat}",
+            f"ollama pull {target_chat}",
+        )
+
+    # 8. Embedding Model Pulled
+    target_embed = cfg.embed_model
+    matched_embed = _match_ollama_model(target_embed, local_models)
+    if matched_embed:
+        table.add_row(
+            "Embedding Model",
+            "[bold green]✔ Passed[/bold green]",
+            f"Pulled ({matched_embed})",
+            "—",
+        )
+    else:
+        all_core_passed = False
+        table.add_row(
+            "Embedding Model",
+            "[bold red]✘ Failed[/bold red]",
+            f"Not pulled: {target_embed}",
+            f"ollama pull {target_embed}",
+        )
+
+    # 9. RAM Assessment
+    total_ram, rec_model = get_recommended_model()
+    table.add_row(
+        "System Memory (RAM)",
+        "[bold green]✔ Passed[/bold green]",
+        f"{total_ram:.1f} GB RAM detected",
+        f"Recommended model: {rec_model}",
+    )
+
+    # 10. Optional Cloud API Keys (never fail doctor!)
+    api_keys = [
+        ("GEMINI_API_KEY", "Google Gemini"),
+        ("ANTHROPIC_API_KEY", "Anthropic Claude"),
+        ("OPENAI_API_KEY", "OpenAI"),
+    ]
+
+    for env_var, label in api_keys:
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            table.add_row(
+                f"{env_var}",
+                "[bold green]✔ Set[/bold green]",
+                f"{label} configured",
+                "—",
+            )
+        else:
+            table.add_row(
+                f"{env_var}",
+                "[bold yellow]optional (cloud fallback)[/bold yellow]",
+                "Not set in environment",
+                "Optional fallback key",
+            )
+
+    console.print(table)
+
+    if not all_core_passed:
+        console.print(
+            "\n[bold red]✘ System check identified missing requirements.[/bold red] "
+            "Please apply the fix hints above."
+        )
+        raise typer.Exit(code=1)
+    else:
+        console.print(
+            "\n[bold green]✔ All local prerequisites are satisfied! Spark is ready.[/bold green]"
+        )
+
+
+# ============================================================================
+# Setup Command: Guided First-Run Setup
+# ============================================================================
+
+
+@app.command(name="setup")
+def setup_cmd() -> None:
+    """Guided first-run setup: verifies Ollama, RAM, pulls models, and runs test prompt."""
+    print_banner()
+
+    console.print("[bold cyan]🚀 Running Spark CLI Guided Setup...[/bold cyan]\n")
+
+    # 1. RAM Assessment & Recommendation
+    ram_gb, rec_model = get_recommended_model()
+    console.print(f"• System Memory Detected : [bold white]{ram_gb:.1f} GB RAM[/bold white]")
+    console.print(f"• Recommended Chat Model : [bold green]{rec_model}[/bold green]")
+    if ram_gb < 8.0:
+        console.print("  [dim]RAM < 8GB: qwen2.5:3b-instruct is optimal for smooth execution.[/dim]")
+    elif ram_gb <= 16.0:
+        console.print("  [dim]RAM 8-16GB: qwen2.5:7b-instruct balances intelligence and speed.[/dim]")
+    else:
+        console.print("  [dim]RAM > 16GB: qwen2.5:14b-instruct provides maximum reasoning power.[/dim]")
+
+    # 2. Check Ollama Binary
+    ollama_path = shutil.which("ollama")
+    if not ollama_path:
+        console.print(
+            "\n[bold red]✘ Ollama is not installed.[/bold red]\n"
+            "Install Ollama by running:\n"
+            "  [cyan]curl -fsSL https://ollama.com/install.sh | sh[/cyan]\n"
+            "Then run [cyan]spark setup[/cyan] again."
+        )
+        raise typer.Exit(code=1)
+    console.print("✔ Ollama binary found.")
+
+    # 3. Check Ollama Server
+    cfg = load_config()
+    try:
+        resp = httpx.get(f"{cfg.ollama_host.rstrip('/')}/api/tags", timeout=3.0)
+        resp.raise_for_status()
+    except Exception:
+        console.print(
+            f"\n[bold red]✘ Ollama server is not running at {cfg.ollama_host}.[/bold red]\n"
+            "Start the server in another terminal window:\n"
+            "  [cyan]ollama serve[/cyan]\n\n"
+            "Then re-run [cyan]spark setup[/cyan]."
+        )
+        raise typer.Exit(code=1)
+    console.print("✔ Ollama server is running.")
+
+    # 4. Check & Pull Embedding Model (nomic-embed-text)
+    local_models = get_local_ollama_models(cfg.ollama_host)
+    embed_target = cfg.embed_model
+    if not any(embed_target in m for m in local_models):
+        console.print(f"\n[cyan]==> Pulling required embedding model '{embed_target}'...[/cyan]")
+        subprocess.run(["ollama", "pull", embed_target], check=True)
+    else:
+        console.print(f"✔ Embedding model '{embed_target}' is ready.")
+
+    # 5. Check & Pull Chat Model
+    target_chat = rec_model
+    if not any(target_chat in m for m in local_models):
+        console.print(f"\n[cyan]==> Pulling recommended chat model '{target_chat}'...[/cyan]")
+        subprocess.run(["ollama", "pull", target_chat], check=True)
+    else:
+        console.print(f"✔ Chat model '{target_chat}' is ready.")
+
+    # Save chosen model in configuration
+    set_config_value("model", target_chat)
+    set_config_value("provider", "ollama")
+
+    # 6. Run Test Prompt
+    console.print("\n[cyan]==> Running test prompt through local brain...[/cyan]")
+    try:
+        provider = get_provider()
+        response = provider.chat([
+            {"role": "user", "content": "Respond with 'Spark local brain is online!'"}
+        ])
+        console.print(
+            Panel(
+                Text(response.strip(), style="bold green"),
+                title="[bold cyan]⚡ Test Prompt Response[/bold cyan]",
+                border_style="green",
+            )
+        )
+    except Exception as err:
+        console.print(f"[bold red]✘ Test prompt failed:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    console.print(
+        "\n[bold green]✔ Spark local brain setup completed successfully![/bold green]\n"
+        "You can now run tasks with [cyan]spark <url> \"<task>\"[/cyan] or search knowledge with [cyan]spark ask \"<question>\"[/cyan]."
+    )
+
+
+# ============================================================================
+# Models Command Group
+# ============================================================================
+
+
+@models_app.callback(invoke_without_command=True)
+def list_models_cmd(ctx: Optional[typer.Context] = None) -> None:
+    """List installed local models and indicate which is active."""
+    if ctx is not None and ctx.invoked_subcommand is not None:
+        return
+
+    print_banner()
+    cfg = load_config()
+
+    try:
+        resp = httpx.get(f"{cfg.ollama_host.rstrip('/')}/api/tags", timeout=3.0)
+        resp.raise_for_status()
+        models = resp.json().get("models", [])
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        console.print(
+            "[bold red]✘ Error:[/bold red] Ollama is not running. Run: [cyan]ollama serve[/cyan]"
+        )
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Error fetching models:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    if not models:
+        console.print(
+            "[yellow]No local models installed in Ollama yet.[/yellow]\n"
+            f"Run [cyan]spark models pull {cfg.model}[/cyan] or [cyan]spark setup[/cyan]."
+        )
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Installed Local Models[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+        title_justify="center",
+    )
+    table.add_column("Model Tag", style=f"bold {CYAN}", min_width=24)
+    table.add_column("Size", justify="center", min_width=12)
+    table.add_column("Status", justify="center", min_width=14)
+
+    for m in models:
+        name = m.get("name", "")
+        size_bytes = m.get("size", 0)
+        size_mb = size_bytes / (1024 * 1024)
+        size_str = f"{size_mb / 1024:.2f} GB" if size_mb >= 1000 else f"{size_mb:.0f} MB"
+
+        is_active = (
+            name == cfg.model
+            or name.startswith(f"{cfg.model}:")
+            or cfg.model.startswith(name)
+        )
+        status_str = "[bold green]● Active[/bold green]" if is_active else "[dim]installed[/dim]"
+        table.add_row(name, size_str, status_str)
+
+    console.print(table)
+    console.print(f"\n[dim]Active model in config: {cfg.model}[/dim]")
+
+
+@models_app.command(name="pull")
+def pull_model_cmd(name: str = typer.Argument(..., help="Model name to pull (e.g. qwen2.5:3b-instruct).")) -> None:
+    """Pull a model tag from Ollama library."""
+    print_banner()
+    console.print(f"[cyan]==> Pulling model '{name}' from Ollama...[/cyan]")
+    try:
+        subprocess.run(["ollama", "pull", name], check=True)
+        console.print(f"[bold green]✔ Model '{name}' pulled successfully.[/bold green]")
+    except FileNotFoundError:
+        console.print(
+            "[bold red]✘ Ollama CLI not found.[/bold red] Run: [cyan]curl -fsSL https://ollama.com/install.sh | sh[/cyan]"
+        )
+        raise typer.Exit(code=1)
+    except subprocess.CalledProcessError as err:
+        console.print(f"[bold red]✘ Failed to pull model '{name}':[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@models_app.command(name="use")
+def use_model_cmd(name: str = typer.Argument(..., help="Model name to set as active chat model.")) -> None:
+    """Set the active default chat model in ~/.spark/config.toml."""
+    print_banner()
+    try:
+        set_config_value("model", name)
+        console.print(f"[bold green]✔ Active chat model set to [cyan]{name}[/cyan][/bold green]")
+    except Exception as err:
+        console.print(f"[bold red]✘ Error setting model:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+def _rank_installed_chat_model(installed: list[str]) -> Optional[str]:
+    """Pick the strongest installed chat model from local Ollama tags."""
+    chat_candidates = [
+        m for m in installed if "embed" not in m.lower() and "nomic" not in m.lower()
+    ]
+    if not chat_candidates:
+        return None
+    priority_tokens = ("14b", "7b", "8b", "4b", "3b", "1.5b")
+    for tok in priority_tokens:
+        for m in chat_candidates:
+            if tok in m.lower():
+                return m
+    return chat_candidates[0]
+
+
+@models_app.command(name="recommend")
+def recommend_model_cmd() -> None:
+    """Inspect system RAM and installed models and recommend the best brain."""
+    print_banner()
+    cfg = load_config()
+    total_gb, default_rec = get_recommended_model()
+    installed = get_local_ollama_models(cfg.ollama_host)
+    best_installed = _rank_installed_chat_model(installed)
+
+    lines: list[str] = [
+        f"[bold]System RAM:[/bold] {total_gb:.1f} GB",
+        f"[bold]Active model:[/bold] [{CYAN}]{cfg.model}[/]",
+        f"[bold]Default fit for RAM:[/bold] [{GREEN}]{default_rec}[/]",
+    ]
+    if installed:
+        lines.append("[bold]Installed models:[/bold] " + ", ".join(installed))
+    else:
+        lines.append("[bold]Installed models:[/bold] [yellow]none detected (is Ollama running?)[/yellow]")
+
+    if best_installed:
+        lines.append(f"[bold]Best installed chat model:[/bold] [{GREEN}]{best_installed}[/]")
+
+    if total_gb < 10.0:
+        lines.append(
+            f"\n[{YELLOW}]Note:[/] With {total_gb:.1f} GB RAM, [cyan]qwen2.5:7b-instruct[/cyan] (Q4) "
+            "may run slowly but is much more reliable than 3B."
+        )
+
+    suggest = best_installed or "qwen2.5:7b-instruct"
+    if best_installed and best_installed != cfg.model:
+        lines.append(f"[bold]Switch now:[/bold] [cyan]spark models use {suggest}[/cyan]")
+    else:
+        lines.append(
+            f"[bold]Try upgrading or switching:[/bold] [cyan]spark models pull qwen2.5:7b-instruct[/cyan] "
+            f"then [cyan]spark models use qwen2.5:7b-instruct[/cyan]"
+        )
+
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"[bold {YELLOW}]⚡ Model Recommendation[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+
+
+# ============================================================================
+# RAG Command Group
+# ============================================================================
+
+
+@rag_app.command(name="add")
+def rag_add_cmd(
+    path: str = typer.Argument(..., help="File or directory path to ingest into the RAG system."),
+) -> None:
+    """Ingest a document or directory (.txt, .md, .pdf, .docx, .csv) into RAG index."""
+    print_banner()
+    target_path = Path(path)
+    if not target_path.exists():
+        console.print(f"[bold red]✘ Error:[/bold red] Path does not exist: {path}")
+        raise typer.Exit(code=1)
+
+    console.print(f"[cyan]==> Ingesting '{path}' into collection 'documents'...[/cyan]")
+    try:
+        summary = ingest_path(target_path, collection_name="documents")
+        console.print(
+            f"[bold green]✔ Successfully ingested {summary['files_ingested']} file(s) "
+            f"({summary['chunks_ingested']} chunks) into 'documents' collection.[/bold green]"
+        )
+        for f in summary["files"]:
+            console.print(f"  • [dim]{f}[/dim]")
+    except OllamaConnectionError as err:
+        console.print(f"[bold red]✘ Connection Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Ingestion failed:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@rag_app.command(name="search")
+def rag_search_cmd(
+    query: str = typer.Argument(..., help="Search query string."),
+    k: int = typer.Option(4, "-k", help="Number of results to return."),
+) -> None:
+    """Search documents in the RAG store for relevant passages."""
+    print_banner()
+    try:
+        results = retrieve(query=query, collections="documents", k=k)
+    except OllamaConnectionError as err:
+        console.print(f"[bold red]✘ Connection Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Retrieval error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    if not results:
+        console.print(f"[yellow]No matching results found for query: '{query}'[/yellow]")
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ RAG Search Results for '{query}'[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Score", justify="center", style="bold green", width=8)
+    table.add_column("Source", style=f"bold {CYAN}", min_width=20)
+    table.add_column("Content Snippet")
+
+    for r in results:
+        score_val = r["score"]
+        score_str = f"{score_val:.2f}"
+        source_str = Path(r["source"]).name if r["source"] else "unknown"
+        content = r["document"].replace("\n", " ").strip()
+        if len(content) > 120:
+            content = content[:117] + "..."
+        table.add_row(score_str, source_str, content)
+
+    console.print(table)
+
+
+@rag_app.command(name="list")
+def rag_list_cmd() -> None:
+    """List all RAG collections and their current document counts."""
+    print_banner()
+    store = RAGStore()
+    cols = store.list_collections()
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Spark RAG Collections[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+        title_justify="center",
+    )
+    table.add_column("Collection", style=f"bold {CYAN}", min_width=18)
+    table.add_column("Document Chunks", justify="center", style="bold green", min_width=16)
+
+    for c in cols:
+        table.add_row(c["name"], str(c["count"]))
+
+    console.print(table)
+
+
+@rag_app.command(name="clear")
+def rag_clear_cmd(
+    collection: str = typer.Argument(
+        ...,
+        help="Collection name to clear (recipes, site_memory, documents, past_runs, or all).",
+    ),
+) -> None:
+    """Clear all records from a specified RAG collection."""
+    print_banner()
+    store = RAGStore()
+
+    target = collection.lower().strip()
+    if target == "all":
+        for col_name in DEFAULT_COLLECTIONS:
+            store.clear_collection(col_name)
+        console.print("[bold green]✔ All RAG collections cleared successfully.[/bold green]")
+    else:
+        store.clear_collection(target)
+        console.print(f"[bold green]✔ Collection '{target}' cleared successfully.[/bold green]")
+
+
+# ============================================================================
+# Ask Command: RAG + LLM QA
+# ============================================================================
+
+
+@app.command(name="ask")
+def ask_cmd(
+    question: str = typer.Argument(..., help="Question to ask Spark using RAG context and local LLM."),
+    k: int = typer.Option(4, "-k", help="Number of context chunks to retrieve."),
+) -> None:
+    """Answer a question using retrieved RAG chunks and the local LLM, citing sources."""
+    print_banner()
+
+    console.print(f"[bold cyan]🔍 Querying local brain for:[/bold cyan] [white]{question}[/white]\n")
+
+    # 1. Retrieve relevant chunks
+    try:
+        chunks = retrieve(query=question, collections="documents", k=k)
+    except OllamaConnectionError as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Retrieval error:[/bold red] {err}")
+        chunks = []
+
+    # 2. Format context and citations
+    context_blocks: list[str] = []
+    sources: list[str] = []
+    for c in chunks:
+        src = c.get("source", "unknown")
+        if src not in sources:
+            sources.append(src)
+        context_blocks.append(f"[Source: {src}]\n{c['document']}")
+
+    context_str = "\n\n---\n\n".join(context_blocks) if context_blocks else "No relevant documents found."
+
+    # 3. Construct prompt
+    system_prompt = (
+        "You are Spark, an intelligent local AI assistant. "
+        "Answer the user's question clearly, accurately, and concisely using the provided context when relevant. "
+        "Always cite your sources clearly if using information from the context."
+    )
+    user_message = (
+        f"Context information:\n{context_str}\n\n"
+        f"Question: {question}\n\n"
+        "Provide a helpful answer citing sources where appropriate."
+    )
+
+    # 4. Generate response using provider
+    try:
+        provider = get_provider()
+        answer = provider.chat([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_message},
+        ])
+    except OllamaConnectionError as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Generation error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    # 5. Display Answer Panel with cited sources
+    panel_content = Text()
+    panel_content.append(answer.strip(), style="white")
+
+    if sources:
+        panel_content.append("\n\n📚 Cited Sources:\n", style="bold cyan")
+        for s in sources:
+            panel_content.append(f"  • {s}\n", style="dim")
+
+    console.print(
+        Panel(
+            panel_content,
+            title="[bold cyan]⚡ Spark Answer[/bold cyan]",
+            border_style="cyan",
+            padding=(1, 2),
+        )
+    )
+
+
+# ============================================================================
+# Config Commands
+# ============================================================================
+
+
+@config_app.callback(invoke_without_command=True)
+def show_config_callback(ctx: Optional[typer.Context] = None) -> None:
+    """Show current settings if no subcommand is passed."""
+    if ctx is not None and ctx.invoked_subcommand is not None:
+        return
+
+    print_banner()
+    cfg = load_config()
+    config_file = get_config_path()
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Spark Configuration[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+        title_justify="center",
+    )
+    table.add_column("Setting", style=f"bold {CYAN}", min_width=16)
+    table.add_column("Value", style="bold green", min_width=20)
+    table.add_column("Type", style="dim", min_width=10)
+    table.add_column("Description")
+
+    settings = [
+        ("provider", cfg.provider, "str", "Default LLM provider (ollama, gemini, anthropic, openai)"),
+        ("model", cfg.model, "str", "Default LLM model identifier"),
+        ("embed_model", cfg.embed_model, "str", "Default embedding model identifier"),
+        ("ollama_host", cfg.ollama_host, "str", "Ollama server URL"),
+        ("headless", str(cfg.headless), "bool", "Run browser without GUI window"),
+        ("max_steps", str(cfg.max_steps), "int", "Maximum steps per task execution"),
+        ("safe_mode", str(cfg.safe_mode), "bool", "Require user confirmation on actions"),
+        ("profile", cfg.profile, "str", "Default browser profile directory"),
+        ("browser_channel", cfg.browser_channel, "str", "Browser channel (auto, chrome, chromium)"),
+        ("viewport", cfg.viewport, "str", "Default browser viewport (WxH)"),
+        ("lite_mode", str(cfg.lite_mode), "bool", "Block heavy media to save RAM"),
+        ("downloads_dir", cfg.downloads_dir, "str", "Directory for browser downloads"),
+        ("screenshots_dir", cfg.screenshots_dir, "str", "Directory for browser screenshots"),
+    ]
+
+    for key, val, val_type, desc in settings:
+        table.add_row(key, val, val_type, desc)
+
+    console.print(table)
+    console.print(f"[dim]Configuration file: {config_file}[/dim]\n")
+
+
+@config_app.command(name="set")
+def set_config_cmd(
+    key: str = typer.Argument(..., help="Configuration key to modify."),
+    value: str = typer.Argument(..., help="New value for the configuration key."),
+) -> None:
+    """Update a configuration key in ~/.spark/config.toml."""
+    print_banner()
+
+    try:
+        updated_config, typed_val = set_config_value(key, value)
+        console.print(
+            f"[bold green]✔ Successfully updated[/bold green] "
+            f"[bold cyan]{key}[/bold cyan] = [bold white]{typed_val}[/bold white]"
+        )
+        console.print(f"[dim]Persisted to {get_config_path()}[/dim]")
+    except KeyError as exc:
+        console.print(f"[bold red]✘ Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+    except ValueError as exc:
+        console.print(f"[bold red]✘ Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@app.command(name="version")
+def version_cmd() -> None:
+    """Print the Spark CLI version."""
+    print_banner()
+    console.print(
+        f"[bold cyan]Spark CLI[/bold cyan] version [bold white]{__version__}[/bold white] "
+        f"[dim](Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro})[/dim]"
+    )
+
+
+# ============================================================================
+# Browser Commands (Stage 3): login, open, profiles, browser-test
+# ============================================================================
+
+
+@app.command(name="login")
+def login_cmd(
+    site: str = typer.Argument(
+        ...,
+        help="Site name (google, github, linkedin, classroom) or full login URL.",
+    ),
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        help="Browser profile name to save the authenticated session into.",
+    ),
+) -> None:
+    """Open a visible browser for manual sign-in and persist the profile session."""
+    print_banner()
+    cfg = load_config()
+    active_profile = profile or cfg.profile
+    target_url = SITE_LOGIN_URLS.get(site.strip().lower(), site.strip())
+
+    async def _do_login() -> None:
+        async with BrowserSession(
+            profile=active_profile,
+            headless=False,
+            config=cfg,
+        ) as browser:
+            navigated = await browser.goto(target_url)
+            console.print(
+                Panel(
+                    f"[bold]Opened:[/bold] [cyan]{navigated}[/cyan]\n"
+                    f"[bold]Profile:[/bold] {active_profile}\n\n"
+                    "Please sign in inside the browser window, then press "
+                    "[bold cyan]Enter[/bold cyan] in this terminal to save your session.",
+                    title=f"[bold {YELLOW}]⚡ Spark Interactive Login[/]",
+                    border_style=PURPLE,
+                    padding=(0, 2),
+                )
+            )
+            await asyncio.to_thread(input, "")
+
+    try:
+        _run_async(_do_login())
+        console.print(
+            f"[bold green]✔ Session saved for profile {active_profile}[/bold green]"
+        )
+    except KeyboardInterrupt:
+        console.print(
+            f"\n[bold green]✔ Session saved for profile {active_profile}[/bold green]"
+        )
+    except SparkBrowserError as exc:
+        console.print(f"[bold red]✘ Browser Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@app.command(name="open")
+def open_cmd(
+    url: str = typer.Argument(..., help="Target URL to open in the browser."),
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        help="Browser profile name to use.",
+    ),
+    headless: bool = typer.Option(
+        False,
+        "--headless/--show",
+        help="Run browser in headless or visible window mode.",
+    ),
+) -> None:
+    """Open a URL, print title/URL, save a screenshot, and wait for Enter."""
+    print_banner()
+    cfg = load_config()
+    active_profile = profile or cfg.profile
+    shots_dir = get_screenshots_dir(cfg)
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", url).strip("_")[:40] or "page"
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    shot_path = shots_dir / f"{timestamp}_{slug}.png"
+
+    async def _do_open() -> None:
+        async with BrowserSession(
+            profile=active_profile,
+            headless=headless,
+            config=cfg,
+        ) as browser:
+            await browser.goto(url)
+            info = await browser.get_page_info()
+            await browser.screenshot(path=shot_path)
+
+            console.print(
+                Panel(
+                    f"[bold]Title:[/bold] {info.get('title') or '(untitled)'}\n"
+                    f"[bold]URL:[/bold] [cyan]{info.get('url')}[/cyan]\n"
+                    f"[bold]Screenshot:[/bold] {shot_path}",
+                    title=f"[bold {YELLOW}]⚡ Page Opened[/]",
+                    border_style=PURPLE,
+                    padding=(0, 2),
+                )
+            )
+            console.print("Press [bold cyan]Enter[/bold cyan] to close the browser...")
+            await asyncio.to_thread(input, "")
+
+    try:
+        _run_async(_do_open())
+    except KeyboardInterrupt:
+        console.print("\n[dim]Browser closed.[/dim]")
+    except SparkBrowserError as exc:
+        console.print(f"[bold red]✘ Browser Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+
+def _format_size(num_bytes: int) -> str:
+    """Format byte size into human-readable KB/MB/GB string."""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
+@profiles_app.callback(invoke_without_command=True)
+def list_profiles_cmd(ctx: Optional[typer.Context] = None) -> None:
+    """List saved browser profiles with disk size and last-used timestamp."""
+    if ctx is not None and ctx.invoked_subcommand is not None:
+        return
+
+    print_banner()
+    cfg = load_config()
+    ensure_spark_home()
+    profiles_root = get_spark_home() / "profiles"
+    dirs = sorted(
+        [d for d in profiles_root.iterdir() if d.is_dir() and not d.name.startswith("__")],
+        key=lambda p: p.name,
+    )
+
+    if not dirs:
+        console.print(
+            "[yellow]No saved browser profiles found yet.[/yellow]\n"
+            "Run [cyan]spark login google[/cyan] or [cyan]spark open https://example.com[/cyan] to create one."
+        )
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Browser Profiles[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+        title_justify="center",
+    )
+    table.add_column("Profile", style=f"bold {CYAN}", min_width=18)
+    table.add_column("Size on Disk", justify="right", min_width=14)
+    table.add_column("Last Used", style="dim", min_width=22)
+
+    for pdir in dirs:
+        total_size = 0
+        latest_mtime = pdir.stat().st_mtime
+        for item in pdir.rglob("*"):
+            try:
+                if item.is_file():
+                    st = item.stat()
+                    total_size += st.st_size
+                    if st.st_mtime > latest_mtime:
+                        latest_mtime = st.st_mtime
+            except OSError:
+                continue
+
+        last_used = datetime.fromtimestamp(latest_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        label = f"{pdir.name} (active)" if pdir.name == cfg.profile else pdir.name
+        table.add_row(label, _format_size(total_size), last_used)
+
+    console.print(table)
+    console.print(f"[dim]Profiles directory: {profiles_root}[/dim]")
+
+
+@profiles_app.command(name="delete")
+def delete_profile_cmd(
+    name: str = typer.Argument(..., help="Profile name to delete."),
+) -> None:
+    """Delete a saved browser profile directory after y/n confirmation."""
+    print_banner()
+    profiles_root = get_spark_home() / "profiles"
+    target_dir = profiles_root / name
+    if not target_dir.exists() or not target_dir.is_dir():
+        console.print(f"[bold red]✘ Error:[/bold red] Profile '{name}' does not exist.")
+        raise typer.Exit(code=1)
+
+    confirmed = typer.confirm(
+        f"Delete browser profile '{name}' at {target_dir}?",
+        default=False,
+    )
+    if not confirmed:
+        console.print("[yellow]Deletion cancelled.[/yellow]")
+        return
+
+    shutil.rmtree(target_dir)
+    console.print(f"[bold green]✔ Deleted profile '{name}'.[/bold green]")
+
+
+@app.command(name="browser-test")
+def browser_test_cmd(
+    headless: bool = typer.Option(
+        False,
+        "--headless/--show",
+        help="Run browser self-test in headless or visible mode.",
+    ),
+) -> None:
+    """Run an end-to-end browser engine capability test against a built-in local page."""
+    print_banner()
+    cfg = load_config()
+    ensure_spark_home()
+    test_profile_dir = get_spark_home() / "profiles" / "__browser_test__"
+
+    async def _run_suite() -> list[tuple[str, bool, str]]:
+        results: list[tuple[str, bool, str]] = []
+        with (
+            LocalTestServer() as server,
+            tempfile.TemporaryDirectory() as tmpdir,
+        ):
+            tmp_path = Path(tmpdir)
+            upload_src = tmp_path / "spark_upload.txt"
+            upload_src.write_text("spark upload test", encoding="utf-8")
+            dl_dir = tmp_path / "downloads"
+            shot_file = tmp_path / "test_shot.png"
+
+            async with BrowserSession(
+                profile="__browser_test__",
+                headless=headless,
+                downloads_dir=dl_dir,
+                config=cfg,
+            ) as browser:
+                # 1. goto
+                try:
+                    final_url = await browser.goto(server.base_url)
+                    info = await browser.get_page_info()
+                    ok = "Spark Browser Test Page" in info["title"]
+                    results.append(("goto", ok, final_url))
+                except Exception as exc:
+                    results.append(("goto", False, str(exc)))
+
+                # 2. click
+                try:
+                    await browser.click("#action-btn")
+                    status = await browser.page.inner_text("#btn-status")
+                    results.append(("click", status == "Clicked!", f"status={status}"))
+                except Exception as exc:
+                    results.append(("click", False, str(exc)))
+
+                # 3. type_text
+                try:
+                    await browser.type_text("#text-input", "hello spark")
+                    typed = await browser.page.input_value("#text-input")
+                    results.append(("type_text", typed == "hello spark", f"value={typed}"))
+                except Exception as exc:
+                    results.append(("type_text", False, str(exc)))
+
+                # 4. select_option
+                try:
+                    selected = await browser.select_option("#color-select", "blue")
+                    results.append(("select_option", selected == ["blue"], f"selected={selected}"))
+                except Exception as exc:
+                    results.append(("select_option", False, str(exc)))
+
+                # 5. scroll
+                try:
+                    await browser.scroll("to", selector="#bottom-target")
+                    scroll_y = await browser.page.evaluate("() => window.scrollY")
+                    results.append(("scroll", scroll_y > 0, f"scrollY={int(scroll_y)}px"))
+                except Exception as exc:
+                    results.append(("scroll", False, str(exc)))
+
+                # 6. upload_file
+                try:
+                    await browser.upload_file("#file-upload", upload_src)
+                    up_status = await browser.page.inner_text("#upload-status")
+                    results.append(("upload_file", up_status == upload_src.name, up_status))
+                except Exception as exc:
+                    results.append(("upload_file", False, str(exc)))
+
+                # 7. download
+                try:
+                    dl_path = await browser.download("#download-link", dest_dir=dl_dir)
+                    ok = dl_path.exists() and dl_path.stat().st_size > 0
+                    results.append(("download", ok, dl_path.name))
+                except Exception as exc:
+                    results.append(("download", False, str(exc)))
+
+                # 8. screenshot
+                try:
+                    saved = await browser.screenshot(path=shot_file)
+                    ok = isinstance(saved, Path) and saved.exists() and saved.stat().st_size > 0
+                    results.append(("screenshot", ok, f"{shot_file.stat().st_size} bytes"))
+                except Exception as exc:
+                    results.append(("screenshot", False, str(exc)))
+
+        return results
+
+    try:
+        checks = _run_async(_run_suite())
+    except Exception as exc:
+        console.print(f"[bold red]✘ Browser self-test failed to start:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+    finally:
+        if test_profile_dir.exists():
+            shutil.rmtree(test_profile_dir, ignore_errors=True)
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Spark Browser Engine Test[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+        title_justify="center",
+    )
+    table.add_column("Capability", style=f"bold {CYAN}", min_width=16)
+    table.add_column("Status", justify="center", min_width=12)
+    table.add_column("Details", style="dim")
+
+    all_ok = True
+    for cap, passed, detail in checks:
+        if not passed:
+            all_ok = False
+        status_str = "[bold green]✔ Passed[/bold green]" if passed else "[bold red]✘ Failed[/bold red]"
+        table.add_row(cap, status_str, detail)
+
+    console.print(table)
+    if not all_ok:
+        console.print("\n[bold red]✘ Some browser capability checks failed.[/bold red]")
+        raise typer.Exit(code=1)
+    console.print("\n[bold green]✔ All browser engine checks passed![/bold green]")
+
+
+# ============================================================================
+# Stage 4 Commands: inspect, act, playground
+# ============================================================================
+
+
+@app.command(name="inspect")
+def inspect_cmd(
+    url: str = typer.Argument(..., help="Target URL to inspect."),
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        help="Browser profile name to use.",
+    ),
+    headless: bool = typer.Option(
+        False,
+        "--headless/--show",
+        help="Run browser in headless or visible mode.",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Print snapshot as JSON instead of compact text prompt.",
+    ),
+    max_elements: int = typer.Option(
+        60,
+        "--max-elements",
+        help="Maximum interactive elements to include in the snapshot.",
+    ),
+) -> None:
+    """Open a page, capture a compact DOM snapshot, display it, and save to ~/.spark/snapshots/."""
+    print_banner()
+    cfg = load_config()
+    active_profile = profile or cfg.profile
+    snaps_dir = get_snapshots_dir()
+    snaps_dir.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", url).strip("_")[:40] or "page"
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    snap_path = snaps_dir / f"{timestamp}_{slug}.json"
+
+    async def _do_inspect() -> Any:
+        async with BrowserSession(
+            profile=active_profile,
+            headless=headless,
+            config=cfg,
+        ) as browser:
+            await browser.goto(url)
+            snap = await take_snapshot(browser.page, max_elements=max_elements)
+            return snap
+
+    try:
+        snapshot = _run_async(_do_inspect())
+    except SparkBrowserError as exc:
+        console.print(f"[bold red]✘ Browser Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    snap_dict = snapshot.to_dict()
+    snap_path.write_text(json.dumps(snap_dict, indent=2), encoding="utf-8")
+
+    if as_json:
+        console.print_json(json.dumps(snap_dict))
+        return
+
+    prompt_text = snapshot.to_prompt()
+    tokens = estimate_tokens(prompt_text)
+
+    console.print(
+        Panel(
+            Text(prompt_text),
+            title=f"[bold {YELLOW}]⚡ Page Snapshot (~{tokens} tokens)[/]",
+            border_style=PURPLE,
+            padding=(1, 2),
+        )
+    )
+    console.print(f"[dim]Snapshot saved to: {snap_path}[/dim]")
+
+
+@app.command(name="act")
+def act_cmd(
+    url: str = typer.Argument(..., help="Target URL to open before executing action."),
+    action_json: str = typer.Argument(..., help="JSON action string to execute."),
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        help="Browser profile name to use.",
+    ),
+    headless: bool = typer.Option(
+        False,
+        "--headless/--show",
+        help="Run browser in headless or visible mode.",
+    ),
+) -> None:
+    """Open a URL, parse a JSON action, execute it once, and print the result."""
+    print_banner()
+    cfg = load_config()
+    active_profile = profile or cfg.profile
+
+    try:
+        parsed_action = parse_action(action_json)
+    except ActionParseError as exc:
+        console.print(f"[bold red]✘ Action Parse Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    async def _do_act() -> tuple[Any, Any]:
+        async with BrowserSession(
+            profile=active_profile,
+            headless=headless,
+            config=cfg,
+        ) as browser:
+            await browser.goto(url)
+            snap_before = await take_snapshot(browser.page)
+            res = await execute(parsed_action, browser, snap_before)
+            snap_after = await take_snapshot(browser.page)
+            return res, snap_after
+
+    try:
+        result, after_snap = _run_async(_do_act())
+    except SparkBrowserError as exc:
+        console.print(f"[bold red]✘ Browser Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    status_badge = "[bold green]✔ OK[/bold green]" if result.ok else "[bold red]✘ Failed[/bold red]"
+    console.print(
+        Panel(
+            f"[bold]Status:[/bold] {status_badge}\n"
+            f"[bold]Message:[/bold] {result.message}\n"
+            f"[bold]New URL:[/bold] {result.new_url}\n"
+            f"[bold]Changed:[/bold] {result.changed}",
+            title=f"[bold {YELLOW}]⚡ Action Result ({parsed_action.action})[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+    console.print(
+        Panel(
+            Text(after_snap.to_prompt()),
+            title=f"[bold {YELLOW}]⚡ Post-Action Snapshot[/]",
+            border_style=PURPLE,
+            padding=(1, 2),
+        )
+    )
+
+
+def _parse_playground_command(line: str) -> Optional[SparkAction]:
+    """Parse shorthand playground input (e.g. 'click 5', 'type 3 hello') or JSON into SparkAction."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if stripped.startswith("{"):
+        return parse_action(stripped)
+
+    try:
+        parts = shlex.split(stripped)
+    except ValueError:
+        parts = stripped.split()
+
+    cmd = parts[0].lower()
+    args = parts[1:]
+
+    if cmd == "click" and len(args) == 1:
+        return ClickAction(id=int(args[0]))
+    if cmd == "type" and len(args) >= 2:
+        return TypeAction(id=int(args[0]), text=" ".join(args[1:]))
+    if cmd == "select" and len(args) >= 2:
+        return SelectAction(id=int(args[0]), option=" ".join(args[1:]))
+    if cmd in ("press", "key") and len(args) == 1:
+        return PressKeyAction(key=args[0])
+    if cmd == "scroll":
+        direction = args[0].lower() if args else "down"
+        if direction not in ("up", "down", "top", "bottom"):
+            raise ActionParseError("Scroll direction must be up, down, top, or bottom.")
+        return ScrollAction(direction=direction)  # type: ignore[arg-type]
+    if cmd == "goto" and len(args) == 1:
+        return GotoAction(url=args[0])
+    if cmd == "back":
+        return GoBackAction()
+    if cmd == "wait" and len(args) == 1:
+        return WaitAction(seconds=float(args[0]))
+    if cmd == "extract":
+        what = " ".join(args) if args else "text"
+        return ExtractAction(what=what)
+
+    raise ActionParseError(
+        f"Unrecognized playground command '{stripped}'. "
+        "Try: click <id>, type <id> \"text\", select <id> \"opt\", scroll down, back, snap, quit, or JSON."
+    )
+
+
+@app.command(name="playground")
+def playground_cmd(
+    url: str = typer.Argument(..., help="Starting URL for interactive action playground."),
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        help="Browser profile name to use.",
+    ),
+    headless: bool = typer.Option(
+        False,
+        "--headless/--show",
+        help="Run browser in headless or visible mode.",
+    ),
+) -> None:
+    """Interactive no-LLM browser playground to test snapshots and manual actions."""
+    print_banner()
+    cfg = load_config()
+    active_profile = profile or cfg.profile
+
+    async def _run_playground() -> None:
+        async with BrowserSession(
+            profile=active_profile,
+            headless=headless,
+            config=cfg,
+        ) as browser:
+            await browser.goto(url)
+            snap = await take_snapshot(browser.page)
+
+            def _show_snap(cur_snap: Any) -> None:
+                p_text = cur_snap.to_prompt()
+                toks = estimate_tokens(p_text)
+                console.print(
+                    Panel(
+                        Text(p_text),
+                        title=f"[bold {YELLOW}]⚡ Playground Snapshot (~{toks} tokens)[/]",
+                        border_style=PURPLE,
+                        padding=(1, 2),
+                    )
+                )
+
+            _show_snap(snap)
+            console.print(
+                "[dim]Commands: click <id> | type <id> \"text\" | select <id> \"opt\" | "
+                "scroll <up/down/top/bottom> | back | snap | quit | {json}[/dim]"
+            )
+
+            while True:
+                try:
+                    raw = await asyncio.to_thread(input, "playground> ")
+                except (EOFError, KeyboardInterrupt):
+                    console.print("\n[cyan]Exiting playground. ⚡[/cyan]")
+                    break
+
+                cmd_str = raw.strip()
+                if not cmd_str:
+                    continue
+                if cmd_str.lower() in ("quit", "exit", "q"):
+                    console.print("[cyan]Exiting playground. ⚡[/cyan]")
+                    break
+                if cmd_str.lower() == "snap":
+                    snap = await take_snapshot(browser.page)
+                    _show_snap(snap)
+                    continue
+
+                try:
+                    action = _parse_playground_command(cmd_str)
+                except (ActionParseError, ValueError) as exc:
+                    console.print(f"[bold red]✘ Parse Error:[/bold red] {exc}")
+                    continue
+
+                if action is None:
+                    continue
+
+                res = await execute(action, browser, snap)
+                badge = "[green]✔[/green]" if res.ok else "[red]✘[/red]"
+                console.print(f"{badge} {res.message} [dim](changed={res.changed})[/dim]")
+                snap = await take_snapshot(browser.page)
+                _show_snap(snap)
+
+    try:
+        _run_async(_run_playground())
+    except SparkBrowserError as exc:
+        console.print(f"[bold red]✘ Browser Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+
+# ============================================================================
+# Run Logs Commands (Stage 5): spark runs / spark runs show <id>
+# ============================================================================
+
+
+@runs_app.callback(invoke_without_command=True)
+def list_runs_cmd(ctx: Optional[typer.Context] = None) -> None:
+    """List recent agent runs from ~/.spark/runs/."""
+    if ctx is not None and ctx.invoked_subcommand is not None:
+        return
+
+    print_banner()
+    records = list_runs(limit=20)
+    if not records:
+        console.print(
+            "[yellow]No agent runs recorded yet.[/yellow]\n"
+            'Run a task like [cyan]spark https://example.com "tell me what this page says"[/cyan].'
+        )
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Recent Spark Runs[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+        title_justify="center",
+    )
+    table.add_column("Run ID", style=f"bold {CYAN}", min_width=22)
+    table.add_column("Date", style="dim", min_width=19)
+    table.add_column("Task", min_width=26)
+    table.add_column("Success", justify="center", min_width=9)
+    table.add_column("Steps", justify="right", min_width=6)
+    table.add_column("Duration", justify="right", min_width=9)
+
+    for rec in records:
+        succ = rec["success"]
+        if succ is True:
+            succ_str = "[bold green]✔ Yes[/bold green]"
+        elif succ is False:
+            succ_str = "[bold red]✘ No[/bold red]"
+        else:
+            succ_str = "[yellow]partial[/yellow]"
+        task_txt = str(rec["task"])
+        if len(task_txt) > 38:
+            task_txt = task_txt[:35] + "..."
+        table.add_row(
+            rec["run_id"],
+            str(rec["date"]).replace("T", " "),
+            task_txt,
+            succ_str,
+            str(rec["steps"]),
+            f"{float(rec['duration_s']):.1f}s",
+        )
+
+    console.print(table)
+
+
+@runs_app.command(name="show")
+def show_run_cmd(
+    run_id: str = typer.Argument(..., help="Run ID to inspect."),
+) -> None:
+    """Display the detailed step log for a saved run."""
+    print_banner()
+    try:
+        data = load_run(run_id)
+    except FileNotFoundError as exc:
+        console.print(f"[bold red]✘ Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    task_info = data.get("task", {})
+    res_info = data.get("result", {})
+    steps = data.get("steps", [])
+
+    console.print(
+        Panel(
+            f"[bold]Run ID:[/bold] {run_id}\n"
+            f"[bold]Task:[/bold] {task_info.get('task', '')}\n"
+            f"[bold]URL:[/bold] {task_info.get('url', '')}\n"
+            f"[bold]Model:[/bold] {task_info.get('provider', '')} / {task_info.get('model', '')}\n"
+            f"[bold]Result:[/bold] {res_info.get('result_text', '(incomplete)')}",
+            title=f"[bold {YELLOW}]⚡ Run Details[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Step Log ({len(steps)} steps)[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Step", justify="right", style=f"bold {CYAN}", width=6)
+    table.add_column("Action", min_width=24)
+    table.add_column("OK", justify="center", width=6)
+    table.add_column("Time", justify="right", style="dim", width=7)
+    table.add_column("Result / Message")
+
+    for st in steps:
+        act = st.get("action")
+        res = st.get("result", {})
+        if not act:
+            msg_low = str(res.get("message", "")).lower()
+            act_name = "form_fastpath" if ("fast-path" in msg_low or "fastpath" in msg_low) else "invalid"
+            act = {}
+        else:
+            act_name = act.get("action", "invalid")
+        act_desc = f"{act_name}"
+        if "id" in act:
+            act_desc += f" [{act['id']}]"
+        elif "url" in act:
+            act_desc += f" {act['url']}"
+        ok_str = "[green]✔[/green]" if res.get("ok") else "[red]✘[/red]"
+        msg = str(res.get("message", ""))[:80]
+        table.add_row(
+            str(st.get("step", "")),
+            act_desc,
+            ok_str,
+            f"{float(st.get('duration_s', 0.0)):.1f}s",
+            msg,
+        )
+
+    console.print(table)
+
+
+if __name__ == "__main__":
+    app()
