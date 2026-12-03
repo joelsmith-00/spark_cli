@@ -50,7 +50,11 @@ def render_recipe_inputs_table(
 
     for inp in recipe.inputs:
         val = inputs.get(inp.name)
-        table.add_row(inp.name, inp.type, "(none)" if val is None else str(val))
+        if recipe.name == "youtube-upload" and inp.name == "made_for_kids" and val is None:
+            shown = "[yellow](required — will ask)[/yellow]"
+        else:
+            shown = "(none)" if val is None else str(val)
+        table.add_row(inp.name, inp.type, shown)
     console.print(table)
 
 
@@ -129,6 +133,10 @@ async def run_recipe(
     active_profile = profile or cfg.profile
 
     resolved_inputs = recipe.resolve_inputs(raw_inputs)
+    if recipe.name == "youtube-upload" and not resolved_inputs.get("made_for_kids"):
+        from spark_cli.recipes.youtube_upload import prompt_made_for_kids
+
+        resolved_inputs["made_for_kids"] = prompt_made_for_kids(console=out_console)
     spec = await recipe.generate(resolved_inputs, active_provider)
     step_names = recipe.step_names(spec)
 

@@ -30,6 +30,7 @@ from spark_cli.recipes.progress import (
     save_progress,
 )
 from spark_cli.recipes.quiz_from_pdf import QuizFromPdfRecipe
+from spark_cli.recipes.youtube_upload import YouTubeUploadRecipe
 from spark_cli.recipes.registry import (
     extract_recipe_inputs,
     get_builtin_recipes,
@@ -58,6 +59,7 @@ __all__ = [
     "RecipeStepProgress",
     "Step",
     "StepResult",
+    "YouTubeUploadRecipe",
     "YamlInputSpec",
     "YamlLocatorSpec",
     "YamlRecipe",

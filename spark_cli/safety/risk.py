@@ -6,40 +6,18 @@ from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 import re
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import urlparse
 
 from pydantic import BaseModel
 import yaml
 
-from spark_cli.agent.actions import (
-    AskUserAction,
-    ClickAction,
-    DownloadAction,
-    ExtractAction,
-    FinishAction,
-    FsCopyAction,
-    FsFindAction,
-    FsListAction,
-    FsMoveAction,
-    FsReadAction,
-    FsTrashAction,
-    GoBackAction,
-    GotoAction,
-    NewTabAction,
-    PressKeyAction,
-    ScreenshotAction,
-    ScrollAction,
-    SelectAction,
-    SparkAction,
-    SwitchTabAction,
-    TypeAction,
-    UploadFileAction,
-    WaitAction,
-)
-from spark_cli.agent.snapshot import Snapshot, SnapshotElement
 from spark_cli.safety.paths import check_path
 from spark_cli.safety.secrets import is_blocked_secret_field
+
+if TYPE_CHECKING:
+    from spark_cli.agent.actions import SparkAction
+    from spark_cli.agent.snapshot import Snapshot, SnapshotElement
 
 RULES_PATH = Path(__file__).with_name("rules.yaml")
 
@@ -133,6 +111,31 @@ def classify(
     in_recipe: bool = False,
 ) -> Risk:
     """Classify a SparkAction into SAFE, CAUTION, DANGEROUS, or BLOCKED with a short reason."""
+    from spark_cli.agent.actions import (
+        AskUserAction,
+        ClickAction,
+        DownloadAction,
+        ExtractAction,
+        FinishAction,
+        FsCopyAction,
+        FsFindAction,
+        FsListAction,
+        FsMoveAction,
+        FsReadAction,
+        FsTrashAction,
+        GoBackAction,
+        GotoAction,
+        NewTabAction,
+        PressKeyAction,
+        ScreenshotAction,
+        ScrollAction,
+        SelectAction,
+        SwitchTabAction,
+        TypeAction,
+        UploadFileAction,
+        WaitAction,
+    )
+
     rules = load_rules()
     blocked_schemes: list[str] = list(rules.get("blocked_schemes", []))
     blocked_exts: list[str] = list(rules.get("blocked_extensions", []))

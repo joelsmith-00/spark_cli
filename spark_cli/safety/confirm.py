@@ -6,33 +6,19 @@ import builtins
 import os
 import select
 import sys
-from typing import Callable, Literal, Optional
+from typing import TYPE_CHECKING, Callable, Literal, Optional
 
 from rich.console import Console
 from rich.panel import Panel
 import typer
 
-from spark_cli.agent.actions import (
-    ClickAction,
-    DownloadAction,
-    FsCopyAction,
-    FsFindAction,
-    FsListAction,
-    FsMoveAction,
-    FsReadAction,
-    FsTrashAction,
-    GotoAction,
-    NewTabAction,
-    PressKeyAction,
-    SelectAction,
-    SparkAction,
-    TypeAction,
-    UploadFileAction,
-)
-from spark_cli.agent.snapshot import Snapshot
 from spark_cli.providers.base import BaseProvider
 from spark_cli.safety.risk import Risk, RiskLevel
 from spark_cli.ui.theme import CYAN, ORANGE, PURPLE, RED, YELLOW, create_console
+
+if TYPE_CHECKING:
+    from spark_cli.agent.actions import SparkAction
+    from spark_cli.agent.snapshot import Snapshot
 
 ConfirmChoice = Literal["y", "a", "n", "s"]
 
@@ -42,6 +28,23 @@ _ORIG_TYPER_CONFIRM = typer.confirm
 
 def _describe_plain_action(action: SparkAction, snapshot: Optional[Snapshot]) -> str:
     """Return a concise plain-English summary of what Spark wants to do."""
+    from spark_cli.agent.actions import (
+        ClickAction,
+        DownloadAction,
+        FsCopyAction,
+        FsFindAction,
+        FsListAction,
+        FsMoveAction,
+        FsReadAction,
+        FsTrashAction,
+        GotoAction,
+        NewTabAction,
+        PressKeyAction,
+        SelectAction,
+        TypeAction,
+        UploadFileAction,
+    )
+
     el_label = ""
     if snapshot is not None and hasattr(action, "id"):
         el = snapshot.get_element(getattr(action, "id"))

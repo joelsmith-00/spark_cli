@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-from spark_cli.agent.actions import GotoAction, NewTabAction, SparkAction
 from spark_cli.safety.policy import DomainPolicy, domain_matches, extract_host
+
+if TYPE_CHECKING:
+    from spark_cli.agent.actions import SparkAction
 
 INJECTION_PHRASES: tuple[str, ...] = (
     "ignore previous instructions",
@@ -70,6 +72,8 @@ def check_domain_consistency(
 
     Returns a confirmation reason string if unrelated, or ``None`` if consistent.
     """
+    from spark_cli.agent.actions import GotoAction, NewTabAction
+
     if not isinstance(action, (GotoAction, NewTabAction)):
         return None
     target_url = (action.url or "").strip()

@@ -69,21 +69,17 @@ from spark_cli.browser import (
 from spark_cli.config import SparkConfig, load_config
 from spark_cli.providers.base import BaseProvider
 from spark_cli.providers.factory import get_provider
-from spark_cli.safety import (
-    Risk,
-    RiskLevel,
-    ask_action_confirmation,
-    check_domain_consistency,
-    classify,
-    detect_and_strip_injection,
+from spark_cli.safety.audit import is_stop_requested, log_audit_event
+from spark_cli.safety.confirm import ask_action_confirmation
+from spark_cli.safety.injection import check_domain_consistency, detect_and_strip_injection
+from spark_cli.safety.policy import (
     evaluate_policy,
     is_denied_url,
-    is_stop_requested,
     load_domain_policy,
-    log_audit_event,
     resolve_effective_mode,
     should_notify_first_visit,
 )
+from spark_cli.safety.risk import Risk, RiskLevel, classify
 from spark_cli.ui.dashboard import SparkDashboard
 from spark_cli.ui.theme import CYAN, GREEN, ORANGE, PURPLE, RED, YELLOW, create_console
 

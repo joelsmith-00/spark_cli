@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from typing import Optional
@@ -568,6 +569,161 @@ def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
 """
 
 
+def _render_mock_studio_html(server: ThreadingHTTPServer, mode: str = "normal") -> str:
+    """Render a local mock YouTube Studio page mimicking Create -> Upload wizard & stop pages."""
+    if mode == "limit":
+        return """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><title>YouTube Studio</title></head>
+<body><h1>Channel dashboard</h1><p role="alert">Daily upload limit reached. Try again in 24 hours.</p></body></html>"""
+    if mode == "verify":
+        return """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><title>YouTube Studio</title></head>
+<body><h1>Channel verification</h1><p>Verify your phone number to unlock intermediate features before uploading.</p></body></html>"""
+    if mode == "policy":
+        return """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><title>YouTube Studio</title></head>
+<body><h1>Upload blocked</h1><p>Copyright strike detected: Community Guidelines / policy block.</p></body></html>"""
+
+    fail_flag = "true" if mode == "fail" else "false"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>YouTube Studio</title></head>
+<body>
+  <header>
+    <h1>Channel dashboard</h1>
+    <button type="button" id="create-btn" aria-label="Create" onclick="toggleCreateMenu()">Create</button>
+    <div id="create-menu" role="menu" hidden>
+      <button type="button" role="menuitem" onclick="openUploadDialog()">Upload videos</button>
+    </div>
+  </header>
+
+  <dialog id="upload-dlg" aria-label="Upload videos">
+    <h2>Upload videos</h2>
+    <div id="step-pick">
+      <button type="button" id="select-files-button" onclick="document.getElementById('yt-file-inp').click()">Select files</button>
+      <input type="file" id="yt-file-inp" onchange="onFilePicked()" />
+    </div>
+    <p id="upload-status"></p>
+
+    <div id="step-details" hidden>
+      <label for="yt-title">Title (required)</label>
+      <div id="yt-title" role="textbox" contenteditable="true" aria-label="Add a title that describes your video"></div>
+      <label for="yt-desc">Description</label>
+      <div id="yt-desc" role="textbox" contenteditable="true" aria-label="Tell viewers about your video"></div>
+      <fieldset>
+        <legend>Audience</legend>
+        <label><input type="radio" name="VIDEO_MADE_FOR_KIDS_MFK" value="yes" role="radio" aria-label="Yes, it's made for kids" /> Yes, it's made for kids</label>
+        <label><input type="radio" name="VIDEO_MADE_FOR_KIDS_NOT_MFK" value="no" role="radio" aria-label="No, it's not made for kids" /> No, it's not made for kids</label>
+      </fieldset>
+    </div>
+
+    <div id="step-elements" hidden><h3>Video elements</h3></div>
+    <div id="step-checks" hidden><h3>Checks</h3><p>Checks complete. No issues found.</p></div>
+
+    <div id="step-visibility" hidden>
+      <h3>Visibility</h3>
+      <label><input type="radio" name="PRIVATE" value="private" role="radio" aria-label="Private" /> Private</label>
+      <label><input type="radio" name="UNLISTED" value="unlisted" role="radio" aria-label="Unlisted" /> Unlisted</label>
+      <label><input type="radio" name="PUBLIC" value="public" role="radio" aria-label="Public" /> Public</label>
+      <div>Video link: <a id="yt-share-link" href="https://youtu.be/mockVid001">https://youtu.be/mockVid001</a></div>
+    </div>
+
+    <footer>
+      <button type="button" id="next-button" hidden onclick="advanceWizard()">Next</button>
+      <button type="button" id="done-button" hidden onclick="saveVideo()">Save</button>
+      <button type="button" id="close-dlg-btn" hidden onclick="closeUploadDialog()">Close</button>
+    </footer>
+  </dialog>
+
+  <script>
+    let wizardStep = 0;
+    const failUpload = {fail_flag};
+    function toggleCreateMenu() {{
+      const m = document.getElementById('create-menu');
+      m.hidden = !m.hidden;
+    }}
+    function openUploadDialog() {{
+      document.getElementById('create-menu').hidden = true;
+      const d = document.getElementById('upload-dlg');
+      d.setAttribute('open', 'open');
+      wizardStep = 0;
+    }}
+    function closeUploadDialog() {{
+      const d = document.getElementById('upload-dlg');
+      d.removeAttribute('open');
+    }}
+    function onFilePicked() {{
+      const inp = document.getElementById('yt-file-inp');
+      if (!inp.files || inp.files.length === 0) return;
+      if (failUpload) {{
+        document.getElementById('upload-status').textContent = 'Upload failed';
+        return;
+      }}
+      const name = inp.files[0].name.replace(/\\.[^.]+$/, '');
+      document.getElementById('yt-title').innerText = name;
+      document.getElementById('step-pick').hidden = true;
+      document.getElementById('step-details').hidden = false;
+      document.getElementById('next-button').hidden = false;
+      document.getElementById('upload-status').textContent = 'Uploading 50%';
+      setTimeout(() => {{
+        document.getElementById('upload-status').textContent = 'Upload complete';
+      }}, 80);
+      wizardStep = 1;
+    }}
+    function advanceWizard() {{
+      wizardStep += 1;
+      document.getElementById('step-details').hidden = wizardStep !== 1;
+      document.getElementById('step-elements').hidden = wizardStep !== 2;
+      document.getElementById('step-checks').hidden = wizardStep !== 3;
+      document.getElementById('step-visibility').hidden = wizardStep !== 4;
+      document.getElementById('next-button').hidden = (wizardStep >= 4);
+      document.getElementById('done-button').hidden = (wizardStep < 4);
+    }}
+    async function saveVideo() {{
+      const title = document.getElementById('yt-title').innerText.trim();
+      const desc = document.getElementById('yt-desc').innerText.trim();
+      const visEl = document.querySelector('#step-visibility input[type="radio"]:checked');
+      const visibility = visEl ? visEl.value : 'private';
+      const mfkEl = document.querySelector('#step-details input[type="radio"]:checked');
+      const made_for_kids = mfkEl ? mfkEl.value : '';
+      const vidId = 'mockVid' + String(Date.now()).slice(-6);
+      const url = 'https://youtu.be/' + vidId;
+      document.getElementById('yt-share-link').href = url;
+      document.getElementById('yt-share-link').textContent = url;
+      await fetch('/studio/api/upload', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{ title, description: desc, visibility, made_for_kids, url }})
+      }});
+      document.getElementById('close-dlg-btn').hidden = false;
+    }}
+  </script>
+</body>
+</html>
+"""
+
+
+def _render_mock_studio_content_html(server: ThreadingHTTPServer) -> str:
+    """Render YouTube Studio Content list reflecting uploaded mock videos."""
+    videos = list(getattr(server, "_mock_studio_videos", []))
+    rows = []
+    for v in videos:
+        title = html.escape(str(v.get("title") or ""))
+        vis = html.escape(str(v.get("visibility") or "private"))
+        url = html.escape(str(v.get("url") or ""))
+        mfk = html.escape(str(v.get("made_for_kids") or ""))
+        rows.append(
+            f'<tr role="row"><td><a href="{url}">{title}</a></td><td>{vis}</td><td>{mfk}</td></tr>'
+        )
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><title>Channel content - YouTube Studio</title></head>
+<body>
+  <h1>Channel content</h1>
+  <table role="table">
+    <thead><tr><th>Video</th><th>Visibility</th><th>Audience</th></tr></thead>
+    <tbody>{''.join(rows)}</tbody>
+  </table>
+</body></html>
+"""
+
+
 def _render_mock_forms_view_html(server: ThreadingHTTPServer) -> str:
     """Render responder view showing saved mock form title, optional email prompt, and question blocks."""
     import html
@@ -868,6 +1024,161 @@ def _render_mock_forms_modern_editor_html(server: ThreadingHTTPServer) -> str:
 """
 
 
+def _render_mock_studio_html(server: ThreadingHTTPServer, mode: str = "normal") -> str:
+    """Render a local mock YouTube Studio page mimicking Create -> Upload wizard & stop pages."""
+    if mode == "limit":
+        return """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><title>YouTube Studio</title></head>
+<body><h1>Channel dashboard</h1><p role="alert">Daily upload limit reached. Try again in 24 hours.</p></body></html>"""
+    if mode == "verify":
+        return """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><title>YouTube Studio</title></head>
+<body><h1>Channel verification</h1><p>Verify your phone number to unlock intermediate features before uploading.</p></body></html>"""
+    if mode == "policy":
+        return """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><title>YouTube Studio</title></head>
+<body><h1>Upload blocked</h1><p>Copyright strike detected: Community Guidelines / policy block.</p></body></html>"""
+
+    fail_flag = "true" if mode == "fail" else "false"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>YouTube Studio</title></head>
+<body>
+  <header>
+    <h1>Channel dashboard</h1>
+    <button type="button" id="create-btn" aria-label="Create" onclick="toggleCreateMenu()">Create</button>
+    <div id="create-menu" role="menu" hidden>
+      <button type="button" role="menuitem" onclick="openUploadDialog()">Upload videos</button>
+    </div>
+  </header>
+
+  <dialog id="upload-dlg" aria-label="Upload videos">
+    <h2>Upload videos</h2>
+    <div id="step-pick">
+      <button type="button" id="select-files-button" onclick="document.getElementById('yt-file-inp').click()">Select files</button>
+      <input type="file" id="yt-file-inp" onchange="onFilePicked()" />
+    </div>
+    <p id="upload-status"></p>
+
+    <div id="step-details" hidden>
+      <label for="yt-title">Title (required)</label>
+      <div id="yt-title" role="textbox" contenteditable="true" aria-label="Add a title that describes your video"></div>
+      <label for="yt-desc">Description</label>
+      <div id="yt-desc" role="textbox" contenteditable="true" aria-label="Tell viewers about your video"></div>
+      <fieldset>
+        <legend>Audience</legend>
+        <label><input type="radio" name="VIDEO_MADE_FOR_KIDS_MFK" value="yes" role="radio" aria-label="Yes, it's made for kids" /> Yes, it's made for kids</label>
+        <label><input type="radio" name="VIDEO_MADE_FOR_KIDS_NOT_MFK" value="no" role="radio" aria-label="No, it's not made for kids" /> No, it's not made for kids</label>
+      </fieldset>
+    </div>
+
+    <div id="step-elements" hidden><h3>Video elements</h3></div>
+    <div id="step-checks" hidden><h3>Checks</h3><p>Checks complete. No issues found.</p></div>
+
+    <div id="step-visibility" hidden>
+      <h3>Visibility</h3>
+      <label><input type="radio" name="PRIVATE" value="private" role="radio" aria-label="Private" /> Private</label>
+      <label><input type="radio" name="UNLISTED" value="unlisted" role="radio" aria-label="Unlisted" /> Unlisted</label>
+      <label><input type="radio" name="PUBLIC" value="public" role="radio" aria-label="Public" /> Public</label>
+      <div>Video link: <a id="yt-share-link" href="https://youtu.be/mockVid001">https://youtu.be/mockVid001</a></div>
+    </div>
+
+    <footer>
+      <button type="button" id="next-button" hidden onclick="advanceWizard()">Next</button>
+      <button type="button" id="done-button" hidden onclick="saveVideo()">Save</button>
+      <button type="button" id="close-dlg-btn" hidden onclick="closeUploadDialog()">Close</button>
+    </footer>
+  </dialog>
+
+  <script>
+    let wizardStep = 0;
+    const failUpload = {fail_flag};
+    function toggleCreateMenu() {{
+      const m = document.getElementById('create-menu');
+      m.hidden = !m.hidden;
+    }}
+    function openUploadDialog() {{
+      document.getElementById('create-menu').hidden = true;
+      const d = document.getElementById('upload-dlg');
+      d.setAttribute('open', 'open');
+      wizardStep = 0;
+    }}
+    function closeUploadDialog() {{
+      const d = document.getElementById('upload-dlg');
+      d.removeAttribute('open');
+    }}
+    function onFilePicked() {{
+      const inp = document.getElementById('yt-file-inp');
+      if (!inp.files || inp.files.length === 0) return;
+      if (failUpload) {{
+        document.getElementById('upload-status').textContent = 'Upload failed';
+        return;
+      }}
+      const name = inp.files[0].name.replace(/\\.[^.]+$/, '');
+      document.getElementById('yt-title').innerText = name;
+      document.getElementById('step-pick').hidden = true;
+      document.getElementById('step-details').hidden = false;
+      document.getElementById('next-button').hidden = false;
+      document.getElementById('upload-status').textContent = 'Uploading 50%';
+      setTimeout(() => {{
+        document.getElementById('upload-status').textContent = 'Upload complete';
+      }}, 80);
+      wizardStep = 1;
+    }}
+    function advanceWizard() {{
+      wizardStep += 1;
+      document.getElementById('step-details').hidden = wizardStep !== 1;
+      document.getElementById('step-elements').hidden = wizardStep !== 2;
+      document.getElementById('step-checks').hidden = wizardStep !== 3;
+      document.getElementById('step-visibility').hidden = wizardStep !== 4;
+      document.getElementById('next-button').hidden = (wizardStep >= 4);
+      document.getElementById('done-button').hidden = (wizardStep < 4);
+    }}
+    async function saveVideo() {{
+      const title = document.getElementById('yt-title').innerText.trim();
+      const desc = document.getElementById('yt-desc').innerText.trim();
+      const visEl = document.querySelector('#step-visibility input[type="radio"]:checked');
+      const visibility = visEl ? visEl.value : 'private';
+      const mfkEl = document.querySelector('#step-details input[type="radio"]:checked');
+      const made_for_kids = mfkEl ? mfkEl.value : '';
+      const vidId = 'mockVid' + String(Date.now()).slice(-6);
+      const url = 'https://youtu.be/' + vidId;
+      document.getElementById('yt-share-link').href = url;
+      document.getElementById('yt-share-link').textContent = url;
+      await fetch('/studio/api/upload', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{ title, description: desc, visibility, made_for_kids, url }})
+      }});
+      document.getElementById('close-dlg-btn').hidden = false;
+    }}
+  </script>
+</body>
+</html>
+"""
+
+
+def _render_mock_studio_content_html(server: ThreadingHTTPServer) -> str:
+    """Render YouTube Studio Content list reflecting uploaded mock videos."""
+    videos = list(getattr(server, "_mock_studio_videos", []))
+    rows = []
+    for v in videos:
+        title = html.escape(str(v.get("title") or ""))
+        vis = html.escape(str(v.get("visibility") or "private"))
+        url = html.escape(str(v.get("url") or ""))
+        mfk = html.escape(str(v.get("made_for_kids") or ""))
+        rows.append(
+            f'<tr role="row"><td><a href="{url}">{title}</a></td><td>{vis}</td><td>{mfk}</td></tr>'
+        )
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><title>Channel content - YouTube Studio</title></head>
+<body>
+  <h1>Channel content</h1>
+  <table role="table">
+    <thead><tr><th>Video</th><th>Visibility</th><th>Audience</th></tr></thead>
+    <tbody>{''.join(rows)}</tbody>
+  </table>
+</body></html>
+"""
+
+
 class _TestRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler serving local browser test routes."""
 
@@ -914,6 +1225,18 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self._send_html(SCRAPE_TABLE_HTML)
         elif self.path == "/scrape-list":
             self._send_html(SCRAPE_LIST_HTML)
+        elif self.path.startswith("/studio/content"):
+            self._send_html(_render_mock_studio_content_html(self.server))  # type: ignore[arg-type]
+        elif self.path.startswith("/studio/limit"):
+            self._send_html(_render_mock_studio_html(self.server, mode="limit"))  # type: ignore[arg-type]
+        elif self.path.startswith("/studio/verify"):
+            self._send_html(_render_mock_studio_html(self.server, mode="verify"))  # type: ignore[arg-type]
+        elif self.path.startswith("/studio/policy"):
+            self._send_html(_render_mock_studio_html(self.server, mode="policy"))  # type: ignore[arg-type]
+        elif self.path.startswith("/studio/fail"):
+            self._send_html(_render_mock_studio_html(self.server, mode="fail"))  # type: ignore[arg-type]
+        elif self.path.startswith("/studio"):
+            self._send_html(_render_mock_studio_html(self.server, mode="normal"))  # type: ignore[arg-type]
         elif self.path == "/download":
             payload = b"Spark Stage 3 download test payload\n"
             self.send_response(200)
@@ -937,6 +1260,25 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
                 payload = json.loads(body)
                 if isinstance(payload, dict):
                     self.server._mock_form_state = payload  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            resp = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+        elif self.path == "/studio/api/upload":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length).decode("utf-8", errors="ignore")
+            try:
+                import json
+
+                payload = json.loads(body)
+                if isinstance(payload, dict):
+                    vids = getattr(self.server, "_mock_studio_videos", [])
+                    vids.append(payload)
+                    self.server._mock_studio_videos = vids  # type: ignore[attr-defined]
             except Exception:
                 pass
             resp = b'{"ok":true}'
@@ -982,14 +1324,16 @@ class LocalTestServer:
         """Start the local HTTP server on a background daemon thread."""
         self._server = ThreadingHTTPServer((self.host, self.port), _TestRequestHandler)
         self._server._mock_form_state = {"title": "Untitled form", "description": "", "questions": []}  # type: ignore[attr-defined]
+        self._server._mock_studio_videos = []  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return self.base_url
 
     def reset_mock_form(self) -> None:
-        """Reset stored mock Google Form state on the test server."""
+        """Reset stored mock Google Form and mock YouTube Studio state on the test server."""
         if self._server is not None:
             self._server._mock_form_state = {"title": "Untitled form", "description": "", "questions": []}  # type: ignore[attr-defined]
+            self._server._mock_studio_videos = []  # type: ignore[attr-defined]
 
     def stop(self) -> None:
         """Shutdown and close the local HTTP server."""

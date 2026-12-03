@@ -3377,5 +3377,137 @@ def queue_cancel_cmd(
     console.print(f"[{YELLOW}]Cancelled queue '{q.queue_id}' (status={q.status}).[/]")
 
 
+@app.command(name="upload-youtube")
+def upload_youtube_cmd(
+    folder: Optional[str] = typer.Argument(None, help="Allowlisted folder containing videos to upload."),
+    ext: str = typer.Option("mp4,mov,mkv,webm", "--ext", help="Video extension filter."),
+    visibility: str = typer.Option("private", "--visibility", help="private (default), unlisted, or public."),
+    made_for_kids: Optional[str] = typer.Option(None, "--made-for-kids", help="REQUIRED: yes or no (never guessed)."),
+    title_mode: str = typer.Option("filename", "--title-mode", help="filename or template."),
+    title_template: str = typer.Option("{stem}", "--title-template", help="Template when --title-mode template."),
+    description: str = typer.Option("", "--description", help="Optional description template."),
+    playlist: Optional[str] = typer.Option(None, "--playlist", help="Optional playlist name."),
+    limit: Optional[int] = typer.Option(None, "--limit", help="Maximum number of videos to process."),
+    test: bool = typer.Option(False, "--test", help="Generate 3s dummy video via ffmpeg (requires SPARK_LIVE_TEST=1) and upload PRIVATE."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip preview confirmation (never skips PUBLIC or blocked checks)."),
+    show: bool = typer.Option(False, "--show", help="Show browser window."),
+    no_dashboard: bool = typer.Option(False, "--no-dashboard", help="Disable Rich Live dashboard."),
+    yolo: bool = typer.Option(False, "--yolo", help="Skip CAUTION prompts (never BLOCKED)."),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile name."),
+) -> None:
+    """Upload videos from an allowlisted folder to YouTube Studio one at a time."""
+    from spark_cli.providers.factory import get_provider
+    from spark_cli.recipes.runner import run_recipe
+    from spark_cli.recipes.youtube_upload import YouTubeUploadRecipe, prompt_made_for_kids
+    from spark_cli.safety import add_allowed_root, remove_allowed_root
+
+    print_banner()
+    cfg = load_config()
+    effective_headless = False if show else cfg.headless
+
+    temp_test_dir: Optional[Path] = None
+    added_temp_root = False
+    target_folder = folder
+
+    try:
+        if test:
+            if os.environ.get("SPARK_LIVE_TEST") != "1":
+                console.print(
+                    "[bold yellow]Live YouTube test skipped:[/bold yellow] set SPARK_LIVE_TEST=1 to run `--test`."
+                )
+                raise typer.Exit(code=1)
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if not ffmpeg_bin:
+                console.print(
+                    "[bold red]✘ ffmpeg is not installed.[/bold red] Install it with:\n"
+                    f"  [bold {CYAN}]sudo apt update && sudo apt install ffmpeg -y[/]"
+                )
+                raise typer.Exit(code=1)
+            temp_test_dir = Path(tempfile.mkdtemp(prefix="spark_yt_test_"))
+            dummy_video = temp_test_dir / "Spark Test - Delete Me.mp4"
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=blue:s=320x240:d=3",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=44100:cl=mono",
+                    "-shortest",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(dummy_video),
+                ],
+                capture_output=True,
+                check=True,
+            )
+            add_allowed_root(str(temp_test_dir))
+            added_temp_root = True
+            target_folder = str(temp_test_dir)
+            visibility = "private"
+            made_for_kids = made_for_kids or "no"
+            effective_headless = False
+
+        if not target_folder:
+            console.print("[bold red]✘ Missing <folder> argument (or pass --test with SPARK_LIVE_TEST=1).[/bold red]")
+            raise typer.Exit(code=1)
+
+        if not made_for_kids:
+            made_for_kids = prompt_made_for_kids(console=console)
+
+        recipe = YouTubeUploadRecipe()
+        provider = get_provider(cfg)
+        res = _run_async(
+            run_recipe(
+                recipe,
+                {
+                    "folder": target_folder,
+                    "ext": ext,
+                    "visibility": visibility,
+                    "made_for_kids": made_for_kids,
+                    "title_mode": title_mode,
+                    "title_template": title_template,
+                    "description_template": description,
+                    "playlist": playlist,
+                    "limit": limit,
+                    "yes": yes,
+                },
+                provider=provider,
+                config=cfg,
+                ui=console,
+                headless=effective_headless,
+                yolo=yolo,
+                profile=profile,
+                no_dashboard=no_dashboard,
+            )
+        )
+        if test and res.outputs:
+            for row in res.outputs.get("results") or []:
+                if row.get("url"):
+                    console.print(f"[{CYAN}]Test upload URL (delete when done):[/] {row['url']}")
+        if not res.success:
+            raise typer.Exit(code=1)
+    except PermissionError as err:
+        _handle_files_permission_error(err, target_folder or "")
+        raise typer.Exit(code=1)
+    except ValueError as err:
+        console.print(f"[bold red]✘ Invalid input:[/bold red] {err}")
+        raise typer.Exit(code=1)
+    finally:
+        if added_temp_root and temp_test_dir is not None:
+            try:
+                remove_allowed_root(str(temp_test_dir))
+            except Exception:
+                pass
+        if temp_test_dir is not None and temp_test_dir.exists():
+            shutil.rmtree(temp_test_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     app()

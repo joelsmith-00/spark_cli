@@ -19,6 +19,7 @@ from spark_cli.recipes.forms.google_form import GoogleFormRecipe
 from spark_cli.recipes.loader import discover_user_recipes
 from spark_cli.recipes.page_summarizer import PageSummarizerRecipe
 from spark_cli.recipes.quiz_from_pdf import QuizFromPdfRecipe
+from spark_cli.recipes.youtube_upload import YouTubeUploadRecipe
 
 _URL_IN_TASK_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 
@@ -31,6 +32,7 @@ def get_builtin_recipes() -> list[Recipe]:
         AttendanceFormRecipe(),
         QuizFromPdfRecipe(),
         DataScraperRecipe(),
+        YouTubeUploadRecipe(),
     ]
 
 
@@ -264,5 +266,31 @@ async def extract_recipe_inputs(
 
     if "topic" in input_names and not extracted.get("topic"):
         extracted["topic"] = (task or "").strip()
+
+    if recipe.name == "youtube-upload":
+        t_low = (task or "").lower()
+        # Deterministic folder path extraction
+        if not extracted.get("folder"):
+            m_path = re.search(r"([~/][^\s'\"]+)", task or "")
+            if m_path:
+                extracted["folder"] = m_path.group(1).rstrip(".,;)")
+        # Default visibility is strictly private unless user explicitly named unlisted/public
+        if "public" in t_low:
+            extracted["visibility"] = "public"
+        elif "unlisted" in t_low:
+            extracted["visibility"] = "unlisted"
+        else:
+            extracted["visibility"] = "private"
+        # NEVER let 3B LLM guess made_for_kids! Only keep if explicitly stated in task
+        if "not made for kids" in t_low or "--made-for-kids no" in t_low:
+            extracted["made_for_kids"] = "no"
+        elif "yes, made for kids" in t_low or "--made-for-kids yes" in t_low:
+            extracted["made_for_kids"] = "yes"
+        else:
+            extracted["made_for_kids"] = None
+        if not extracted.get("limit"):
+            m_lim = re.search(r"\blimit\s+(\d+)\b", t_low)
+            if m_lim:
+                extracted["limit"] = int(m_lim.group(1))
 
     return recipe.resolve_inputs(extracted)
