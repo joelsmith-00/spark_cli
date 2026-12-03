@@ -1,0 +1,780 @@
+"""Deterministic Google Forms browser builder using semantic ARIA/text locators."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import urlparse
+
+from playwright.async_api import Locator, Page
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+
+from spark_cli.agent.actions import ClickAction
+from spark_cli.agent.snapshot import Snapshot, SnapshotElement
+from spark_cli.browser.errors import SparkBrowserError
+from spark_cli.browser.handoff import detect_blocker, wait_for_human
+from spark_cli.browser.session import BrowserSession
+from spark_cli.config import SparkConfig, get_outputs_dir, get_screenshots_dir, load_config
+from spark_cli.providers.base import BaseProvider
+from spark_cli.recipes.forms.spec import CHOICE_QUESTION_TYPES, FormSpec, Question
+from spark_cli.recipes.locators import force_english_url
+from spark_cli.recipes.steps import NonRetryableStepError, Step, execute_recipe_steps
+from spark_cli.safety import Risk, RiskLevel, classify
+from spark_cli.ui.theme import CYAN, GREEN, PURPLE, RED, YELLOW, create_console
+
+DEFAULT_FORMS_HOME_URL = "https://docs.google.com/forms/u/0/?hl=en"
+
+GOOGLE_TYPE_LABELS: dict[str, str] = {
+    "short_answer": "Short answer",
+    "paragraph": "Paragraph",
+    "multiple_choice": "Multiple choice",
+    "checkboxes": "Checkboxes",
+    "dropdown": "Dropdown",
+    "linear_scale": "Linear scale",
+    "date": "Date",
+    "time": "Time",
+}
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """Copy ``text`` to system clipboard using xclip, xsel, wl-copy, or pyperclip."""
+    if not text:
+        return False
+    for cmd in (
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    ):
+        if shutil.which(cmd[0]):
+            try:
+                proc = subprocess.run(cmd, input=text.encode("utf-8"), check=False, timeout=3)
+                if proc.returncode == 0:
+                    return True
+            except Exception:
+                continue
+    try:
+        import pyperclip  # type: ignore[import-not-found]
+
+        pyperclip.copy(text)
+        return True
+    except Exception:
+        return False
+
+
+def assert_action_not_sharing(label: str, url: str = "") -> None:
+    """Enforce recipe rule: NEVER change sharing permissions, add collaborators, or send invites."""
+    snap = Snapshot(
+        url=url,
+        elements=[SnapshotElement(id=1, tag="button", role="button", label=label)],
+    )
+    risk = classify(ClickAction(action="click", id=1), snap, task="google form", url=url, in_recipe=True)
+    if risk.level == RiskLevel.BLOCKED:
+        raise SparkBrowserError(f"Blocked by recipe safety policy: {risk.reason}")
+
+
+async def _capture_failure_screenshot(
+    page: Page,
+    step_name: str,
+    locator_desc: str,
+    state: dict[str, Any],
+    run_dir: Optional[Path] = None,
+) -> Optional[str]:
+    """Save failure screenshot and record diagnostic fields in shared state."""
+    state["failed_step"] = step_name
+    state["failed_locator"] = locator_desc
+    try:
+        base_dir = run_dir or get_screenshots_dir()
+        base_dir.mkdir(parents=True, exist_ok=True)
+        safe_slug = re.sub(r"[^a-z0-9]+", "_", step_name.lower()).strip("_")[:40] or "step"
+        shot_path = base_dir / f"failure_{safe_slug}_{int(time.time())}.png"
+        await page.screenshot(path=str(shot_path))
+        state["failed_screenshot"] = str(shot_path)
+        return str(shot_path)
+    except Exception:
+        return None
+
+
+async def _is_signed_out_forms(page: Page) -> bool:
+    """Detect whether Google Forms redirected to sign-in or shows signed-out prompt."""
+    blocker = await detect_blocker(page)
+    if blocker == "login":
+        return True
+    try:
+        cur = (page.url or "").lower()
+        if "accounts.google.com" in cur or "/signin" in cur or "servicelogin" in cur:
+            return True
+        sign_in_btn = page.get_by_role("link", name=re.compile(r"^Sign in$", re.I)).first
+        if await sign_in_btn.count() > 0 and await sign_in_btn.is_visible():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def _find_first_visible(
+    root: Any,
+    candidates: list[tuple[str, Callable[[], Locator]]],
+    timeout_ms: int = 3000,
+) -> tuple[Locator, str]:
+    """Return the first matching visible Locator along with its description."""
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    while True:
+        for desc, factory in candidates:
+            try:
+                loc = factory().first
+                if await loc.count() > 0 and await loc.is_visible():
+                    return loc, desc
+            except Exception:
+                continue
+        if time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(0.15)
+    tried = " | ".join(d for d, _ in candidates)
+    raise SparkBrowserError(f"Locator not visible after {timeout_ms}ms: [{tried}]")
+
+
+async def _get_question_cards(page: Page) -> Locator:
+    """Return Locator matching question cards in both mock and real Google Forms."""
+    mock_cards = page.locator("[data-question-card]")
+    if await mock_cards.count() > 0:
+        return mock_cards
+    real_cards = page.locator('[role="listitem"]').filter(
+        has=page.locator('[aria-label="Question" i], [aria-label*="Question title" i]')
+    )
+    if await real_cards.count() > 0:
+        return real_cards
+    return page.locator('[role="region"]').filter(
+        has=page.locator('[aria-label="Question" i]')
+    )
+
+
+async def _fill_textbox(loc: Locator, value: str) -> None:
+    """Fill standard inputs, textareas, or contenteditable Google Forms textboxes."""
+    await loc.scroll_into_view_if_needed()
+    await loc.click()
+    try:
+        await loc.fill(value)
+    except Exception:
+        await loc.press("Control+a")
+        await loc.press("Backspace")
+        if value:
+            await loc.type(value, delay=10)
+
+
+async def _set_question_type(page: Page, card: Locator, q: Question, state: dict[str, Any]) -> None:
+    """Select the target question type in the card's dropdown using ARIA role + option text."""
+    target_label = GOOGLE_TYPE_LABELS[q.type]
+    type_btn, _ = await _find_first_visible(
+        card,
+        [
+            ('role=combobox name~"Question type"', lambda: card.get_by_role("combobox", name=re.compile(r"Question type", re.I))),
+            ('role=listbox name~"Question type"', lambda: card.get_by_role("listbox", name=re.compile(r"Question type", re.I))),
+            ('[aria-label*="Question type" i]', lambda: card.locator('[aria-label*="Question type" i]')),
+        ],
+        timeout_ms=4000,
+    )
+    current_label = (await type_btn.inner_text() or "").strip()
+    if target_label.lower() in current_label.lower():
+        return
+
+    await type_btn.click()
+    opt_pat = re.compile(rf"^\s*{re.escape(target_label)}\s*$", re.I)
+    opt_loc, _ = await _find_first_visible(
+        page,
+        [
+            (f'card role=option name="{target_label}"', lambda: card.get_by_role("option", name=opt_pat)),
+            (f'page role=option name="{target_label}"', lambda: page.get_by_role("option", name=opt_pat)),
+            (f'menuitem/text="{target_label}"', lambda: page.locator('[role="option"], [role="menuitem"]').filter(has_text=opt_pat)),
+        ],
+        timeout_ms=4000,
+    )
+    await opt_loc.click()
+
+
+async def _fill_choice_options(card: Locator, options: list[str]) -> None:
+    """Populate 2-8 choice options inside a question card."""
+    opt_selector = (
+        '.options-list input[type="text"], '
+        'input[aria-label^="Option " i], '
+        'input[aria-label="Option value" i]'
+    )
+    for idx, opt_text in enumerate(options):
+        existing = card.locator(opt_selector)
+        count = await existing.count()
+        if idx < count:
+            target_inp = existing.nth(idx)
+        else:
+            add_btn, _ = await _find_first_visible(
+                card,
+                [
+                    ('role=button exact "Add option"', lambda: card.get_by_role("button", name=re.compile(r"^\s*Add option\s*$", re.I))),
+                    ('input placeholder="Add option"', lambda: card.locator('input[placeholder*="Add option" i]')),
+                    ('text exact "Add option"', lambda: card.get_by_text(re.compile(r"^\s*Add option\s*$", re.I))),
+                ],
+                timeout_ms=3000,
+            )
+            await add_btn.click()
+            await asyncio.sleep(0.15)
+            existing = card.locator(opt_selector)
+            new_count = await existing.count()
+            if new_count <= idx:
+                raise SparkBrowserError(
+                    f"Clicking 'Add option' did not create option input #{idx + 1}."
+                )
+            target_inp = existing.nth(new_count - 1)
+        await _fill_textbox(target_inp, opt_text)
+
+
+async def _set_required_toggle(card: Locator, desired: bool) -> None:
+    """Toggle the Required switch to match ``desired``."""
+    try:
+        req_loc, _ = await _find_first_visible(
+            card,
+            [
+                ('role=switch name="Required"', lambda: card.get_by_role("switch", name=re.compile(r"Required", re.I))),
+                ('[aria-label="Required" i]', lambda: card.locator('[aria-label="Required" i]')),
+            ],
+            timeout_ms=2500,
+        )
+    except SparkBrowserError:
+        return
+    aria_checked = (await req_loc.get_attribute("aria-checked") or "").lower()
+    is_checked = aria_checked == "true"
+    if not aria_checked:
+        try:
+            is_checked = await req_loc.is_checked()
+        except Exception:
+            is_checked = False
+    if is_checked != desired:
+        await req_loc.click()
+
+
+def _step_failure_handler(step_name: str, state: dict[str, Any], run_dir: Optional[Path] = None):
+    """Wrap locator operations so step name, locator string, and screenshot path are preserved on error."""
+    async def _capture(page: Page, locator_desc: str) -> None:
+        await _capture_failure_screenshot(page, step_name, locator_desc, state, run_dir=run_dir)
+    return _capture
+
+
+async def build_google_form(
+    spec: FormSpec,
+    session: BrowserSession,
+    *,
+    forms_home_url: str = DEFAULT_FORMS_HOME_URL,
+    provider: Optional[BaseProvider] = None,
+    config: Optional[SparkConfig] = None,
+    ui: Optional[Console] = None,
+    dashboard: Optional[Any] = None,
+    logger: Optional[Any] = None,
+    yolo: bool = False,
+    start_question_index: int = 0,
+    resume_edit_url: Optional[str] = None,
+    on_question_done: Optional[Callable[[int, str], Awaitable[None]]] = None,
+) -> dict[str, Any]:
+    """Deterministically build a Google Form from ``spec`` using Step retries & fallback."""
+    cfg = config or load_config()
+    out_console = ui or create_console()
+    target_home = force_english_url(forms_home_url)
+    run_dir = logger.run_dir if logger is not None else None
+    total_q = len(spec.questions)
+
+    shared_state: dict[str, Any] = {
+        "title": spec.title,
+        "question_count": total_q,
+        "edit_url": resume_edit_url or "",
+        "share_url": "",
+        "signed_out": False,
+        "completed_questions": start_question_index,
+        "run_dir": str(run_dir) if run_dir else "",
+    }
+
+    steps: list[Step] = []
+
+    if resume_edit_url and start_question_index > 0:
+        async def _open_resume_url(sess: BrowserSession, state: dict[str, Any]) -> str:
+            url = force_english_url(resume_edit_url)
+            await sess.goto(url)
+            if await _is_signed_out_forms(sess.page):
+                state["signed_out"] = True
+                await wait_for_human(sess, "Run `spark login google` or sign in now", console=out_console)
+            state["edit_url"] = sess.page.url
+            return state["edit_url"]
+
+        steps.append(
+            Step(
+                name="Open existing form draft for resume",
+                action_fn=_open_resume_url,
+                fallback_goal=f"Open {resume_edit_url} and ensure the form editor is loaded",
+                risk_hint=Risk(
+                    level=RiskLevel.CAUTION,
+                    kind="create_edit",
+                    reason="Resume editing Google Form",
+                ),
+            )
+        )
+    else:
+        async def _open_forms_home(sess: BrowserSession, state: dict[str, Any]) -> str:
+            await sess.goto(target_home)
+            if await _is_signed_out_forms(sess.page):
+                state["signed_out"] = True
+                out_console.print(f"[{YELLOW}]Google sign-in required: Run `spark login google` or sign in now[/]")
+                try:
+                    await wait_for_human(
+                        sess,
+                        "Run `spark login google` or sign in now",
+                        console=out_console,
+                    )
+                except Exception as exc:
+                    await _capture_failure_screenshot(
+                        sess.page,
+                        "Open Google Forms home",
+                        "Google Sign-In / accounts.google.com",
+                        state,
+                        run_dir=run_dir,
+                    )
+                    raise NonRetryableStepError(
+                        f"Google sign-in required (Run `spark login google` or sign in now): {exc}"
+                    ) from exc
+                if await _is_signed_out_forms(sess.page):
+                    await _capture_failure_screenshot(
+                        sess.page,
+                        "Open Google Forms home",
+                        "Google Sign-In / accounts.google.com",
+                        state,
+                        run_dir=run_dir,
+                    )
+                    raise NonRetryableStepError(
+                        "Still on Google sign-in page. Run `spark login google` and retry."
+                    )
+            return sess.page.url
+
+        async def _verify_forms_home(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+            return not await _is_signed_out_forms(sess.page)
+
+        steps.append(
+            Step(
+                name="Open Google Forms home",
+                action_fn=_open_forms_home,
+                check_fn=_verify_forms_home,
+                fallback_goal="Open Google Forms home page and ensure user is signed in",
+            )
+        )
+
+        async def _start_blank_form(sess: BrowserSession, state: dict[str, Any]) -> str:
+            loc_desc = 'role=button name="Blank form"'
+            try:
+                blank_btn, loc_desc = await _find_first_visible(
+                    sess.page,
+                    [
+                        ('role=button name="Blank form"', lambda: sess.page.get_by_role("button", name=re.compile(r"Blank form", re.I))),
+                        ('role=option name="Blank form"', lambda: sess.page.get_by_role("option", name=re.compile(r"Blank form", re.I))),
+                        ('[aria-label*="Blank form" i]', lambda: sess.page.locator('[aria-label*="Blank form" i]')),
+                        ('text="Blank form"', lambda: sess.page.get_by_text(re.compile(r"^\s*Blank form\s*$", re.I))),
+                    ],
+                    timeout_ms=6000,
+                )
+                await blank_btn.click()
+                await _find_first_visible(
+                    sess.page,
+                    [('[aria-label="Form title" i]', lambda: sess.page.locator('[aria-label="Form title" i]'))],
+                    timeout_ms=8000,
+                )
+                state["edit_url"] = sess.page.url
+                return state["edit_url"]
+            except Exception:
+                await _capture_failure_screenshot(
+                    sess.page, "Start Blank form", loc_desc, state, run_dir=run_dir
+                )
+                raise
+
+        async def _verify_blank_form(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+            loc = sess.page.locator('[aria-label="Form title" i]').first
+            return await loc.count() > 0 and await loc.is_visible()
+
+        steps.append(
+            Step(
+                name="Start Blank form",
+                action_fn=_start_blank_form,
+                check_fn=_verify_blank_form,
+                fallback_goal="Click 'Blank form' to open a new Google Form editor",
+                risk_hint=Risk(
+                    level=RiskLevel.CAUTION,
+                    kind="create_edit",
+                    reason="Create a new Google Form on docs.google.com",
+                ),
+            )
+        )
+
+        async def _set_title_description(sess: BrowserSession, state: dict[str, Any]) -> str:
+            loc_desc = '[aria-label="Form title" i]'
+            try:
+                title_loc, loc_desc = await _find_first_visible(
+                    sess.page,
+                    [
+                        ('[aria-label="Form title" i]', lambda: sess.page.locator('[aria-label="Form title" i]')),
+                        ('role=textbox name="Form title"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form title", re.I))),
+                    ],
+                    timeout_ms=5000,
+                )
+                await _fill_textbox(title_loc, spec.title)
+                if spec.description:
+                    desc_loc, loc_desc = await _find_first_visible(
+                        sess.page,
+                        [
+                            ('[aria-label="Form description" i]', lambda: sess.page.locator('[aria-label="Form description" i]')),
+                            ('role=textbox name="Form description"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form description", re.I))),
+                        ],
+                        timeout_ms=4000,
+                    )
+                    await _fill_textbox(desc_loc, spec.description)
+                state["edit_url"] = sess.page.url
+                return spec.title
+            except Exception:
+                await _capture_failure_screenshot(
+                    sess.page, "Set title and description", loc_desc, state, run_dir=run_dir
+                )
+                raise
+
+        async def _verify_title(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+            try:
+                title_loc = sess.page.locator('[aria-label="Form title" i]').first
+                val = await title_loc.input_value() if await title_loc.evaluate("el => 'value' in el") else await title_loc.inner_text()
+                return spec.title.lower() in (val or "").lower()
+            except Exception:
+                return False
+
+        steps.append(
+            Step(
+                name="Set form title and description",
+                action_fn=_set_title_description,
+                check_fn=_verify_title,
+                fallback_goal=f"Set the form title to '{spec.title}' and description to '{spec.description}'",
+            )
+        )
+
+    # Question steps (with "question i/N" progress label for dashboard)
+    for q_idx in range(start_question_index, total_q):
+        q = spec.questions[q_idx]
+        q_num = q_idx + 1
+        step_label = f"Add question {q_num}/{total_q}: {q.text[:35]}"
+
+        async def _add_single_question(
+            sess: BrowserSession,
+            state: dict[str, Any],
+            _q: Question = q,
+            _q_idx: int = q_idx,
+            _q_num: int = q_num,
+            _step_label: str = step_label,
+        ) -> str:
+            loc_desc = f"question {_q_num}/{total_q}"
+            try:
+                if dashboard is not None:
+                    dashboard.set_notice(f"question {_q_num}/{total_q}")
+
+                cards = await _get_question_cards(sess.page)
+                count = await cards.count()
+
+                use_existing_first = False
+                if _q_idx == 0 and count >= 1:
+                    first_card = cards.first
+                    q_inp = first_card.locator('[aria-label="Question" i]').first
+                    existing_val = ""
+                    if await q_inp.count() > 0:
+                        existing_val = (
+                            await q_inp.input_value()
+                            if await q_inp.evaluate("el => 'value' in el")
+                            else await q_inp.inner_text()
+                        ).strip()
+                    if existing_val in ("", "Question", "Untitled Question"):
+                        use_existing_first = True
+
+                if use_existing_first:
+                    card = cards.first
+                else:
+                    loc_desc = '[aria-label="Add question" i]'
+                    add_btn, loc_desc = await _find_first_visible(
+                        sess.page,
+                        [
+                            ('role=button name="Add question"', lambda: sess.page.get_by_role("button", name=re.compile(r"Add question", re.I))),
+                            ('[aria-label="Add question" i]', lambda: sess.page.locator('[aria-label="Add question" i]')),
+                        ],
+                        timeout_ms=5000,
+                    )
+                    prev_count = await cards.count()
+                    await add_btn.click()
+                    # Wait briefly for new question card to mount
+                    for _ in range(20):
+                        cards = await _get_question_cards(sess.page)
+                        if await cards.count() > prev_count:
+                            break
+                        await asyncio.sleep(0.1)
+                    card = cards.nth(_q_idx if await cards.count() > _q_idx else (await cards.count() - 1))
+
+                loc_desc = f'card[{_q_idx}] [aria-label="Question" i]'
+                q_inp, loc_desc = await _find_first_visible(
+                    card,
+                    [
+                        ('[aria-label="Question" i]', lambda: card.locator('[aria-label="Question" i]')),
+                        ('role=textbox name="Question"', lambda: card.get_by_role("textbox", name=re.compile(r"^Question", re.I))),
+                    ],
+                    timeout_ms=4000,
+                )
+                await _fill_textbox(q_inp, _q.text)
+
+                loc_desc = f'card[{_q_idx}] type={_q.type}'
+                await _set_question_type(sess.page, card, _q, state)
+
+                if _q.type in CHOICE_QUESTION_TYPES and _q.options:
+                    loc_desc = f'card[{_q_idx}] options ({len(_q.options)})'
+                    await _fill_choice_options(card, _q.options)
+
+                loc_desc = f'card[{_q_idx}] switch Required'
+                await _set_required_toggle(card, _q.required)
+
+                state["completed_questions"] = _q_num
+                state["edit_url"] = sess.page.url
+                if on_question_done is not None:
+                    await on_question_done(_q_num, sess.page.url)
+                return _q.text
+            except Exception:
+                await _capture_failure_screenshot(
+                    sess.page, _step_label, loc_desc, state, run_dir=run_dir
+                )
+                raise
+
+        async def _verify_single_question(
+            sess: BrowserSession,
+            state: dict[str, Any],
+            _res: Any,
+            _q: Question = q,
+        ) -> bool:
+            cards = await _get_question_cards(sess.page)
+            count = await cards.count()
+            for c_i in range(count):
+                inp = cards.nth(c_i).locator('[aria-label="Question" i]').first
+                if await inp.count() == 0:
+                    continue
+                val = (
+                    await inp.input_value()
+                    if await inp.evaluate("el => 'value' in el")
+                    else await inp.inner_text()
+                ).strip()
+                if _q.text.lower() in val.lower():
+                    return True
+            return False
+
+        steps.append(
+            Step(
+                name=step_label,
+                action_fn=_add_single_question,
+                check_fn=_verify_single_question,
+                fallback_goal=f"Add form question #{q_num}: '{q.text}' ({q.type})",
+            )
+        )
+
+    # Autosave check & read edit URL
+    async def _wait_autosave(sess: BrowserSession, state: dict[str, Any]) -> str:
+        loc_desc = 'text~"Saved"'
+        try:
+            saved_pat = re.compile(r"All changes saved|^\s*Saved\s*$", re.I)
+            await _find_first_visible(
+                sess.page,
+                [('text~"Saved"', lambda: sess.page.get_by_text(saved_pat))],
+                timeout_ms=8000,
+            )
+            state["edit_url"] = sess.page.url
+            return state["edit_url"]
+        except Exception:
+            await _capture_failure_screenshot(
+                sess.page, "Wait for autosave", loc_desc, state, run_dir=run_dir
+            )
+            raise
+
+    steps.append(
+        Step(
+            name="Wait for autosave & read edit URL",
+            action_fn=_wait_autosave,
+            fallback_goal="Wait until Google Forms shows Saved and record the current edit URL",
+        )
+    )
+
+    # Open Send dialog & extract responder link (NO sharing changes)
+    async def _extract_share_link(sess: BrowserSession, state: dict[str, Any]) -> str:
+        assert_action_not_sharing("Send", sess.page.url)
+        loc_desc = 'role=button name="Send"'
+        try:
+            send_btn, loc_desc = await _find_first_visible(
+                sess.page,
+                [
+                    ('role=button exact "Send"', lambda: sess.page.get_by_role("button", name=re.compile(r"^\s*Send\s*$", re.I))),
+                    ('[aria-label="Send" i]', lambda: sess.page.locator('[aria-label="Send" i]')),
+                ],
+                timeout_ms=5000,
+            )
+            await send_btn.click()
+
+            loc_desc = 'role=dialog "Send form"'
+            dlg, loc_desc = await _find_first_visible(
+                sess.page,
+                [('role=dialog', lambda: sess.page.get_by_role("dialog"))],
+                timeout_ms=5000,
+            )
+
+            # Switch to Link tab if present
+            link_tabs = dlg.locator('[role="tab"][aria-label*="Link" i], button[aria-label*="Link" i], [role="tab"]:has-text("Link")')
+            if await link_tabs.count() > 0:
+                await link_tabs.first.click()
+            elif await dlg.locator('[role="tab"]').count() >= 2:
+                await dlg.locator('[role="tab"]').nth(1).click()
+
+            # Check Shorten URL if offered
+            shorten_cb = dlg.locator('[role="checkbox"][aria-label*="Shorten" i], input[type="checkbox"][aria-label*="Shorten" i]')
+            if await shorten_cb.count() > 0 and await shorten_cb.first.is_visible():
+                try:
+                    checked = await shorten_cb.first.is_checked()
+                except Exception:
+                    checked = (await shorten_cb.first.get_attribute("aria-checked") or "").lower() == "true"
+                if not checked:
+                    await shorten_cb.first.click()
+                    await asyncio.sleep(0.25)
+
+            loc_desc = 'dialog responder link input'
+            link_inp, loc_desc = await _find_first_visible(
+                dlg,
+                [
+                    ('dialog input[aria-label*="Link" i]', lambda: dlg.locator('input[aria-label*="Link" i]')),
+                    ('dialog input[readonly]', lambda: dlg.locator('input[readonly]')),
+                    ('dialog input[type="text"]', lambda: dlg.locator('input[type="text"]')),
+                ],
+                timeout_ms=4000,
+            )
+            share_url = (await link_inp.input_value()).strip()
+            if not share_url.startswith(("http://", "https://")):
+                raise SparkBrowserError(f"Extracted responder link is not an HTTP URL: {share_url!r}")
+            state["share_url"] = share_url
+
+            # Close dialog WITHOUT modifying sharing permissions
+            close_btn = dlg.locator('button[aria-label*="Close" i], button[aria-label*="Cancel" i], button:has-text("Close")')
+            if await close_btn.count() > 0 and await close_btn.first.is_visible():
+                await close_btn.first.click()
+            else:
+                await sess.page.keyboard.press("Escape")
+            return share_url
+        except Exception:
+            await _capture_failure_screenshot(
+                sess.page, "Extract responder share link", loc_desc, state, run_dir=run_dir
+            )
+            raise
+
+    steps.append(
+        Step(
+            name="Extract responder link via Send dialog",
+            action_fn=_extract_share_link,
+            fallback_goal="Open Send dialog, switch to Link tab, copy the responder URL, and close dialog",
+        )
+    )
+
+    all_ok, progress, final_state, step_results = await execute_recipe_steps(
+        recipe_name="google-form",
+        steps=steps,
+        inputs={"title": spec.title, "questions": total_q, "url": target_home},
+        session=session,
+        provider=provider,
+        config=cfg,
+        ui=out_console,
+        dashboard=dashboard,
+        logger=logger,
+        state=shared_state,
+        yolo=yolo,
+    )
+
+    failed_step = final_state.get("failed_step")
+    failed_locator = final_state.get("failed_locator")
+    failed_screenshot = final_state.get("failed_screenshot")
+    if not all_ok and not failed_step:
+        for sr, st in zip(step_results, steps):
+            if not sr.ok:
+                failed_step = st.name
+                break
+
+    return {
+        "success": all_ok,
+        "title": spec.title,
+        "questions": total_q,
+        "edit_url": final_state.get("edit_url") or "",
+        "share_url": final_state.get("share_url") or "",
+        "steps_run": len(step_results),
+        "progress": progress,
+        "failed_step": failed_step,
+        "failed_locator": failed_locator,
+        "failed_screenshot": failed_screenshot,
+        "error": step_results[-1].message if (not all_ok and step_results) else "",
+    }
+
+
+def save_form_result_files(
+    result_payload: dict[str, Any],
+    *,
+    run_dir: Optional[Path] = None,
+    outputs_dir: Optional[Path] = None,
+) -> list[str]:
+    """Save Google Form build result.json to run folder and ~/.spark/outputs/forms/."""
+    saved: list[str] = []
+    if run_dir is not None:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        run_file = run_dir / "result.json"
+        run_file.write_text(json.dumps(result_payload, indent=2), encoding="utf-8")
+        saved.append(str(run_file))
+
+    forms_dir = (outputs_dir or get_outputs_dir()) / "forms"
+    forms_dir.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^a-z0-9]+", "-", str(result_payload.get("title") or "form").lower()).strip("-")[:40] or "form"
+    date_str = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    out_file = forms_dir / f"{slug}_{date_str}.json"
+    out_file.write_text(json.dumps(result_payload, indent=2), encoding="utf-8")
+    saved.append(str(out_file))
+    return saved
+
+
+def render_form_result_panel(
+    result_payload: dict[str, Any],
+    console: Optional[Console] = None,
+    *,
+    copied: bool = False,
+) -> None:
+    """Print Stage 2.5 styled Google Form Result Panel with TITLE, questions, EDIT LINK, SHARE LINK."""
+    out_console = console or create_console()
+    ok = bool(result_payload.get("success"))
+    lines = [
+        f"[bold]TITLE:[/bold] [{CYAN}]{result_payload.get('title', '')}[/]",
+        f"[bold]QUESTIONS:[/bold] {result_payload.get('questions', 0)}",
+        f"[bold]EDIT LINK:[/bold] {result_payload.get('edit_url') or '(none)'}",
+        f"[bold]SHARE LINK:[/bold] [{GREEN}]{result_payload.get('share_url') or '(none)'}[/]",
+    ]
+    if copied:
+        lines.append(f"[{YELLOW}]📋 Share link copied to clipboard.[/]")
+    if not ok:
+        if result_payload.get("failed_step"):
+            lines.append(f"[{RED}]FAILING STEP:[/] {result_payload['failed_step']}")
+        if result_payload.get("failed_locator"):
+            lines.append(f"[{RED}]FAILED LOCATOR:[/] {result_payload['failed_locator']}")
+        if result_payload.get("failed_screenshot"):
+            lines.append(f"[{RED}]SCREENSHOT:[/] {result_payload['failed_screenshot']}")
+
+    out_console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"[bold {YELLOW}]⚡ Google Form Result[/]",
+            border_style=PURPLE if ok else RED,
+            padding=(0, 2),
+        )
+    )

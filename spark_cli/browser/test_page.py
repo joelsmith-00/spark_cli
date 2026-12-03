@@ -234,6 +234,252 @@ def _build_long_list_html(count: int = 200) -> str:
 """
 
 
+MOCK_FORMS_HOME_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><title>Google Forms (Mock)</title></head>
+<body>
+  <h1>Start a new form</h1>
+  <button type="button" aria-label="Blank form" onclick="window.location.href='/forms/d/mock-form-123/edit?hl=en'">
+    Blank form
+  </button>
+</body></html>
+"""
+
+
+def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
+    """Render an interactive Google Forms Editor mock for local testing."""
+    host, port = server.server_address
+    base = f"http://{host}:{port}"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Untitled form - Google Forms</title>
+  <style>
+    body {{ font-family: sans-serif; margin: 20px; background: #f0ebf8; }}
+    .topbar {{ display: flex; gap: 12px; align-items: center; background: #fff; padding: 12px; border-radius: 8px; margin-bottom: 16px; }}
+    .card {{ background: #fff; padding: 16px; border-radius: 8px; margin-bottom: 12px; border-left: 4px solid #673ab7; }}
+    .opt-row {{ margin: 6px 0; }}
+    dialog {{ border: 1px solid #ccc; border-radius: 8px; padding: 16px; width: 480px; }}
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <span id="save-status">Saved</span>
+    <div role="tablist" aria-label="Form sections">
+      <button type="button" role="tab" aria-selected="true" onclick="showTab('questions')">Questions</button>
+      <button type="button" role="tab" aria-selected="false" onclick="showTab('responses')">Responses</button>
+      <button type="button" role="tab" aria-selected="false" onclick="showTab('settings')">Settings</button>
+    </div>
+    <button type="button" onclick="openSendDialog()">Send</button>
+    <button type="button" aria-label="Change sharing permissions">Change sharing permissions</button>
+  </div>
+
+  <div id="tab-questions">
+    <div class="card">
+      <input id="form-title" type="text" aria-label="Form title" value="Untitled form" oninput="scheduleSave()" />
+      <br /><br />
+      <textarea id="form-desc" aria-label="Form description" placeholder="Form description" oninput="scheduleSave()"></textarea>
+    </div>
+    <div id="questions-list"></div>
+    <button type="button" aria-label="Add question" onclick="addQuestionCard()">Add question</button>
+  </div>
+
+  <div id="tab-responses" hidden>
+    <div class="card">
+      <label><input type="checkbox" role="switch" aria-label="Collect email addresses" onchange="scheduleSave()" /> Collect email addresses</label>
+    </div>
+  </div>
+
+  <div id="tab-settings" hidden>
+    <div class="card">
+      <label><input type="checkbox" role="switch" aria-label="Make this a quiz" onchange="toggleQuizMode(this.checked)" /> Make this a quiz</label>
+    </div>
+  </div>
+
+  <dialog id="send-dialog" aria-label="Send form">
+    <h2>Send form</h2>
+    <div role="tablist">
+      <button type="button" role="tab" aria-label="Link" aria-selected="true">Link</button>
+    </div>
+    <p>
+      <input type="text" readonly aria-label="Link" id="share-link-input"
+             value="{base}/forms/d/e/mock-view-123/viewform" style="width:100%" />
+    </p>
+    <label>
+      <input type="checkbox" id="shorten-url" aria-label="Shorten URL" onchange="toggleShortenUrl(this.checked)" />
+      Shorten URL
+    </label>
+    <br /><br />
+    <button type="button" aria-label="Close" onclick="document.getElementById('send-dialog').close()">Close</button>
+  </dialog>
+
+  <script>
+    let qCounter = 0;
+    let isQuizMode = false;
+    let saveTimer = null;
+
+    function showTab(name) {{
+      document.getElementById('tab-questions').hidden = (name !== 'questions');
+      document.getElementById('tab-responses').hidden = (name !== 'responses');
+      document.getElementById('tab-settings').hidden = (name !== 'settings');
+    }}
+
+    function toggleQuizMode(on) {{
+      isQuizMode = !!on;
+      scheduleSave();
+    }}
+
+    function openSendDialog() {{
+      const dlg = document.getElementById('send-dialog');
+      if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', 'open');
+    }}
+
+    function toggleShortenUrl(shortOn) {{
+      const inp = document.getElementById('share-link-input');
+      inp.value = shortOn ? 'https://forms.gle/mockShort123' : '{base}/forms/d/e/mock-view-123/viewform';
+    }}
+
+    function scheduleSave() {{
+      const st = document.getElementById('save-status');
+      st.textContent = 'Saving...';
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => {{
+        st.textContent = 'Saved';
+        fetch('/forms/api/state', {{
+          method: 'POST',
+          headers: {{'Content-Type': 'application/json'}},
+          body: JSON.stringify(collectState())
+        }});
+      }}, 30);
+    }}
+
+    function selectQuestionType(card, typeName) {{
+      const btn = card.querySelector('[aria-label="Question type"]');
+      btn.textContent = typeName;
+      btn.setAttribute('aria-expanded', 'false');
+      card.querySelector('.type-menu').hidden = true;
+      const choiceArea = card.querySelector('.choice-area');
+      const isChoice = ['Multiple choice', 'Checkboxes', 'Dropdown'].includes(typeName);
+      choiceArea.hidden = !isChoice;
+      scheduleSave();
+    }}
+
+    function toggleTypeMenu(card) {{
+      const menu = card.querySelector('.type-menu');
+      const btn = card.querySelector('[aria-label="Question type"]');
+      const nowHidden = !menu.hidden;
+      menu.hidden = nowHidden;
+      btn.setAttribute('aria-expanded', String(!nowHidden));
+    }}
+
+    function addOptionToCard(card, valueText) {{
+      const list = card.querySelector('.options-list');
+      const idx = list.querySelectorAll('input').length + 1;
+      const row = document.createElement('div');
+      row.className = 'opt-row';
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.setAttribute('aria-label', 'Option ' + idx);
+      inp.value = valueText || ('Option ' + idx);
+      inp.oninput = scheduleSave;
+      row.appendChild(inp);
+      list.appendChild(row);
+      scheduleSave();
+      return inp;
+    }}
+
+    function addQuestionCard() {{
+      qCounter += 1;
+      const list = document.getElementById('questions-list');
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.setAttribute('data-question-card', String(qCounter));
+      card.setAttribute('role', 'region');
+      card.setAttribute('aria-label', 'Question ' + qCounter);
+      card.innerHTML = `
+        <input type="text" class="q-title" aria-label="Question" placeholder="Question" value="" oninput="scheduleSave()" />
+        <button type="button" role="combobox" aria-label="Question type" aria-expanded="false">Multiple choice</button>
+        <ul role="listbox" class="type-menu" aria-label="Question type options" hidden>
+          <li role="option" tabindex="0">Short answer</li>
+          <li role="option" tabindex="0">Paragraph</li>
+          <li role="option" tabindex="0">Multiple choice</li>
+          <li role="option" tabindex="0">Checkboxes</li>
+          <li role="option" tabindex="0">Dropdown</li>
+          <li role="option" tabindex="0">Linear scale</li>
+          <li role="option" tabindex="0">Date</li>
+          <li role="option" tabindex="0">Time</li>
+        </ul>
+        <div class="choice-area">
+          <div class="options-list"></div>
+          <button type="button" class="add-opt-btn">Add option</button>
+        </div>
+        <div style="margin-top:8px;">
+          <button type="button" role="switch" aria-label="Required" aria-checked="false" class="req-switch">Required</button>
+        </div>
+      `;
+      card.querySelector('[aria-label="Question type"]').onclick = () => toggleTypeMenu(card);
+      card.querySelectorAll('[role="option"]').forEach(opt => {{
+        opt.onclick = () => selectQuestionType(card, opt.textContent.trim());
+      }});
+      card.querySelector('.add-opt-btn').onclick = () => addOptionToCard(card, '');
+      const reqBtn = card.querySelector('.req-switch');
+      reqBtn.onclick = () => {{
+        const cur = reqBtn.getAttribute('aria-checked') === 'true';
+        reqBtn.setAttribute('aria-checked', String(!cur));
+        scheduleSave();
+      }};
+      list.appendChild(card);
+      addOptionToCard(card, 'Option 1');
+      return card;
+    }}
+
+    function collectState() {{
+      const cards = Array.from(document.querySelectorAll('[data-question-card]'));
+      return {{
+        title: document.getElementById('form-title').value,
+        description: document.getElementById('form-desc').value,
+        collect_email: !!document.querySelector('[aria-label="Collect email addresses"]').checked,
+        quiz_mode: isQuizMode,
+        questions: cards.map(card => ({{
+          text: card.querySelector('.q-title').value,
+          type: card.querySelector('[aria-label="Question type"]').textContent.trim(),
+          options: Array.from(card.querySelectorAll('.options-list input')).map(i => i.value),
+          required: card.querySelector('.req-switch').getAttribute('aria-checked') === 'true',
+        }}))
+      }};
+    }}
+
+    // Start with 1 initial blank question card like Google Forms
+    addQuestionCard();
+  </script>
+</body>
+</html>
+"""
+
+
+def _render_mock_forms_view_html(server: ThreadingHTTPServer) -> str:
+    """Render responder view showing saved mock form title and question blocks."""
+    import html
+
+    state = getattr(server, "_mock_form_state", {}) or {}
+    title = html.escape(str(state.get("title") or "Untitled form"))
+    desc = html.escape(str(state.get("description") or ""))
+    qs = state.get("questions") or []
+    blocks = []
+    for q in qs:
+        qtxt = html.escape(str(q.get("text") or ""))
+        opts = "".join(f"<li>{html.escape(str(o))}</li>" for o in (q.get("options") or []))
+        blocks.append(f'<div class="view-question" role="listitem"><h3>{qtxt}</h3><ul>{opts}</ul></div>')
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><title>{title}</title></head>
+<body>
+  <h1>{title}</h1>
+  <p>{desc}</p>
+  <div role="list">{''.join(blocks)}</div>
+</body></html>
+"""
+
+
 class _TestRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler serving local browser test routes."""
 
@@ -264,6 +510,14 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self._send_html(OVERLAY_HTML)
         elif self.path == "/long-list":
             self._send_html(_build_long_list_html(200))
+        elif self.path.startswith("/forms/u/0"):
+            self._send_html(MOCK_FORMS_HOME_HTML)
+        elif self.path.startswith("/forms/signin"):
+            self._send_html(LOGIN_HTML)
+        elif self.path.startswith("/forms/d/mock-form-123/edit"):
+            self._send_html(_render_mock_forms_editor_html(self.server))  # type: ignore[arg-type]
+        elif self.path.startswith("/forms/d/e/mock-view-123/viewform"):
+            self._send_html(_render_mock_forms_view_html(self.server))  # type: ignore[arg-type]
         elif self.path == "/download":
             payload = b"Spark Stage 3 download test payload\n"
             self.send_response(200)
@@ -274,6 +528,27 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+        else:
+            self.send_error(404, "Not Found")
+
+    def do_POST(self) -> None:
+        if self.path == "/forms/api/state":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length).decode("utf-8", errors="ignore")
+            try:
+                import json
+
+                payload = json.loads(body)
+                if isinstance(payload, dict):
+                    self.server._mock_form_state = payload  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            resp = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
         else:
             self.send_error(404, "Not Found")
 
@@ -310,9 +585,15 @@ class LocalTestServer:
     def start(self) -> str:
         """Start the local HTTP server on a background daemon thread."""
         self._server = ThreadingHTTPServer((self.host, self.port), _TestRequestHandler)
+        self._server._mock_form_state = {"title": "Untitled form", "description": "", "questions": []}  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return self.base_url
+
+    def reset_mock_form(self) -> None:
+        """Reset stored mock Google Form state on the test server."""
+        if self._server is not None:
+            self._server._mock_form_state = {"title": "Untitled form", "description": "", "questions": []}  # type: ignore[attr-defined]
 
     def stop(self) -> None:
         """Shutdown and close the local HTTP server."""

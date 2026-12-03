@@ -13,6 +13,7 @@ from spark_cli.providers.base import BaseProvider
 from spark_cli.rag.retriever import retrieve
 from spark_cli.rag.store import RAGStore
 from spark_cli.recipes.base import Recipe
+from spark_cli.recipes.forms.google_form import GoogleFormRecipe
 from spark_cli.recipes.loader import discover_user_recipes
 from spark_cli.recipes.page_summarizer import PageSummarizerRecipe
 
@@ -20,8 +21,8 @@ _URL_IN_TASK_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 
 
 def get_builtin_recipes() -> list[Recipe]:
-    """Return built-in Stage 7A recipes."""
-    return [PageSummarizerRecipe()]
+    """Return built-in Spark recipes."""
+    return [PageSummarizerRecipe(), GoogleFormRecipe()]
 
 
 def list_all_recipes() -> list[Recipe]:

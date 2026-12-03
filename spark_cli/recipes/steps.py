@@ -35,6 +35,10 @@ from spark_cli.ui.dashboard import SparkDashboard
 from spark_cli.ui.theme import CYAN, GREEN, RED, YELLOW, create_console
 
 
+class NonRetryableStepError(RuntimeError):
+    """Raised when a recipe step must fail immediately without retries or LLM fallback."""
+
+
 class StepResult(BaseModel):
     """Outcome of running a single deterministic recipe Step."""
 
@@ -104,6 +108,14 @@ async def run_step(
                     data=result_data,
                 )
             last_err = f"Success check failed for '{step.name}'."
+        except NonRetryableStepError as exc:
+            return StepResult(
+                ok=False,
+                message=str(exc),
+                attempts=attempts,
+                used_fallback=False,
+                duration_s=round(time.monotonic() - t0, 3),
+            )
         except Exception as exc:
             last_err = str(exc)
 

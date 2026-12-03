@@ -2751,5 +2751,129 @@ def form_draft_cmd(
     console.print(f"[{GREEN}]✔ Saved validated FormSpec JSON to:[/] [bold {CYAN}]{out_path}[/]")
 
 
+@app.command(name="form")
+def form_cmd(
+    topic: str = typer.Argument(..., help="Topic or prompt for the Google Form."),
+    questions: int = typer.Option(
+        5,
+        "--questions",
+        "-n",
+        min=1,
+        max=30,
+        help="Number of questions to generate (1-30).",
+    ),
+    qtype: str = typer.Option(
+        "mcq",
+        "--type",
+        "-t",
+        help="Default question type (mcq, short_answer, paragraph, checkboxes, dropdown, linear_scale, date, time, mixed).",
+    ),
+    quiz: bool = typer.Option(
+        False,
+        "--quiz",
+        help="Build as a Google Forms Quiz with answer keys and points.",
+    ),
+    email: bool = typer.Option(
+        False,
+        "--email",
+        help="Collect responder email addresses.",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Approve the generated form draft without prompting.",
+    ),
+    copy: bool = typer.Option(
+        False,
+        "--copy",
+        help="Copy extracted responder share link to clipboard.",
+    ),
+    headless: Optional[bool] = typer.Option(
+        None,
+        "--headless/--show",
+        help="Run browser in headless or visible window mode.",
+    ),
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        help="Browser profile name override.",
+    ),
+    no_dashboard: bool = typer.Option(
+        False,
+        "--no-dashboard",
+        help="Disable the Rich Live dashboard.",
+    ),
+    yolo: bool = typer.Option(
+        False,
+        "--yolo",
+        help="Auto-approve non-dangerous safety prompts.",
+    ),
+) -> None:
+    """Create a Google Form deterministically from a topic (alias of `google-form`)."""
+    from spark_cli.providers.factory import get_provider
+    from spark_cli.recipes.forms.generator import approve_form_spec, generate_form_spec
+    from spark_cli.recipes.forms.google_form import GoogleFormRecipe
+    from spark_cli.recipes.runner import run_recipe
+
+    print_banner()
+    cfg = load_config()
+    provider = get_provider(cfg)
+
+    try:
+        spec = _run_async(
+            generate_form_spec(
+                topic=topic,
+                provider=provider,
+                num_questions=questions,
+                question_type=qtype,
+                quiz_mode=quiz,
+                collect_email=email,
+            )
+        )
+    except Exception as exc:
+        console.print(f"[bold red]✘ Failed to generate form content:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    approved, final_spec = approve_form_spec(spec, console=console, yes=yes)
+    if not approved:
+        console.print(f"[{YELLOW}]Form creation cancelled.[/]")
+        raise typer.Exit(code=0)
+
+    recipe = GoogleFormRecipe()
+    try:
+        result = _run_async(
+            run_recipe(
+                recipe,
+                {
+                    "topic": final_spec.title,
+                    "questions": len(final_spec.questions),
+                    "type": qtype,
+                    "quiz": quiz,
+                    "email": email,
+                    "copy": copy,
+                    "form_spec": final_spec,
+                    "yes": True,
+                },
+                provider=provider,
+                config=cfg,
+                ui=console,
+                headless=headless,
+                yolo=yolo,
+                profile=profile,
+                no_dashboard=no_dashboard,
+            )
+        )
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Aborted by user.[/yellow]")
+        raise typer.Exit(code=130)
+    except Exception as exc:
+        console.print(f"[bold red]✘ Google Form error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    if not result.success:
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()

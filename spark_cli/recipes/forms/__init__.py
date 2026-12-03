@@ -1,7 +1,16 @@
-"""Google Forms recipe specifications and generators."""
+"""Google Forms recipe specifications, generator, builder, and recipe class."""
 
 from __future__ import annotations
 
+from spark_cli.recipes.forms.builder import (
+    DEFAULT_FORMS_HOME_URL,
+    GOOGLE_TYPE_LABELS,
+    assert_action_not_sharing,
+    build_google_form,
+    copy_to_clipboard,
+    render_form_result_panel,
+    save_form_result_files,
+)
 from spark_cli.recipes.forms.generator import (
     approve_form_spec,
     generate_form_spec,
@@ -9,6 +18,7 @@ from spark_cli.recipes.forms.generator import (
     save_form_spec_json,
     validate_and_filter_questions,
 )
+from spark_cli.recipes.forms.google_form import GoogleFormRecipe
 from spark_cli.recipes.forms.spec import (
     CHOICE_QUESTION_TYPES,
     FormSpec,
@@ -19,13 +29,21 @@ from spark_cli.recipes.forms.spec import (
 
 __all__ = [
     "CHOICE_QUESTION_TYPES",
+    "DEFAULT_FORMS_HOME_URL",
     "FormSpec",
+    "GOOGLE_TYPE_LABELS",
+    "GoogleFormRecipe",
     "Question",
     "QuestionType",
     "approve_form_spec",
+    "assert_action_not_sharing",
+    "build_google_form",
+    "copy_to_clipboard",
     "generate_form_spec",
     "normalize_question_type",
+    "render_form_result_panel",
     "render_form_spec_table",
+    "save_form_result_files",
     "save_form_spec_json",
     "validate_and_filter_questions",
 ]

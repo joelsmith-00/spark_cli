@@ -240,10 +240,18 @@ async def run_recipe(
         success=result.success,
         result_text=result.message,
         steps=result.steps_run,
-        final_url=target_url or None,
+        final_url=str((result.outputs or {}).get("share_url") or (result.outputs or {}).get("edit_url") or target_url or "") or None,
         files=result.files,
         duration_s=total_dur,
     )
+    if result.outputs:
+        try:
+            import json
+            res_obj = json.loads(logger.result_file.read_text(encoding="utf-8"))
+            res_obj["outputs"] = result.outputs
+            logger.result_file.write_text(json.dumps(res_obj, indent=2, default=str), encoding="utf-8")
+        except Exception:
+            pass
 
     out_console.print(
         dashboard.render_final_panel(
