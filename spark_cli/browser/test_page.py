@@ -625,6 +625,141 @@ SCRAPE_LIST_HTML = """<!DOCTYPE html>
 </body></html>
 """
 
+MOCK_FORMS_MODERN_HOME_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><title>Google Forms</title></head>
+<body>
+  <h1>Start a new form</h1>
+  <div role="listbox" aria-label="Templates">
+    <div role="option" tabindex="0" onclick="window.location.href='/forms/d/mock-modern-123/edit?hl=en'">Blank form</div>
+  </div>
+</body></html>
+"""
+
+
+def _render_mock_forms_modern_editor_html(server: ThreadingHTTPServer) -> str:
+    """Reproduce real 2026 Google Forms ARIA structure (aria-labelledby, Gemini popup, Publish)."""
+    host, port = server.server_address
+    base = f"http://{host}:{port}"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Untitled form - Google Forms</title></head>
+<body>
+  <div class="topbar">
+    <span id="save-status">All changes saved in Drive</span>
+    <input type="text" readonly aria-label="Link for sharing. Press Ctrl+C to copy"
+           id="hidden-share-link" value="{base}/forms/d/e/mock-view-123/viewform"
+           style="width:0;height:0;border:0;opacity:0;" />
+    <div role="tablist">
+      <button type="button" role="tab" aria-selected="true" onclick="showModTab('questions')">Questions</button>
+      <button type="button" role="tab" aria-selected="false" onclick="showModTab('responses')">Responses</button>
+      <button type="button" role="tab" aria-selected="false" onclick="showModTab('settings')">Settings</button>
+    </div>
+    <button type="button" id="copy-resp-btn" aria-label="Copy responder link">Copy responder link</button>
+    <button type="button" id="publish-btn" onclick="openPublishModal()">Publish</button>
+    <button type="button" id="published-btn" hidden>Open published form settings</button>
+  </div>
+
+  <dialog id="gemini-modal" open aria-label="Getting started">
+    <h2>Let's start creating</h2>
+    <button type="button" aria-label="Close" onclick="this.closest('dialog').removeAttribute('open'); this.closest('dialog').hidden = true;">Close</button>
+  </dialog>
+
+  <dialog id="publish-modal" aria-label="Publish form">
+    <h2>Publish form</h2>
+    <button type="button" onclick="confirmPublish()">Publish</button>
+    <button type="button" onclick="document.getElementById('publish-modal').hidden=true; document.getElementById('publish-modal').removeAttribute('open');">Dismiss</button>
+  </dialog>
+
+  <div id="mod-questions">
+    <div>
+      <span id="lbl-title" hidden>Form title</span>
+      <div id="mod-title" role="textbox" contenteditable="true" aria-labelledby="lbl-title" oninput="modSave()">Untitled form</div>
+      <span id="lbl-desc" hidden>Form description</span>
+      <div id="mod-desc" role="textbox" contenteditable="true" aria-labelledby="lbl-desc" oninput="modSave()"></div>
+    </div>
+    <div id="mod-q-container"></div>
+    <button type="button" aria-label="Add question" onclick="addModernCard()">Add question</button>
+  </div>
+
+  <script>
+    let mqId = 0;
+    let modTimer = null;
+    function showModTab(t) {{}}
+    function openPublishModal() {{
+      const d = document.getElementById('publish-modal');
+      d.hidden = false;
+      d.setAttribute('open', 'open');
+    }}
+    function confirmPublish() {{
+      const d = document.getElementById('publish-modal');
+      d.hidden = true;
+      d.removeAttribute('open');
+      document.getElementById('publish-btn').hidden = true;
+      document.getElementById('published-btn').hidden = false;
+    }}
+    function modSave() {{
+      clearTimeout(modTimer);
+      modTimer = setTimeout(() => {{
+        const cards = Array.from(document.querySelectorAll('.mod-card'));
+        const payload = {{
+          title: document.getElementById('mod-title').innerText.trim(),
+          description: document.getElementById('mod-desc').innerText.trim(),
+          collect_email: false,
+          quiz_mode: false,
+          questions: cards.map(c => ({{
+            text: c.querySelector('.mod-qtxt').innerText.trim(),
+            type: c.querySelector('[role="option"][aria-selected="true"]').textContent.trim(),
+            options: Array.from(c.querySelectorAll('input[aria-label="option value"]')).map(i => i.value),
+            required: c.querySelector('[aria-label="Required"]').getAttribute('aria-checked') === 'true',
+          }}))
+        }};
+        fetch('/forms/api/state', {{
+          method: 'POST',
+          headers: {{'Content-Type': 'application/json'}},
+          body: JSON.stringify(payload)
+        }});
+      }}, 20);
+    }}
+    function addModernOption(card, val) {{
+      const opts = card.querySelector('.mod-opts');
+      const idx = opts.querySelectorAll('input[aria-label="option value"]').length + 1;
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.setAttribute('aria-label', 'option value');
+      inp.value = val || ('Option ' + idx);
+      inp.oninput = modSave;
+      opts.appendChild(inp);
+      modSave();
+      return inp;
+    }}
+    function addModernCard() {{
+      mqId += 1;
+      const lblId = 'mod-q-lbl-' + mqId;
+      const box = document.createElement('div');
+      box.className = 'mod-card';
+      box.innerHTML = `
+        <span id="${{lblId}}" hidden>Question</span>
+        <div class="mod-qtxt" role="textbox" contenteditable="true" aria-labelledby="${{lblId}}" oninput="modSave()">Untitled Question</div>
+        <div role="listbox" aria-label="Question types">
+          <div role="option" aria-selected="true">Multiple choice</div>
+        </div>
+        <div class="mod-opts"></div>
+        <input type="text" aria-label="Add option" placeholder="Add option" onclick="addModernOption(this.closest('.mod-card'), '')" />
+        <div>
+          <button type="button" role="checkbox" aria-label="Required" aria-checked="false"
+                  onclick="this.setAttribute('aria-checked', String(this.getAttribute('aria-checked') !== 'true')); modSave();">Required</button>
+          <button type="button" aria-label="Delete question">Delete question</button>
+        </div>
+      `;
+      document.getElementById('mod-q-container').appendChild(box);
+      addModernOption(box, 'Option 1');
+    }}
+    addModernCard();
+  </script>
+</body>
+</html>
+"""
+
 
 class _TestRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler serving local browser test routes."""
@@ -656,10 +791,14 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self._send_html(OVERLAY_HTML)
         elif self.path == "/long-list":
             self._send_html(_build_long_list_html(200))
+        elif self.path.startswith("/forms/u/0/modern"):
+            self._send_html(MOCK_FORMS_MODERN_HOME_HTML)
         elif self.path.startswith("/forms/u/0"):
             self._send_html(MOCK_FORMS_HOME_HTML)
         elif self.path.startswith("/forms/signin"):
             self._send_html(LOGIN_HTML)
+        elif self.path.startswith("/forms/d/mock-modern-123/edit"):
+            self._send_html(_render_mock_forms_modern_editor_html(self.server))  # type: ignore[arg-type]
         elif self.path.startswith("/forms/d/mock-form-123/edit"):
             self._send_html(_render_mock_forms_editor_html(self.server))  # type: ignore[arg-type]
         elif self.path.startswith("/forms/d/e/mock-view-123/viewform"):

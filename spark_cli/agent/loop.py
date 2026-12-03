@@ -298,7 +298,8 @@ async def run_task(
 
     try:
         # Check deny_domains / blocked schemes before launching/opening initial URL
-        start_target = url or plan.start_url
+        # If an active session was passed in (e.g. recipe step fallback), stay on the current page unless url is explicit.
+        start_target = url if not owns_session else (url or plan.start_url)
         if start_target:
             init_risk = classify(GotoAction(url=start_target), task=task, url=start_target)
             if is_denied_url(start_target, domain_policy) or init_risk.level == RiskLevel.BLOCKED:

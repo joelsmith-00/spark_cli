@@ -410,6 +410,9 @@ async def generate_form_spec(
             f"Unable to generate any valid form questions for topic '{topic}'."
         )
 
+    if topic.strip().startswith("Spark Test - ") and not title.startswith("Spark Test - "):
+        title = f"Spark Test - {title}"[:200]
+
     return FormSpec(
         title=title,
         description=description,

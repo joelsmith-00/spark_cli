@@ -286,6 +286,62 @@ def test_dashboard_shows_question_progress_format(tmp_path: Path) -> None:
     assert "question 4/10" in str(rendered.renderable)
 
 
+def test_modern_real_google_forms_aria_and_publish_regression(
+    forms_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test reproducing real 2026 Google Forms DOM: option Blank form, Gemini modal, aria-labelledby, checkbox Required, Publish."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ensure_spark_home()
+    cfg = load_config()
+    forms_server.reset_mock_form()
+
+    spec = FormSpec(
+        title="Spark Test - Modern UI Regression",
+        description="Modern Google Forms structure",
+        questions=[
+            Question(
+                type="multiple_choice",
+                text="Q1 Modern aria-labelledby",
+                options=["Choice A", "Choice B", "Choice C"],
+                required=True,
+            ),
+            Question(
+                type="multiple_choice",
+                text="Q2 Modern Required checkbox",
+                options=["Yes", "No"],
+                required=False,
+            ),
+        ],
+    )
+
+    res = asyncio.run(
+        run_recipe(
+            GoogleFormRecipe(),
+            {
+                "topic": spec.title,
+                "form_spec": spec,
+                "forms_url": f"{forms_server.base_url}/forms/u/0/modern?hl=en",
+                "yes": True,
+            },
+            provider=FakeBuilderProvider(),
+            config=cfg,
+            headless=True,
+            no_dashboard=True,
+            yolo=True,
+        )
+    )
+    assert res.success is True, res.message
+    assert (res.outputs.get("verification") or {}).get("ok") is True
+    assert res.outputs["share_url"].endswith("/forms/d/e/mock-view-123/viewform")
+
+    srv_state = forms_server._server._mock_form_state  # type: ignore[union-attr]
+    assert srv_state["title"] == "Spark Test - Modern UI Regression"
+    assert len(srv_state["questions"]) == 2
+    assert srv_state["questions"][0]["options"] == ["Choice A", "Choice B", "Choice C"]
+    assert srv_state["questions"][0]["required"] is True
+    assert srv_state["questions"][1]["required"] is False
+
+
 @pytest.mark.live
 @pytest.mark.skipif(
     os.environ.get("SPARK_LIVE_TEST") != "1",

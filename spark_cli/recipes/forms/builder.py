@@ -19,11 +19,17 @@ from rich.console import Console
 from rich.panel import Panel
 
 from spark_cli.agent.actions import ClickAction
-from spark_cli.agent.snapshot import Snapshot, SnapshotElement
+from spark_cli.agent.snapshot import Snapshot, SnapshotElement, take_snapshot
 from spark_cli.browser.errors import SparkBrowserError
 from spark_cli.browser.handoff import detect_blocker, wait_for_human
 from spark_cli.browser.session import BrowserSession
-from spark_cli.config import SparkConfig, get_outputs_dir, get_screenshots_dir, load_config
+from spark_cli.config import (
+    SparkConfig,
+    get_outputs_dir,
+    get_screenshots_dir,
+    get_spark_home,
+    load_config,
+)
 from spark_cli.providers.base import BaseProvider
 from spark_cli.recipes.forms.spec import CHOICE_QUESTION_TYPES, FormSpec, Question
 from spark_cli.recipes.locators import force_english_url
@@ -70,6 +76,40 @@ def copy_to_clipboard(text: str) -> bool:
         return False
 
 
+def paste_from_clipboard() -> str:
+    """Read text from system clipboard checking X11 (xclip/xsel), Wayland (wl-paste), and pyperclip."""
+    import os
+
+    if os.environ.get("DISPLAY"):
+        cmds = (
+            ["xclip", "-o", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--output"],
+            ["wl-paste", "-n"],
+        )
+    else:
+        cmds = (
+            ["wl-paste", "-n"],
+            ["xclip", "-o", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--output"],
+        )
+    for cmd in cmds:
+        if shutil.which(cmd[0]):
+            try:
+                proc = subprocess.run(
+                    cmd, capture_output=True, text=True, check=False, timeout=3
+                )
+                if proc.returncode == 0 and (proc.stdout or "").strip():
+                    return proc.stdout.strip()
+            except Exception:
+                continue
+    try:
+        import pyperclip  # type: ignore[import-not-found]
+
+        return str(pyperclip.paste() or "").strip()
+    except Exception:
+        return ""
+
+
 def assert_action_not_sharing(label: str, url: str = "") -> None:
     """Enforce recipe rule: NEVER change sharing permissions, add collaborators, or send invites."""
     snap = Snapshot(
@@ -88,13 +128,40 @@ async def _capture_failure_screenshot(
     state: dict[str, Any],
     run_dir: Optional[Path] = None,
 ) -> Optional[str]:
-    """Save failure screenshot and record diagnostic fields in shared state."""
+    """Save failure screenshot + snapshot JSON to run_dir and ~/.spark/debug/7g/."""
     state["failed_step"] = step_name
     state["failed_locator"] = locator_desc
+    safe_slug = re.sub(r"[^a-z0-9]+", "_", step_name.lower()).strip("_")[:40] or "step"
+    try:
+        debug_dir = get_spark_home() / "debug" / "7g"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        dbg_shot = debug_dir / f"{safe_slug}.png"
+        await page.screenshot(path=str(dbg_shot))
+        try:
+            snap = await take_snapshot(page, include_screenshot=False)
+            dbg_json = debug_dir / f"{safe_slug}.json"
+            dbg_json.write_text(
+                json.dumps(
+                    {
+                        "step": step_name,
+                        "locator": locator_desc,
+                        "url": page.url,
+                        "title": snap.title,
+                        "prompt": snap.to_prompt(),
+                        "elements": [el.model_dump() for el in snap.elements],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+    except Exception:
+        pass
+
     try:
         base_dir = run_dir or get_screenshots_dir()
         base_dir.mkdir(parents=True, exist_ok=True)
-        safe_slug = re.sub(r"[^a-z0-9]+", "_", step_name.lower()).strip("_")[:40] or "step"
         shot_path = base_dir / f"failure_{safe_slug}_{int(time.time())}.png"
         await page.screenshot(path=str(shot_path))
         state["failed_screenshot"] = str(shot_path)
@@ -120,19 +187,44 @@ async def _is_signed_out_forms(page: Page) -> bool:
     return False
 
 
+async def _dismiss_onboarding_dialogs(page: Page) -> None:
+    """Close Workspace Gemini 'Getting started' / tour modals that block clicks on Form title."""
+    try:
+        dlgs = page.get_by_role("dialog")
+        cnt = min(await dlgs.count(), 5)
+        for i in range(cnt):
+            dlg = dlgs.nth(i)
+            if not await dlg.is_visible():
+                continue
+            label = (await dlg.get_attribute("aria-label") or "").lower()
+            if "send" in label or "publish" in label:
+                continue
+            close_btn = dlg.get_by_role(
+                "button", name=re.compile(r"^\s*(Close|Got it|Dismiss|No thanks)\s*$", re.I)
+            ).first
+            if await close_btn.count() > 0 and await close_btn.is_visible():
+                await close_btn.click()
+                await asyncio.sleep(0.3)
+    except Exception:
+        pass
+
+
 async def _find_first_visible(
     root: Any,
     candidates: list[tuple[str, Callable[[], Locator]]],
     timeout_ms: int = 3000,
 ) -> tuple[Locator, str]:
-    """Return the first matching visible Locator along with its description."""
+    """Return the first visible Locator across candidates (scanning multiple matches if first is hidden)."""
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     while True:
         for desc, factory in candidates:
             try:
-                loc = factory().first
-                if await loc.count() > 0 and await loc.is_visible():
-                    return loc, desc
+                loc = factory()
+                cnt = min(await loc.count(), 5)
+                for idx in range(cnt):
+                    cand = loc.nth(idx)
+                    if await cand.is_visible():
+                        return cand, desc
             except Exception:
                 continue
         if time.monotonic() >= deadline:
@@ -142,25 +234,91 @@ async def _find_first_visible(
     raise SparkBrowserError(f"Locator not visible after {timeout_ms}ms: [{tried}]")
 
 
+async def _read_textbox_val(loc: Locator) -> str:
+    """Read current text from an input/textarea or contenteditable textbox."""
+    try:
+        has_val = await loc.evaluate("el => 'value' in el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')")
+        if has_val:
+            return (await loc.input_value() or "").strip()
+        return (await loc.inner_text() or "").strip()
+    except Exception:
+        return ""
+
+
 async def _get_question_cards(page: Page) -> Locator:
     """Return Locator matching question cards in both mock and real Google Forms."""
     mock_cards = page.locator("[data-question-card]")
     if await mock_cards.count() > 0:
         return mock_cards
-    real_cards = page.locator('[role="listitem"]').filter(
-        has=page.locator('[aria-label="Question" i], [aria-label*="Question title" i]')
+    # Tag real Google Forms question cards semantically by resolving aria-label OR aria-labelledby
+    # for each Question textbox and climbing up to its full card container (before >1 questions or Form title).
+    await page.evaluate(
+        """() => {
+            document.querySelectorAll('[data-spark-qcard]').forEach(el => el.removeAttribute('data-spark-qcard'));
+            const getAccName = (el) => {
+                const al = (el.getAttribute('aria-label') || '').trim();
+                if (al) return al;
+                const lb = el.getAttribute('aria-labelledby');
+                if (lb) {
+                    return lb.split(/\\s+/).map(id => {
+                        const ref = document.getElementById(id);
+                        return ref ? (ref.innerText || ref.textContent || '') : '';
+                    }).join(' ').trim();
+                }
+                return '';
+            };
+            const isQuestionBox = (el) => {
+                return getAccName(el).toLowerCase() === 'question';
+            };
+            const isFormTitleBox = (el) => {
+                return getAccName(el).toLowerCase() === 'form title';
+            };
+            const allTextboxes = Array.from(document.querySelectorAll('[role="textbox"], textarea, input'));
+            const qBoxes = allTextboxes.filter(el => isQuestionBox(el) && el.getClientRects().length > 0);
+            const assigned = new Set();
+            let cardIdx = 0;
+            for (const qb of qBoxes) {
+                let cur = qb.parentElement;
+                let chosen = qb.parentElement;
+                while (cur && cur !== document.body) {
+                    const innerTbs = Array.from(cur.querySelectorAll('[role="textbox"], textarea, input'));
+                    const qInside = innerTbs.filter(el => isQuestionBox(el) && el.getClientRects().length > 0).length;
+                    const hasFormTitle = innerTbs.some(el => isFormTitleBox(el));
+                    if (qInside > 1 || hasFormTitle) break;
+                    chosen = cur;
+                    if (cur.querySelector('[aria-label="Delete question" i], [aria-label="Duplicate question" i], [aria-label="Required" i]')) {
+                        chosen = cur;
+                        break;
+                    }
+                    cur = cur.parentElement;
+                }
+                if (chosen && !assigned.has(chosen)) {
+                    assigned.add(chosen);
+                    cardIdx += 1;
+                    chosen.setAttribute('data-spark-qcard', String(cardIdx));
+                }
+            }
+        }"""
     )
-    if await real_cards.count() > 0:
-        return real_cards
-    return page.locator('[role="region"]').filter(
-        has=page.locator('[aria-label="Question" i]')
-    )
+    return page.locator("[data-spark-qcard]")
 
 
 async def _fill_textbox(loc: Locator, value: str) -> None:
-    """Fill standard inputs, textareas, or contenteditable Google Forms textboxes."""
+    """Fill inputs, textareas, or contenteditable Google Forms textboxes firing real key events."""
     await loc.scroll_into_view_if_needed()
     await loc.click()
+    try:
+        is_google = "docs.google.com" in (loc.page.url or "")
+    except Exception:
+        is_google = False
+
+    if is_google:
+        await loc.press("Control+a")
+        await loc.press("Backspace")
+        if value:
+            await loc.type(value, delay=5)
+        return
+
     try:
         await loc.fill(value)
     except Exception:
@@ -179,6 +337,8 @@ async def _set_question_type(page: Page, card: Locator, q: Question, state: dict
             ('role=combobox name~"Question type"', lambda: card.get_by_role("combobox", name=re.compile(r"Question type", re.I))),
             ('role=listbox name~"Question type"', lambda: card.get_by_role("listbox", name=re.compile(r"Question type", re.I))),
             ('[aria-label*="Question type" i]', lambda: card.locator('[aria-label*="Question type" i]')),
+            ('card role=listbox', lambda: card.get_by_role("listbox")),
+            ('card selected option', lambda: card.locator('[role="option"][aria-selected="true"]')),
         ],
         timeout_ms=4000,
     )
@@ -187,6 +347,7 @@ async def _set_question_type(page: Page, card: Locator, q: Question, state: dict
         return
 
     await type_btn.click()
+    await asyncio.sleep(0.2)
     opt_pat = re.compile(rf"^\s*{re.escape(target_label)}\s*$", re.I)
     opt_loc, _ = await _find_first_visible(
         page,
@@ -204,8 +365,9 @@ async def _fill_choice_options(card: Locator, options: list[str]) -> None:
     """Populate 2-8 choice options inside a question card."""
     opt_selector = (
         '.options-list input[type="text"], '
-        'input[aria-label^="Option " i], '
-        'input[aria-label="Option value" i]'
+        'input[aria-label="option value" i], '
+        '[role="textbox"][aria-label="option value" i], '
+        'input[aria-label^="Option " i]'
     )
     for idx, opt_text in enumerate(options):
         existing = card.locator(opt_selector)
@@ -216,14 +378,15 @@ async def _fill_choice_options(card: Locator, options: list[str]) -> None:
             add_btn, _ = await _find_first_visible(
                 card,
                 [
+                    ('role=textbox exact "Add option"', lambda: card.get_by_role("textbox", name=re.compile(r"^\s*Add option\s*$", re.I))),
                     ('role=button exact "Add option"', lambda: card.get_by_role("button", name=re.compile(r"^\s*Add option\s*$", re.I))),
-                    ('input placeholder="Add option"', lambda: card.locator('input[placeholder*="Add option" i]')),
+                    ('input placeholder="Add option"', lambda: card.locator('input[placeholder*="Add option" i], [aria-label="Add option" i]')),
                     ('text exact "Add option"', lambda: card.get_by_text(re.compile(r"^\s*Add option\s*$", re.I))),
                 ],
                 timeout_ms=3000,
             )
             await add_btn.click()
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.2)
             existing = card.locator(opt_selector)
             new_count = await existing.count()
             if new_count <= idx:
@@ -232,14 +395,24 @@ async def _fill_choice_options(card: Locator, options: list[str]) -> None:
                 )
             target_inp = existing.nth(new_count - 1)
         await _fill_textbox(target_inp, opt_text)
+        await asyncio.sleep(0.1)
+        # Verify DOM actually retained opt_text (Google Forms sometimes resets default 'Option 2' after fill)
+        if await _read_textbox_val(target_inp) != opt_text.strip():
+            await target_inp.click()
+            await target_inp.press("Control+a")
+            await target_inp.press("Backspace")
+            await target_inp.type(opt_text, delay=15)
+            await target_inp.press("Tab")
+            await asyncio.sleep(0.1)
 
 
 async def _set_required_toggle(card: Locator, desired: bool) -> None:
-    """Toggle the Required switch to match ``desired``."""
+    """Toggle the Required checkbox/switch to match ``desired``."""
     try:
         req_loc, _ = await _find_first_visible(
             card,
             [
+                ('role=checkbox name="Required"', lambda: card.get_by_role("checkbox", name=re.compile(r"^\s*Required\s*$", re.I))),
                 ('role=switch name="Required"', lambda: card.get_by_role("switch", name=re.compile(r"Required", re.I))),
                 ('[aria-label="Required" i]', lambda: card.locator('[aria-label="Required" i]')),
             ],
@@ -458,7 +631,7 @@ async def verify_responder_preview(
     preview_page = await session.context.new_page()
     try:
         await preview_page.goto(preview_url, wait_until="domcontentloaded", timeout=15000)
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(1.0)
 
         raw_titles = await preview_page.evaluate(
             """() => {
@@ -470,12 +643,28 @@ async def verify_responder_preview(
                         continue;
                     }
                     const txt = (el.textContent || '').trim();
-                    if (txt && txt.toLowerCase() !== 'email') out.push(txt);
+                    const low = txt.replace(/\\*+$/, '').trim().toLowerCase();
+                    if (txt && low !== 'email' && low !== 'your email') out.push(txt);
                 }
                 return out;
             }"""
         )
         rendered_titles = [str(t).strip() for t in (raw_titles or []) if str(t).strip()]
+        if len(rendered_titles) != len(spec.questions):
+            try:
+                debug_dir = get_spark_home() / "debug" / "7g"
+                debug_dir.mkdir(parents=True, exist_ok=True)
+                await preview_page.screenshot(path=str(debug_dir / "verify_preview.png"))
+                snap_v = await take_snapshot(preview_page, include_screenshot=False)
+                (debug_dir / "verify_preview.json").write_text(
+                    json.dumps(
+                        {"url": preview_page.url, "rendered_titles": rendered_titles, "prompt": snap_v.to_prompt()},
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
     finally:
         await preview_page.close()
 
@@ -627,24 +816,42 @@ async def build_google_form(
         )
 
         async def _start_blank_form(sess: BrowserSession, state: dict[str, Any]) -> str:
-            loc_desc = 'role=button name="Blank form"'
+            loc_desc = 'role=option name="Blank form"'
             try:
+                if "/forms/d/" in (sess.page.url or ""):
+                    await _find_first_visible(
+                        sess.page,
+                        [
+                            ('role=textbox name="Form title"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form title", re.I))),
+                            ('[aria-label="Form title" i]', lambda: sess.page.locator('[aria-label="Form title" i]')),
+                        ],
+                        timeout_ms=10000,
+                    )
+                    state["edit_url"] = sess.page.url
+                    return state["edit_url"]
+
                 blank_btn, loc_desc = await _find_first_visible(
                     sess.page,
                     [
-                        ('role=button name="Blank form"', lambda: sess.page.get_by_role("button", name=re.compile(r"Blank form", re.I))),
                         ('role=option name="Blank form"', lambda: sess.page.get_by_role("option", name=re.compile(r"Blank form", re.I))),
+                        ('role=button name="Blank form"', lambda: sess.page.get_by_role("button", name=re.compile(r"Blank form", re.I))),
                         ('[aria-label*="Blank form" i]', lambda: sess.page.locator('[aria-label*="Blank form" i]')),
                         ('text="Blank form"', lambda: sess.page.get_by_text(re.compile(r"^\s*Blank form\s*$", re.I))),
                     ],
-                    timeout_ms=6000,
-                )
-                await blank_btn.click()
-                await _find_first_visible(
-                    sess.page,
-                    [('[aria-label="Form title" i]', lambda: sess.page.locator('[aria-label="Form title" i]'))],
                     timeout_ms=8000,
                 )
+                await blank_btn.click()
+                loc_desc = 'editor role=textbox name="Form title"'
+                await _find_first_visible(
+                    sess.page,
+                    [
+                        ('role=textbox name="Form title"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form title", re.I))),
+                        ('[aria-label="Form title" i]', lambda: sess.page.locator('[aria-label="Form title" i]')),
+                    ],
+                    timeout_ms=15000,
+                )
+                await asyncio.sleep(0.8)
+                await _dismiss_onboarding_dialogs(sess.page)
                 state["edit_url"] = sess.page.url
                 return state["edit_url"]
             except Exception:
@@ -654,8 +861,18 @@ async def build_google_form(
                 raise
 
         async def _verify_blank_form(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
-            loc = sess.page.locator('[aria-label="Form title" i]').first
-            return await loc.count() > 0 and await loc.is_visible()
+            try:
+                await _find_first_visible(
+                    sess.page,
+                    [
+                        ('role=textbox name="Form title"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form title", re.I))),
+                        ('[aria-label="Form title" i]', lambda: sess.page.locator('[aria-label="Form title" i]')),
+                    ],
+                    timeout_ms=3000,
+                )
+                return True
+            except Exception:
+                return False
 
         steps.append(
             Step(
@@ -672,27 +889,29 @@ async def build_google_form(
         )
 
         async def _set_title_description(sess: BrowserSession, state: dict[str, Any]) -> str:
-            loc_desc = '[aria-label="Form title" i]'
+            loc_desc = 'role=textbox name="Form title"'
             try:
+                await _dismiss_onboarding_dialogs(sess.page)
                 title_loc, loc_desc = await _find_first_visible(
                     sess.page,
                     [
-                        ('[aria-label="Form title" i]', lambda: sess.page.locator('[aria-label="Form title" i]')),
                         ('role=textbox name="Form title"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form title", re.I))),
+                        ('[aria-label="Form title" i]', lambda: sess.page.locator('[aria-label="Form title" i]')),
                     ],
-                    timeout_ms=5000,
+                    timeout_ms=6000,
                 )
                 await _fill_textbox(title_loc, spec.title)
                 if spec.description:
                     desc_loc, loc_desc = await _find_first_visible(
                         sess.page,
                         [
-                            ('[aria-label="Form description" i]', lambda: sess.page.locator('[aria-label="Form description" i]')),
                             ('role=textbox name="Form description"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form description", re.I))),
+                            ('[aria-label="Form description" i]', lambda: sess.page.locator('[aria-label="Form description" i]')),
                         ],
                         timeout_ms=4000,
                     )
                     await _fill_textbox(desc_loc, spec.description)
+                await sess.page.keyboard.press("Tab")
                 state["edit_url"] = sess.page.url
                 return spec.title
             except Exception:
@@ -703,9 +922,16 @@ async def build_google_form(
 
         async def _verify_title(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
             try:
-                title_loc = sess.page.locator('[aria-label="Form title" i]').first
-                val = await title_loc.input_value() if await title_loc.evaluate("el => 'value' in el") else await title_loc.inner_text()
-                return spec.title.lower() in (val or "").lower()
+                title_loc, _ = await _find_first_visible(
+                    sess.page,
+                    [
+                        ('role=textbox name="Form title"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form title", re.I))),
+                        ('[aria-label="Form title" i]', lambda: sess.page.locator('[aria-label="Form title" i]')),
+                    ],
+                    timeout_ms=3000,
+                )
+                val = await _read_textbox_val(title_loc)
+                return spec.title.lower() in val.lower()
             except Exception:
                 return False
 
@@ -769,21 +995,41 @@ async def build_google_form(
                 use_existing_card = False
                 if count > _q_idx:
                     cand_card = cards.nth(_q_idx)
-                    q_inp = cand_card.locator('[aria-label="Question" i]').first
-                    existing_val = ""
-                    if await q_inp.count() > 0:
-                        existing_val = (
-                            await q_inp.input_value()
-                            if await q_inp.evaluate("el => 'value' in el")
-                            else await q_inp.inner_text()
-                        ).strip()
+                    q_inp = cand_card.get_by_role("textbox", name=re.compile(r"^Question", re.I)).first
+                    if await q_inp.count() == 0:
+                        q_inp = cand_card.locator('[aria-label="Question" i]').first
+                    existing_val = await _read_textbox_val(q_inp) if await q_inp.count() > 0 else ""
                     if existing_val in ("", "Question", "Untitled Question") or existing_val.lower() == _q.text.lower():
                         use_existing_card = True
 
                 if use_existing_card:
                     card = cards.nth(_q_idx)
+                    # Click card (prefer option/header padding) so active card controls expand cleanly
+                    try:
+                        await card.scroll_into_view_if_needed()
+                        opt_poke = card.locator('[aria-label="option value" i]').first
+                        if await opt_poke.count() > 0 and await opt_poke.is_visible():
+                            await opt_poke.click()
+                        else:
+                            await card.click(position={"x": 40, "y": 24})
+                        await asyncio.sleep(0.25)
+                    except Exception:
+                        pass
                 else:
-                    loc_desc = '[aria-label="Add question" i]'
+                    # Focus the preceding card first so 'Add question' appends directly after it (important on resume)
+                    if _q_idx > 0 and count >= _q_idx:
+                        try:
+                            prev_card = cards.nth(_q_idx - 1)
+                            await prev_card.scroll_into_view_if_needed()
+                            prev_q = prev_card.get_by_role("textbox", name=re.compile(r"^Question", re.I)).first
+                            if await prev_q.count() > 0 and await prev_q.is_visible():
+                                await prev_q.click()
+                            else:
+                                await prev_card.click(position={"x": 40, "y": 24})
+                            await asyncio.sleep(0.2)
+                        except Exception:
+                            pass
+                    loc_desc = 'role=button name="Add question"'
                     add_btn, loc_desc = await _find_first_visible(
                         sess.page,
                         [
@@ -795,19 +1041,19 @@ async def build_google_form(
                     prev_count = await cards.count()
                     await add_btn.click()
                     # Wait briefly for new question card to mount
-                    for _ in range(20):
+                    for _ in range(25):
                         cards = await _get_question_cards(sess.page)
                         if await cards.count() > prev_count:
                             break
-                        await asyncio.sleep(0.1)
+                        await asyncio.sleep(0.15)
                     card = cards.nth(_q_idx if await cards.count() > _q_idx else (await cards.count() - 1))
 
-                loc_desc = f'card[{_q_idx}] [aria-label="Question" i]'
+                loc_desc = f'card[{_q_idx}] role=textbox name="Question"'
                 q_inp, loc_desc = await _find_first_visible(
                     card,
                     [
-                        ('[aria-label="Question" i]', lambda: card.locator('[aria-label="Question" i]')),
                         ('role=textbox name="Question"', lambda: card.get_by_role("textbox", name=re.compile(r"^Question", re.I))),
+                        ('[aria-label="Question" i]', lambda: card.locator('[aria-label="Question" i]')),
                     ],
                     timeout_ms=4000,
                 )
@@ -847,14 +1093,13 @@ async def build_google_form(
             cards = await _get_question_cards(sess.page)
             count = await cards.count()
             for c_i in range(count):
-                inp = cards.nth(c_i).locator('[aria-label="Question" i]').first
+                c = cards.nth(c_i)
+                inp = c.get_by_role("textbox", name=re.compile(r"^Question", re.I)).first
+                if await inp.count() == 0:
+                    inp = c.locator('[aria-label="Question" i]').first
                 if await inp.count() == 0:
                     continue
-                val = (
-                    await inp.input_value()
-                    if await inp.evaluate("el => 'value' in el")
-                    else await inp.inner_text()
-                ).strip()
+                val = await _read_textbox_val(inp)
                 if _q.text.lower() in val.lower():
                     return True
             return False
@@ -870,15 +1115,31 @@ async def build_google_form(
 
     # Autosave check & read edit URL
     async def _wait_autosave(sess: BrowserSession, state: dict[str, Any]) -> str:
-        loc_desc = 'text~"Saved"'
+        loc_desc = 'text~"Saved" | All changes saved'
         try:
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.3)
+            # Wait briefly if "Saving..." is visible
+            for _ in range(25):
+                saving = sess.page.get_by_text(re.compile(r"^Saving", re.I)).first
+                if await saving.count() > 0 and await saving.is_visible():
+                    await asyncio.sleep(0.25)
+                else:
+                    break
             saved_pat = re.compile(r"All changes saved|^\s*Saved\s*$", re.I)
-            await _find_first_visible(
-                sess.page,
-                [('text~"Saved"', lambda: sess.page.get_by_text(saved_pat))],
-                timeout_ms=8000,
-            )
+            try:
+                await _find_first_visible(
+                    sess.page,
+                    [
+                        ('text~"Saved"', lambda: sess.page.get_by_text(saved_pat)),
+                        ('[aria-label*="All changes saved" i]', lambda: sess.page.locator('[aria-label*="All changes saved" i]')),
+                    ],
+                    timeout_ms=3500,
+                )
+            except SparkBrowserError:
+                # 2025/2026 Google Forms UI hides static "Saved" text once idle on /forms/d/.../edit
+                if "/forms/d/" not in (sess.page.url or ""):
+                    raise
+                await asyncio.sleep(0.8)
             state["edit_url"] = sess.page.url
             return state["edit_url"]
         except Exception:
@@ -895,67 +1156,152 @@ async def build_google_form(
         )
     )
 
-    # Open Send dialog & extract responder link (NO sharing changes)
+    # Open Send dialog OR 2026 Publish + Copy responder link (NO sharing changes)
     async def _extract_share_link(sess: BrowserSession, state: dict[str, Any]) -> str:
         assert_action_not_sharing("Send", sess.page.url)
-        loc_desc = 'role=button name="Send"'
+        loc_desc = 'role=button name="Send" | Publish | Copy responder link'
         try:
-            send_btn, loc_desc = await _find_first_visible(
-                sess.page,
-                [
-                    ('role=button exact "Send"', lambda: sess.page.get_by_role("button", name=re.compile(r"^\s*Send\s*$", re.I))),
-                    ('[aria-label="Send" i]', lambda: sess.page.locator('[aria-label="Send" i]')),
-                ],
-                timeout_ms=5000,
-            )
-            await send_btn.click()
+            # Path 1: Classic "Send" dialog (also used by mock server)
+            has_send = False
+            try:
+                send_btn, loc_desc = await _find_first_visible(
+                    sess.page,
+                    [
+                        ('role=button exact "Send"', lambda: sess.page.get_by_role("button", name=re.compile(r"^\s*Send\s*$", re.I))),
+                        ('[aria-label="Send" i]', lambda: sess.page.locator('[aria-label="Send" i]')),
+                    ],
+                    timeout_ms=2000,
+                )
+                has_send = True
+            except SparkBrowserError:
+                has_send = False
 
-            loc_desc = 'role=dialog "Send form"'
-            dlg, loc_desc = await _find_first_visible(
-                sess.page,
-                [('role=dialog', lambda: sess.page.get_by_role("dialog"))],
-                timeout_ms=5000,
-            )
+            if has_send:
+                await send_btn.click()
+                loc_desc = 'role=dialog "Send form"'
+                dlg, loc_desc = await _find_first_visible(
+                    sess.page,
+                    [('role=dialog', lambda: sess.page.get_by_role("dialog"))],
+                    timeout_ms=5000,
+                )
+                link_tabs = dlg.locator('[role="tab"][aria-label*="Link" i], button[aria-label*="Link" i], [role="tab"]:has-text("Link")')
+                if await link_tabs.count() > 0:
+                    await link_tabs.first.click()
+                elif await dlg.locator('[role="tab"]').count() >= 2:
+                    await dlg.locator('[role="tab"]').nth(1).click()
 
-            # Switch to Link tab if present
-            link_tabs = dlg.locator('[role="tab"][aria-label*="Link" i], button[aria-label*="Link" i], [role="tab"]:has-text("Link")')
-            if await link_tabs.count() > 0:
-                await link_tabs.first.click()
-            elif await dlg.locator('[role="tab"]').count() >= 2:
-                await dlg.locator('[role="tab"]').nth(1).click()
+                shorten_cb = dlg.locator('[role="checkbox"][aria-label*="Shorten" i], input[type="checkbox"][aria-label*="Shorten" i]')
+                if await shorten_cb.count() > 0 and await shorten_cb.first.is_visible():
+                    try:
+                        checked = await shorten_cb.first.is_checked()
+                    except Exception:
+                        checked = (await shorten_cb.first.get_attribute("aria-checked") or "").lower() == "true"
+                    if not checked:
+                        await shorten_cb.first.click()
+                        await asyncio.sleep(0.25)
 
-            # Check Shorten URL if offered
-            shorten_cb = dlg.locator('[role="checkbox"][aria-label*="Shorten" i], input[type="checkbox"][aria-label*="Shorten" i]')
-            if await shorten_cb.count() > 0 and await shorten_cb.first.is_visible():
-                try:
-                    checked = await shorten_cb.first.is_checked()
-                except Exception:
-                    checked = (await shorten_cb.first.get_attribute("aria-checked") or "").lower() == "true"
-                if not checked:
-                    await shorten_cb.first.click()
-                    await asyncio.sleep(0.25)
+                loc_desc = 'dialog responder link input'
+                link_inp, loc_desc = await _find_first_visible(
+                    dlg,
+                    [
+                        ('dialog input[aria-label*="Link" i]', lambda: dlg.locator('input[aria-label*="Link" i]')),
+                        ('dialog input[readonly]', lambda: dlg.locator('input[readonly]')),
+                        ('dialog input[type="text"]', lambda: dlg.locator('input[type="text"]')),
+                    ],
+                    timeout_ms=4000,
+                )
+                share_url = (await link_inp.input_value()).strip()
+                if not share_url.startswith(("http://", "https://")):
+                    raise SparkBrowserError(f"Extracted responder link is not an HTTP URL: {share_url!r}")
+                state["share_url"] = share_url
 
-            loc_desc = 'dialog responder link input'
-            link_inp, loc_desc = await _find_first_visible(
-                dlg,
-                [
-                    ('dialog input[aria-label*="Link" i]', lambda: dlg.locator('input[aria-label*="Link" i]')),
-                    ('dialog input[readonly]', lambda: dlg.locator('input[readonly]')),
-                    ('dialog input[type="text"]', lambda: dlg.locator('input[type="text"]')),
-                ],
-                timeout_ms=4000,
-            )
-            share_url = (await link_inp.input_value()).strip()
+                close_btn = dlg.locator('button[aria-label*="Close" i], button[aria-label*="Cancel" i], button:has-text("Close")')
+                if await close_btn.count() > 0 and await close_btn.first.is_visible():
+                    await close_btn.first.click()
+                else:
+                    await sess.page.keyboard.press("Escape")
+                return share_url
+
+            # Path 2: Modern 2025/2026 Google Forms UI ("Publish" + "Copy responder link")
+            pub_btns = sess.page.get_by_role("button", name=re.compile(r"^\s*Publish\s*$", re.I))
+            if await pub_btns.count() > 0 and await pub_btns.first.is_visible():
+                loc_desc = 'role=button exact "Publish"'
+                await pub_btns.first.click()
+                loc_desc = 'role=dialog "Publish form"'
+                dlg_pub, loc_desc = await _find_first_visible(
+                    sess.page,
+                    [
+                        ('role=dialog name~"Publish"', lambda: sess.page.get_by_role("dialog", name=re.compile(r"Publish", re.I))),
+                        ('visible role=dialog', lambda: sess.page.get_by_role("dialog")),
+                    ],
+                    timeout_ms=5000,
+                )
+                # Confirm Publish in dialog (never touch "Manage" sharing settings)
+                confirm_pub, loc_desc = await _find_first_visible(
+                    dlg_pub,
+                    [('dialog role=button exact "Publish"', lambda: dlg_pub.get_by_role("button", name=re.compile(r"^\s*Publish\s*$", re.I)))],
+                    timeout_ms=4000,
+                )
+                await confirm_pub.click()
+                # Wait until top bar switches from "Publish" to "Open published form settings" ("Published")
+                await _find_first_visible(
+                    sess.page,
+                    [
+                        ('role=button name~"Open published form settings"', lambda: sess.page.get_by_role("button", name=re.compile(r"Open published form settings|Published", re.I))),
+                    ],
+                    timeout_ms=8000,
+                )
+
+            loc_desc = 'role=button name="Copy responder link" | Link for sharing input'
+            share_url = ""
+            # Only read Google Forms' sharing input AFTER Publish has completed
+            share_inp = sess.page.locator(
+                'input[aria-label*="Link for sharing" i], input[aria-label*="responder link" i]'
+            ).first
+            if await share_inp.count() > 0:
+                cand_val = (await share_inp.input_value() or "").strip()
+                if cand_val.startswith(("http://", "https://")) and "/viewform" in cand_val:
+                    share_url = cand_val
+
+            if not share_url:
+                copy_btn, loc_desc = await _find_first_visible(
+                    sess.page,
+                    [
+                        ('role=button name="Copy responder link"', lambda: sess.page.get_by_role("button", name=re.compile(r"Copy responder link", re.I))),
+                        ('[aria-label*="Copy responder link" i]', lambda: sess.page.locator('[aria-label*="Copy responder link" i]')),
+                    ],
+                    timeout_ms=5000,
+                )
+                copy_to_clipboard("")
+                await copy_btn.click()
+                await asyncio.sleep(0.6)
+
+                # Re-check hidden sharing input & any link dialog opened after clicking Copy responder link
+                if await share_inp.count() > 0:
+                    cand_val = (await share_inp.input_value() or "").strip()
+                    if cand_val.startswith(("http://", "https://")):
+                        share_url = cand_val
+
+                dlg_link = sess.page.get_by_role("dialog").first
+                if await dlg_link.count() > 0 and await dlg_link.is_visible():
+                    inp = dlg_link.locator('input[type="text"], input[readonly]').first
+                    if await inp.count() > 0 and not share_url:
+                        share_url = (await inp.input_value()).strip()
+                    close_btn = dlg_link.locator('button[aria-label*="Close" i], button:has-text("Close"), button:has-text("Done")').first
+                    if await close_btn.count() > 0 and await close_btn.is_visible():
+                        await close_btn.click()
+                    else:
+                        await sess.page.keyboard.press("Escape")
+
+                if not share_url.startswith(("http://", "https://")):
+                    clip_val = paste_from_clipboard()
+                    if clip_val.startswith(("http://", "https://")):
+                        share_url = clip_val
+
             if not share_url.startswith(("http://", "https://")):
-                raise SparkBrowserError(f"Extracted responder link is not an HTTP URL: {share_url!r}")
-            state["share_url"] = share_url
+                raise SparkBrowserError(f"Could not extract responder link via Publish/Copy responder link (got {share_url!r}).")
 
-            # Close dialog WITHOUT modifying sharing permissions
-            close_btn = dlg.locator('button[aria-label*="Close" i], button[aria-label*="Cancel" i], button:has-text("Close")')
-            if await close_btn.count() > 0 and await close_btn.first.is_visible():
-                await close_btn.first.click()
-            else:
-                await sess.page.keyboard.press("Escape")
+            state["share_url"] = share_url
             return share_url
         except Exception:
             await _capture_failure_screenshot(
