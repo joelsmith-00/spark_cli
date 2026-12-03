@@ -157,6 +157,22 @@ async def run_step(
     )
 
 
+def _sync_progress_outputs(progress: RecipeProgress, shared_state: dict[str, Any]) -> None:
+    """Copy resumable primitive/dict keys from shared_state into progress.outputs."""
+    for key in (
+        "completed_questions",
+        "edit_url",
+        "share_url",
+        "form_spec",
+        "verification",
+        "failed_step",
+        "failed_locator",
+        "failed_screenshot",
+    ):
+        if key in shared_state and shared_state[key] is not None:
+            progress.outputs[key] = shared_state[key]
+
+
 async def execute_recipe_steps(
     recipe_name: str,
     steps: Sequence[Step],
@@ -354,6 +370,7 @@ async def execute_recipe_steps(
         progress.steps[idx].used_fallback = res.used_fallback
         progress.steps[idx].message = res.message
         progress.steps[idx].duration_s = res.duration_s
+        _sync_progress_outputs(progress, shared_state)
 
         if res.ok:
             progress.steps[idx].status = "done"

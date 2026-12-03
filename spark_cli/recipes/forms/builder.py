@@ -258,6 +258,262 @@ async def _set_required_toggle(card: Locator, desired: bool) -> None:
         await req_loc.click()
 
 
+async def _is_switch_checked(loc: Locator) -> bool:
+    """Inspect aria-checked or DOM checked state cleanly."""
+    aria = (await loc.get_attribute("aria-checked") or "").lower()
+    if aria in ("true", "false"):
+        return aria == "true"
+    try:
+        return bool(await loc.is_checked())
+    except Exception:
+        return False
+
+
+async def _configure_settings_and_email(sess: BrowserSession, spec: FormSpec) -> None:
+    """Open Settings tab to toggle quiz mode & email collection, then return to Questions."""
+    page = sess.page
+    settings_tab, _ = await _find_first_visible(
+        page,
+        [
+            ('role=tab name="Settings"', lambda: page.get_by_role("tab", name=re.compile(r"^\s*Settings\s*$", re.I))),
+            ('text="Settings"', lambda: page.get_by_text(re.compile(r"^\s*Settings\s*$", re.I))),
+        ],
+        timeout_ms=4000,
+    )
+    await settings_tab.click()
+    await asyncio.sleep(0.15)
+
+    if spec.quiz_mode:
+        quiz_sw, _ = await _find_first_visible(
+            page,
+            [
+                ('role=switch name~"Make this a quiz"', lambda: page.get_by_role("switch", name=re.compile(r"Make this a quiz", re.I))),
+                ('[aria-label*="Make this a quiz" i]', lambda: page.locator('[aria-label*="Make this a quiz" i]')),
+            ],
+            timeout_ms=4000,
+        )
+        if not await _is_switch_checked(quiz_sw):
+            await quiz_sw.click()
+            await asyncio.sleep(0.15)
+
+    if spec.collect_email:
+        # Expand Settings -> Responses section if collapsed
+        resp_btn = page.locator('#tab-settings button:has-text("Responses"), [aria-label*="Responses" i][aria-expanded="false"]')
+        if await resp_btn.count() > 0 and await resp_btn.first.is_visible():
+            expanded = (await resp_btn.first.get_attribute("aria-expanded") or "").lower()
+            if expanded == "false":
+                await resp_btn.first.click()
+                await asyncio.sleep(0.15)
+
+        try:
+            email_ctrl, _ = await _find_first_visible(
+                page,
+                [
+                    ('[aria-label*="Collect email addresses" i]', lambda: page.locator('[aria-label*="Collect email addresses" i]')),
+                    ('role=combobox name~"Collect email"', lambda: page.get_by_role("combobox", name=re.compile(r"Collect email", re.I))),
+                    ('role=listbox name~"Collect email"', lambda: page.get_by_role("listbox", name=re.compile(r"Collect email", re.I))),
+                    ('role=switch name~"Collect email"', lambda: page.get_by_role("switch", name=re.compile(r"Collect email", re.I))),
+                ],
+                timeout_ms=4000,
+            )
+        except SparkBrowserError:
+            resp_tab = page.get_by_role("tab", name=re.compile(r"^\s*Responses\s*$", re.I)).first
+            if await resp_tab.count() > 0:
+                await resp_tab.click()
+                await asyncio.sleep(0.15)
+            email_ctrl, _ = await _find_first_visible(
+                page,
+                [
+                    ('[aria-label*="Collect email addresses" i]', lambda: page.locator('[aria-label*="Collect email addresses" i]')),
+                    ('role=switch name~"Collect email"', lambda: page.get_by_role("switch", name=re.compile(r"Collect email", re.I))),
+                ],
+                timeout_ms=3000,
+            )
+
+        tag = (await email_ctrl.evaluate("el => el.tagName.toLowerCase()")) or ""
+        role = (await email_ctrl.get_attribute("role") or "").lower()
+        if tag == "select":
+            for opt_choice in ("Responder input", "Verified"):
+                try:
+                    await email_ctrl.select_option(label=opt_choice)
+                    break
+                except Exception:
+                    continue
+        elif role in ("combobox", "listbox"):
+            await email_ctrl.click()
+            opt, _ = await _find_first_visible(
+                page,
+                [
+                    ('option "Responder input"', lambda: page.get_by_role("option", name=re.compile(r"Responder input|Verified", re.I))),
+                ],
+                timeout_ms=3000,
+            )
+            await opt.click()
+        else:
+            if not await _is_switch_checked(email_ctrl):
+                await email_ctrl.click()
+
+    questions_tab, _ = await _find_first_visible(
+        page,
+        [
+            ('role=tab name="Questions"', lambda: page.get_by_role("tab", name=re.compile(r"^\s*Questions\s*$", re.I))),
+            ('text="Questions"', lambda: page.get_by_text(re.compile(r"^\s*Questions\s*$", re.I))),
+        ],
+        timeout_ms=4000,
+    )
+    await questions_tab.click()
+    await asyncio.sleep(0.15)
+
+
+async def _configure_answer_key(page: Page, card: Locator, q: Question) -> None:
+    """Open Answer key for ``card``, select correct answers, points, feedback, and Done."""
+    ak_btn, _ = await _find_first_visible(
+        card,
+        [
+            ('role=button name="Answer key"', lambda: card.get_by_role("button", name=re.compile(r"Answer key", re.I))),
+            ('[aria-label*="Answer key" i]', lambda: card.locator('[aria-label*="Answer key" i]')),
+        ],
+        timeout_ms=4000,
+    )
+    await ak_btn.click()
+    await asyncio.sleep(0.1)
+
+    # Set points
+    try:
+        pts_inp, _ = await _find_first_visible(
+            card,
+            [('[aria-label*="Points" i]', lambda: card.locator('[aria-label*="Points" i]'))],
+            timeout_ms=2500,
+        )
+        await _fill_textbox(pts_inp, str(q.points))
+    except SparkBrowserError:
+        pass
+
+    # Select each correct answer option
+    for ans in q.correct_answers:
+        ans_pat = re.compile(rf"^\s*{re.escape(ans)}\s*$", re.I)
+        opt_btn, _ = await _find_first_visible(
+            card,
+            [
+                (f'ak checkbox "{ans}"', lambda p=ans_pat: card.locator('.ak-options [role="checkbox"], .answer-key-panel [role="checkbox"]').filter(has_text=p)),
+                (f'ak option "{ans}"', lambda p=ans_pat: card.locator('.answer-key-panel [role="option"], .answer-key-panel label').filter(has_text=p)),
+                (f'card answer text "{ans}"', lambda p=ans_pat: card.get_by_role("checkbox", name=p)),
+            ],
+            timeout_ms=3000,
+        )
+        if not await _is_switch_checked(opt_btn):
+            await opt_btn.click()
+
+    # Optional answer feedback
+    if q.explanation:
+        fb_btn = card.locator('.add-feedback-btn, button:has-text("Add answer feedback")')
+        if await fb_btn.count() > 0 and await fb_btn.first.is_visible():
+            await fb_btn.first.click()
+        fb_inp = card.locator('[aria-label*="Answer feedback" i], [aria-label*="feedback" i], textarea[placeholder*="feedback" i]')
+        if await fb_inp.count() > 0 and await fb_inp.first.is_visible():
+            await _fill_textbox(fb_inp.first, q.explanation)
+        save_fb = page.locator('button:has-text("Save"):visible')
+        if await save_fb.count() > 0 and await save_fb.first.is_visible():
+            try:
+                await save_fb.first.click()
+            except Exception:
+                pass
+
+    done_btn, _ = await _find_first_visible(
+        card,
+        [
+            ('role=button exact "Done"', lambda: card.get_by_role("button", name=re.compile(r"^\s*Done\s*$", re.I))),
+            ('.ak-done-btn', lambda: card.locator('.ak-done-btn')),
+        ],
+        timeout_ms=3000,
+    )
+    await done_btn.click()
+
+
+def _normalize_compare(text: str) -> str:
+    """Normalize rendered question headings (strip trailing points/asterisk) for comparison."""
+    cleaned = re.sub(r"\(\s*\d+\s*points?\s*\)\s*$", "", (text or "").strip(), flags=re.I)
+    cleaned = cleaned.rstrip("* ").strip()
+    return re.sub(r"[^a-z0-9]+", " ", cleaned.lower()).strip()
+
+
+def _resolve_preview_url(share_url: str, forms_home_url: str = "") -> str:
+    """Resolve local mock forms.gle shortcut back to the active LocalTestServer /viewform URL."""
+    if share_url == "https://forms.gle/mockShort123" and forms_home_url:
+        parsed = urlparse(forms_home_url)
+        if parsed.hostname in ("127.0.0.1", "localhost"):
+            return f"{parsed.scheme}://{parsed.netloc}/forms/d/e/mock-view-123/viewform"
+    return share_url
+
+
+async def verify_responder_preview(
+    spec: FormSpec,
+    share_url: str,
+    session: BrowserSession,
+    *,
+    forms_home_url: str = "",
+) -> dict[str, Any]:
+    """Open responder link in a new preview-only tab (never submit) and verify count + titles."""
+    preview_url = _resolve_preview_url(share_url, forms_home_url)
+    preview_page = await session.context.new_page()
+    try:
+        await preview_page.goto(preview_url, wait_until="domcontentloaded", timeout=15000)
+        await asyncio.sleep(0.2)
+
+        raw_titles = await preview_page.evaluate(
+            """() => {
+                const nodes = Array.from(document.querySelectorAll('.view-question h3, [role="listitem"] [role="heading"], [role="listitem"] h3'));
+                const out = [];
+                for (const el of nodes) {
+                    const listItem = el.closest('[role="listitem"]');
+                    if (listItem && (listItem.classList.contains('email-block') || /your email/i.test(listItem.getAttribute('aria-label') || ''))) {
+                        continue;
+                    }
+                    const txt = (el.textContent || '').trim();
+                    if (txt && txt.toLowerCase() !== 'email') out.push(txt);
+                }
+                return out;
+            }"""
+        )
+        rendered_titles = [str(t).strip() for t in (raw_titles or []) if str(t).strip()]
+    finally:
+        await preview_page.close()
+
+    expected_titles = [q.text for q in spec.questions]
+    mismatches: list[str] = []
+    if len(rendered_titles) != len(expected_titles):
+        mismatches.append(
+            f"Question count mismatch: expected {len(expected_titles)}, found {len(rendered_titles)}."
+        )
+
+    for idx, exp in enumerate(expected_titles):
+        if idx >= len(rendered_titles):
+            mismatches.append(f"Missing question #{idx + 1}: '{exp}'")
+            continue
+        exp_norm = _normalize_compare(exp)
+        got_norm = _normalize_compare(rendered_titles[idx])
+        if exp_norm != got_norm and exp_norm not in got_norm and got_norm not in exp_norm:
+            mismatches.append(
+                f"Question #{idx + 1} mismatch: expected '{exp}', got '{rendered_titles[idx]}'"
+            )
+
+    ok = len(mismatches) == 0
+    summary = (
+        f"Verified {len(rendered_titles)}/{len(expected_titles)} questions in responder preview."
+        if ok
+        else "; ".join(mismatches)
+    )
+    return {
+        "ok": ok,
+        "preview_url": preview_url,
+        "expected_count": len(expected_titles),
+        "actual_count": len(rendered_titles),
+        "rendered_titles": rendered_titles,
+        "mismatches": mismatches,
+        "summary": summary,
+    }
+
+
 def _step_failure_handler(step_name: str, state: dict[str, Any], run_dir: Optional[Path] = None):
     """Wrap locator operations so step name, locator string, and screenshot path are preserved on error."""
     async def _capture(page: Page, locator_desc: str) -> None:
@@ -290,6 +546,7 @@ async def build_google_form(
     shared_state: dict[str, Any] = {
         "title": spec.title,
         "question_count": total_q,
+        "form_spec": spec.model_dump(),
         "edit_url": resume_edit_url or "",
         "share_url": "",
         "signed_out": False,
@@ -461,6 +718,32 @@ async def build_google_form(
             )
         )
 
+        if spec.quiz_mode or spec.collect_email:
+            async def _apply_quiz_email_settings(sess: BrowserSession, state: dict[str, Any]) -> str:
+                try:
+                    await _configure_settings_and_email(sess, spec)
+                    return "configured"
+                except Exception:
+                    await _capture_failure_screenshot(
+                        sess.page,
+                        "Configure quiz and email settings",
+                        "Settings / Responses / Collect email / Make this a quiz",
+                        state,
+                        run_dir=run_dir,
+                    )
+                    raise
+
+            steps.append(
+                Step(
+                    name="Configure quiz and email settings",
+                    action_fn=_apply_quiz_email_settings,
+                    fallback_goal=(
+                        "Open Settings tab, enable Make this a quiz if needed, "
+                        "enable Collect email addresses under Responses if needed, then switch back to Questions tab"
+                    ),
+                )
+            )
+
     # Question steps (with "question i/N" progress label for dashboard)
     for q_idx in range(start_question_index, total_q):
         q = spec.questions[q_idx]
@@ -483,10 +766,10 @@ async def build_google_form(
                 cards = await _get_question_cards(sess.page)
                 count = await cards.count()
 
-                use_existing_first = False
-                if _q_idx == 0 and count >= 1:
-                    first_card = cards.first
-                    q_inp = first_card.locator('[aria-label="Question" i]').first
+                use_existing_card = False
+                if count > _q_idx:
+                    cand_card = cards.nth(_q_idx)
+                    q_inp = cand_card.locator('[aria-label="Question" i]').first
                     existing_val = ""
                     if await q_inp.count() > 0:
                         existing_val = (
@@ -494,11 +777,11 @@ async def build_google_form(
                             if await q_inp.evaluate("el => 'value' in el")
                             else await q_inp.inner_text()
                         ).strip()
-                    if existing_val in ("", "Question", "Untitled Question"):
-                        use_existing_first = True
+                    if existing_val in ("", "Question", "Untitled Question") or existing_val.lower() == _q.text.lower():
+                        use_existing_card = True
 
-                if use_existing_first:
-                    card = cards.first
+                if use_existing_card:
+                    card = cards.nth(_q_idx)
                 else:
                     loc_desc = '[aria-label="Add question" i]'
                     add_btn, loc_desc = await _find_first_visible(
@@ -539,6 +822,10 @@ async def build_google_form(
 
                 loc_desc = f'card[{_q_idx}] switch Required'
                 await _set_required_toggle(card, _q.required)
+
+                if spec.quiz_mode and (_q.correct_answers or _q.points or _q.explanation):
+                    loc_desc = f'card[{_q_idx}] Answer key'
+                    await _configure_answer_key(sess.page, card, _q)
 
                 state["completed_questions"] = _q_num
                 state["edit_url"] = sess.page.url
@@ -585,6 +872,7 @@ async def build_google_form(
     async def _wait_autosave(sess: BrowserSession, state: dict[str, Any]) -> str:
         loc_desc = 'text~"Saved"'
         try:
+            await asyncio.sleep(0.15)
             saved_pat = re.compile(r"All changes saved|^\s*Saved\s*$", re.I)
             await _find_first_visible(
                 sess.page,
@@ -683,6 +971,29 @@ async def build_google_form(
         )
     )
 
+    async def _verify_preview_step(sess: BrowserSession, state: dict[str, Any]) -> dict[str, Any]:
+        share_url = str(state.get("share_url") or "")
+        v_res = await verify_responder_preview(
+            spec,
+            share_url,
+            sess,
+            forms_home_url=target_home,
+        )
+        state["verification"] = v_res
+        if not v_res["ok"]:
+            state["failed_step"] = "Verify responder preview in new tab"
+            state["failed_locator"] = "responder viewform question headings"
+            raise NonRetryableStepError(f"Responder verification mismatch: {v_res['summary']}")
+        return v_res
+
+    steps.append(
+        Step(
+            name="Verify responder preview in new tab",
+            action_fn=_verify_preview_step,
+            max_retries=1,
+        )
+    )
+
     all_ok, progress, final_state, step_results = await execute_recipe_steps(
         recipe_name="google-form",
         steps=steps,
@@ -712,6 +1023,7 @@ async def build_google_form(
         "questions": total_q,
         "edit_url": final_state.get("edit_url") or "",
         "share_url": final_state.get("share_url") or "",
+        "verification": final_state.get("verification"),
         "steps_run": len(step_results),
         "progress": progress,
         "failed_step": failed_step,
@@ -760,6 +1072,12 @@ def render_form_result_panel(
         f"[bold]EDIT LINK:[/bold] {result_payload.get('edit_url') or '(none)'}",
         f"[bold]SHARE LINK:[/bold] [{GREEN}]{result_payload.get('share_url') or '(none)'}[/]",
     ]
+    if result_payload.get("verification"):
+        ver = result_payload["verification"]
+        if ver.get("ok"):
+            lines.append(f"[bold]VERIFIED:[/bold] [{GREEN}]✔ {ver.get('summary', 'Matched')}[/]")
+        else:
+            lines.append(f"[bold]VERIFIED:[/bold] [{RED}]✘ {ver.get('summary', 'Mismatch')}[/]")
     if copied:
         lines.append(f"[{YELLOW}]📋 Share link copied to clipboard.[/]")
     if not ok:

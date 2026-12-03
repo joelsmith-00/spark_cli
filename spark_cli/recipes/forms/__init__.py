@@ -10,6 +10,7 @@ from spark_cli.recipes.forms.builder import (
     copy_to_clipboard,
     render_form_result_panel,
     save_form_result_files,
+    verify_responder_preview,
 )
 from spark_cli.recipes.forms.generator import (
     approve_form_spec,
@@ -18,7 +19,7 @@ from spark_cli.recipes.forms.generator import (
     save_form_spec_json,
     validate_and_filter_questions,
 )
-from spark_cli.recipes.forms.google_form import GoogleFormRecipe
+from spark_cli.recipes.forms.google_form import GoogleFormRecipe, resume_google_form_run
 from spark_cli.recipes.forms.spec import (
     CHOICE_QUESTION_TYPES,
     FormSpec,
@@ -43,7 +44,9 @@ __all__ = [
     "normalize_question_type",
     "render_form_result_panel",
     "render_form_spec_table",
+    "resume_google_form_run",
     "save_form_result_files",
     "save_form_spec_json",
     "validate_and_filter_questions",
+    "verify_responder_preview",
 ]

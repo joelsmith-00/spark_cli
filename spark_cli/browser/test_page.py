@@ -247,8 +247,13 @@ MOCK_FORMS_HOME_HTML = """<!DOCTYPE html>
 
 def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
     """Render an interactive Google Forms Editor mock for local testing."""
+    import json as _json
+
     host, port = server.server_address
     base = f"http://{host}:{port}"
+    initial_state_json = _json.dumps(
+        getattr(server, "_mock_form_state", {"title": "Untitled form", "description": "", "questions": []})
+    )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -259,6 +264,7 @@ def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
     .topbar {{ display: flex; gap: 12px; align-items: center; background: #fff; padding: 12px; border-radius: 8px; margin-bottom: 16px; }}
     .card {{ background: #fff; padding: 16px; border-radius: 8px; margin-bottom: 12px; border-left: 4px solid #673ab7; }}
     .opt-row {{ margin: 6px 0; }}
+    .answer-key-panel {{ margin-top: 10px; padding: 10px; border: 1px dashed #673ab7; background: #faf7ff; border-radius: 6px; }}
     dialog {{ border: 1px solid #ccc; border-radius: 8px; padding: 16px; width: 480px; }}
   </style>
 </head>
@@ -286,13 +292,25 @@ def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
 
   <div id="tab-responses" hidden>
     <div class="card">
-      <label><input type="checkbox" role="switch" aria-label="Collect email addresses" onchange="scheduleSave()" /> Collect email addresses</label>
+      <p>0 responses</p>
     </div>
   </div>
 
   <div id="tab-settings" hidden>
     <div class="card">
-      <label><input type="checkbox" role="switch" aria-label="Make this a quiz" onchange="toggleQuizMode(this.checked)" /> Make this a quiz</label>
+      <label><input id="quiz-switch" type="checkbox" role="switch" aria-label="Make this a quiz" onchange="toggleQuizMode(this.checked)" /> Make this a quiz</label>
+    </div>
+    <div class="card">
+      <button type="button" aria-expanded="true" onclick="document.getElementById('settings-responses-body').hidden = !document.getElementById('settings-responses-body').hidden">Responses</button>
+      <div id="settings-responses-body" style="margin-top:8px;">
+        <label>Collect email addresses
+          <select id="collect-email-select" aria-label="Collect email addresses" onchange="scheduleSave()">
+            <option value="Do not collect">Do not collect</option>
+            <option value="Verified">Verified</option>
+            <option value="Responder input">Responder input</option>
+          </select>
+        </label>
+      </div>
     </div>
   </div>
 
@@ -314,6 +332,7 @@ def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
   </dialog>
 
   <script>
+    const INITIAL_STATE = {initial_state_json};
     let qCounter = 0;
     let isQuizMode = false;
     let saveTimer = null;
@@ -322,10 +341,16 @@ def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
       document.getElementById('tab-questions').hidden = (name !== 'questions');
       document.getElementById('tab-responses').hidden = (name !== 'responses');
       document.getElementById('tab-settings').hidden = (name !== 'settings');
+      document.querySelectorAll('[role="tablist"][aria-label="Form sections"] [role="tab"]').forEach(t => {{
+        t.setAttribute('aria-selected', String(t.textContent.trim().toLowerCase() === name));
+      }});
     }}
 
     function toggleQuizMode(on) {{
       isQuizMode = !!on;
+      document.querySelectorAll('.answer-key-btn').forEach(btn => {{
+        btn.hidden = !isQuizMode;
+      }});
       scheduleSave();
     }}
 
@@ -372,6 +397,29 @@ def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
       btn.setAttribute('aria-expanded', String(!nowHidden));
     }}
 
+    function syncAnswerKeyOptions(card) {{
+      const akBox = card.querySelector('.ak-options');
+      if (!akBox) return;
+      const selected = new Set(JSON.parse(card.dataset.correctAnswers || '[]'));
+      akBox.innerHTML = '';
+      Array.from(card.querySelectorAll('.options-list input')).forEach(inp => {{
+        const val = inp.value;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('role', 'checkbox');
+        btn.setAttribute('aria-checked', String(selected.has(val)));
+        btn.textContent = val;
+        btn.onclick = () => {{
+          const now = btn.getAttribute('aria-checked') !== 'true';
+          btn.setAttribute('aria-checked', String(now));
+          const updated = Array.from(akBox.querySelectorAll('[role="checkbox"][aria-checked="true"]')).map(b => b.textContent);
+          card.dataset.correctAnswers = JSON.stringify(updated);
+          scheduleSave();
+        }};
+        akBox.appendChild(btn);
+      }});
+    }}
+
     function addOptionToCard(card, valueText) {{
       const list = card.querySelector('.options-list');
       const idx = list.querySelectorAll('input').length + 1;
@@ -381,14 +429,18 @@ def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
       inp.type = 'text';
       inp.setAttribute('aria-label', 'Option ' + idx);
       inp.value = valueText || ('Option ' + idx);
-      inp.oninput = scheduleSave;
+      inp.oninput = () => {{
+        syncAnswerKeyOptions(card);
+        scheduleSave();
+      }};
       row.appendChild(inp);
       list.appendChild(row);
+      syncAnswerKeyOptions(card);
       scheduleSave();
       return inp;
     }}
 
-    function addQuestionCard() {{
+    function addQuestionCard(prefill) {{
       qCounter += 1;
       const list = document.getElementById('questions-list');
       const card = document.createElement('div');
@@ -396,6 +448,7 @@ def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
       card.setAttribute('data-question-card', String(qCounter));
       card.setAttribute('role', 'region');
       card.setAttribute('aria-label', 'Question ' + qCounter);
+      card.dataset.correctAnswers = JSON.stringify((prefill && prefill.correct_answers) || []);
       card.innerHTML = `
         <input type="text" class="q-title" aria-label="Question" placeholder="Question" value="" oninput="scheduleSave()" />
         <button type="button" role="combobox" aria-label="Question type" aria-expanded="false">Multiple choice</button>
@@ -413,8 +466,22 @@ def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
           <div class="options-list"></div>
           <button type="button" class="add-opt-btn">Add option</button>
         </div>
-        <div style="margin-top:8px;">
+        <div style="margin-top:8px; display:flex; gap:10px; align-items:center;">
           <button type="button" role="switch" aria-label="Required" aria-checked="false" class="req-switch">Required</button>
+          <button type="button" class="answer-key-btn" aria-label="Answer key" ${{isQuizMode ? '' : 'hidden'}}>Answer key</button>
+        </div>
+        <div class="answer-key-panel" hidden>
+          <div>
+            <label>Points <input type="number" aria-label="Points" class="ak-points" value="1" min="0" oninput="scheduleSave()" /></label>
+          </div>
+          <div class="ak-options" style="margin:6px 0; display:flex; gap:6px; flex-wrap:wrap;"></div>
+          <div>
+            <button type="button" class="add-feedback-btn">Add answer feedback</button>
+            <textarea aria-label="Answer feedback" class="ak-feedback" placeholder="Enter feedback" hidden oninput="scheduleSave()"></textarea>
+          </div>
+          <div style="margin-top:6px;">
+            <button type="button" class="ak-done-btn">Done</button>
+          </div>
         </div>
       `;
       card.querySelector('[aria-label="Question type"]').onclick = () => toggleTypeMenu(card);
@@ -428,29 +495,73 @@ def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
         reqBtn.setAttribute('aria-checked', String(!cur));
         scheduleSave();
       }};
+      const akBtn = card.querySelector('.answer-key-btn');
+      const akPanel = card.querySelector('.answer-key-panel');
+      akBtn.onclick = () => {{
+        syncAnswerKeyOptions(card);
+        akPanel.hidden = false;
+      }};
+      card.querySelector('.add-feedback-btn').onclick = () => {{
+        card.querySelector('.ak-feedback').hidden = false;
+      }};
+      card.querySelector('.ak-done-btn').onclick = () => {{
+        akPanel.hidden = true;
+        scheduleSave();
+      }};
+
       list.appendChild(card);
-      addOptionToCard(card, 'Option 1');
+
+      if (prefill) {{
+        card.querySelector('.q-title').value = prefill.text || '';
+        const opts = Array.isArray(prefill.options) && prefill.options.length ? prefill.options : ['Option 1'];
+        opts.forEach(o => addOptionToCard(card, o));
+        if (prefill.type) selectQuestionType(card, prefill.type);
+        reqBtn.setAttribute('aria-checked', String(!!prefill.required));
+        card.querySelector('.ak-points').value = String(prefill.points != null ? prefill.points : 1);
+        if (prefill.feedback) {{
+          const fb = card.querySelector('.ak-feedback');
+          fb.hidden = false;
+          fb.value = prefill.feedback;
+        }}
+      }} else {{
+        addOptionToCard(card, 'Option 1');
+      }}
       return card;
     }}
 
     function collectState() {{
       const cards = Array.from(document.querySelectorAll('[data-question-card]'));
+      const emailVal = document.getElementById('collect-email-select').value;
       return {{
         title: document.getElementById('form-title').value,
         description: document.getElementById('form-desc').value,
-        collect_email: !!document.querySelector('[aria-label="Collect email addresses"]').checked,
+        collect_email: emailVal !== 'Do not collect',
         quiz_mode: isQuizMode,
         questions: cards.map(card => ({{
           text: card.querySelector('.q-title').value,
           type: card.querySelector('[aria-label="Question type"]').textContent.trim(),
           options: Array.from(card.querySelectorAll('.options-list input')).map(i => i.value),
           required: card.querySelector('.req-switch').getAttribute('aria-checked') === 'true',
+          points: parseInt(card.querySelector('.ak-points').value || '1', 10),
+          correct_answers: JSON.parse(card.dataset.correctAnswers || '[]'),
+          feedback: card.querySelector('.ak-feedback').value || '',
         }}))
       }};
     }}
 
-    // Start with 1 initial blank question card like Google Forms
-    addQuestionCard();
+    // Hydrate from server state if resuming an existing form, otherwise mount 1 blank card
+    (function initEditor() {{
+      if (INITIAL_STATE && Array.isArray(INITIAL_STATE.questions) && INITIAL_STATE.questions.length > 0) {{
+        document.getElementById('form-title').value = INITIAL_STATE.title || 'Untitled form';
+        document.getElementById('form-desc').value = INITIAL_STATE.description || '';
+        isQuizMode = !!INITIAL_STATE.quiz_mode;
+        document.getElementById('quiz-switch').checked = isQuizMode;
+        document.getElementById('collect-email-select').value = INITIAL_STATE.collect_email ? 'Responder input' : 'Do not collect';
+        INITIAL_STATE.questions.forEach(q => addQuestionCard(q));
+      }} else {{
+        addQuestionCard();
+      }}
+    }})();
   </script>
 </body>
 </html>
@@ -458,18 +569,23 @@ def _render_mock_forms_editor_html(server: ThreadingHTTPServer) -> str:
 
 
 def _render_mock_forms_view_html(server: ThreadingHTTPServer) -> str:
-    """Render responder view showing saved mock form title and question blocks."""
+    """Render responder view showing saved mock form title, optional email prompt, and question blocks."""
     import html
 
     state = getattr(server, "_mock_form_state", {}) or {}
     title = html.escape(str(state.get("title") or "Untitled form"))
     desc = html.escape(str(state.get("description") or ""))
+    collect_email = bool(state.get("collect_email"))
     qs = state.get("questions") or []
     blocks = []
+    if collect_email:
+        blocks.append('<div class="email-block" role="listitem" aria-label="Your email"><h3>Email</h3><input type="email" aria-label="Your email" /></div>')
     for q in qs:
         qtxt = html.escape(str(q.get("text") or ""))
+        pts = int(q.get("points") or 0)
+        pts_html = f" <span>({pts} point{'s' if pts != 1 else ''})</span>" if state.get("quiz_mode") else ""
         opts = "".join(f"<li>{html.escape(str(o))}</li>" for o in (q.get("options") or []))
-        blocks.append(f'<div class="view-question" role="listitem"><h3>{qtxt}</h3><ul>{opts}</ul></div>')
+        blocks.append(f'<div class="view-question" role="listitem"><h3>{qtxt}{pts_html}</h3><ul>{opts}</ul></div>')
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8" /><title>{title}</title></head>
 <body>

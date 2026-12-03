@@ -1,7 +1,7 @@
 """Deterministic Recipe Engine for Spark CLI (Stage 7A)."""
 
 from spark_cli.recipes.base import Recipe, RecipeInput, RecipeResult
-from spark_cli.recipes.forms.google_form import GoogleFormRecipe
+from spark_cli.recipes.forms.google_form import GoogleFormRecipe, resume_google_form_run
 from spark_cli.recipes.loader import (
     YamlInputSpec,
     YamlLocatorSpec,
@@ -74,6 +74,7 @@ __all__ = [
     "load_yaml_recipe",
     "match_recipe",
     "resolve_locator",
+    "resume_google_form_run",
     "run_recipe",
     "run_step",
     "save_progress",
