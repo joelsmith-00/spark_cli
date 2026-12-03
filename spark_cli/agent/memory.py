@@ -14,6 +14,11 @@ from spark_cli.providers.base import BaseProvider
 from spark_cli.providers.factory import get_provider
 from spark_cli.rag.retriever import retrieve
 from spark_cli.rag.store import RAGStore
+from spark_cli.safety.secrets import (
+    is_redactable_input_field,
+    redact_secrets,
+    scan_text_for_secrets,
+)
 
 SECRET_FIELD_CUES: tuple[str, ...] = (
     "password",
@@ -37,12 +42,9 @@ SECRET_FIELD_CUES: tuple[str, ...] = (
 )
 
 
-def is_sensitive_input_field(label: str, value: Optional[str] = None) -> bool:
-    """Return True if an input element looks like a password, email, phone, or secret field."""
-    if value == "***":
-        return True
-    lowered = (label or "").lower()
-    return any(cue in lowered for cue in SECRET_FIELD_CUES)
+def is_sensitive_input_field(label: str, value: Optional[str] = None, autocomplete: Optional[str] = None) -> bool:
+    """Return True if an input element looks like a password, email, phone, card, or secret field."""
+    return is_redactable_input_field(label, value=value, autocomplete=autocomplete)
 
 
 def redact_action_dict(action: SparkAction, snapshot: Optional[Snapshot]) -> dict[str, Any]:
@@ -51,24 +53,21 @@ def redact_action_dict(action: SparkAction, snapshot: Optional[Snapshot]) -> dic
     if isinstance(action, TypeAction):
         label = ""
         val = None
+        ac = None
         if snapshot is not None:
             el = snapshot.get_element(action.id)
             if el is not None:
                 label = el.label
                 val = el.value
-        if is_sensitive_input_field(label, val):
+                ac = el.autocomplete
+        if is_sensitive_input_field(label, val, ac) or scan_text_for_secrets(action.text):
             data["text"] = "[REDACTED]"
     return data
 
 
 def redact_prompt_secrets(prompt_text: str) -> str:
-    """Mask obvious inline password/email/phone strings before saving dataset logs."""
-    masked = re.sub(
-        r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
-        "[REDACTED_EMAIL]",
-        prompt_text,
-    )
-    return masked
+    """Mask inline tokens, cards, SSNs, emails, and phones before saving logs/RAG/dataset."""
+    return redact_secrets(prompt_text)
 
 
 def extract_domain(url: Optional[str]) -> str:

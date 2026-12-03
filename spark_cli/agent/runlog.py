@@ -13,6 +13,7 @@ from spark_cli.agent.memory import redact_action_dict, redact_prompt_secrets
 from spark_cli.agent.planner import Plan
 from spark_cli.agent.snapshot import Snapshot, estimate_tokens
 from spark_cli.config import ensure_spark_home, get_spark_home
+from spark_cli.safety.secrets import redact_secrets, scan_text_for_secrets
 
 
 def generate_run_id() -> str:
@@ -48,9 +49,10 @@ class RunLogger:
         self.dataset_file = self.dataset_dir / "steps.jsonl"
 
         self.started_at = datetime.now().isoformat(timespec="seconds")
+        safe_task = redact_secrets(task) if scan_text_for_secrets(task) else task
         self._task_meta: dict[str, Any] = {
             "run_id": self.run_id,
-            "task": task,
+            "task": safe_task,
             "url": url,
             "provider": provider_name,
             "model": model_name,
@@ -83,11 +85,12 @@ class RunLogger:
     ) -> None:
         """Append a single step entry to steps.jsonl and save step screenshot."""
         redacted_action: Optional[dict[str, Any]] = None
-        safe_raw_output = raw_output
+        safe_raw_output = redact_secrets(raw_output)
         thought: Optional[str] = None
         if action is not None:
             redacted_action = redact_action_dict(action, snapshot)
-            thought = getattr(action, "thought", None)
+            raw_thought = getattr(action, "thought", None)
+            thought = redact_secrets(raw_thought) if raw_thought else None
             if (
                 isinstance(action, TypeAction)
                 and redacted_action.get("text") == "[REDACTED]"
@@ -109,7 +112,7 @@ class RunLogger:
             "action": redacted_action,
             "result": {
                 "ok": result.ok,
-                "message": result.message,
+                "message": redact_secrets(result.message),
                 "new_url": result.new_url,
                 "changed": result.changed,
             },
@@ -143,7 +146,7 @@ class RunLogger:
         payload = {
             "run_id": self.run_id,
             "success": success,
-            "result_text": result_text,
+            "result_text": redact_secrets(result_text),
             "steps": steps,
             "final_url": final_url,
             "files": files,

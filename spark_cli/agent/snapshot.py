@@ -308,6 +308,7 @@ SNAPSHOT_JS = r"""
             }
 
             const required = Boolean(el.required || el.getAttribute('aria-required') === 'true');
+            const autocomplete = cleanStr(el.getAttribute('autocomplete') || '', 40) || null;
             const inputType = tag === 'input'
                 ? (el.getAttribute('type') || 'text').toLowerCase()
                 : (tag === 'select' || tag === 'textarea' ? tag : null);
@@ -327,6 +328,7 @@ SNAPSHOT_JS = r"""
                 checked,
                 selected,
                 required,
+                autocomplete,
                 input_type: inputType,
                 in_form: inForm,
                 button_type: buttonType,
@@ -410,6 +412,7 @@ SNAPSHOT_JS = r"""
             checked: item.checked,
             selected: item.selected,
             required: item.required,
+            autocomplete: item.autocomplete,
             input_type: item.input_type,
             in_form: item.in_form,
             button_type: item.button_type,
@@ -515,6 +518,7 @@ class SnapshotElement(BaseModel):
     checked: Optional[bool] = None
     selected: Optional[bool] = None
     required: bool = False
+    autocomplete: Optional[str] = None
     input_type: Optional[str] = None
     in_form: bool = False
     button_type: Optional[str] = None
@@ -662,14 +666,14 @@ class Snapshot(BaseModel):
         scroll_note = " (more content below)" if self.more_below else ""
         scroll_line = f"SCROLL: {self.scroll_percent}%{scroll_note}"
 
-        # Fit visible_text inside max_prompt_chars budget (< ~1500 tokens)
+        # Fit visible_text inside max_prompt_chars budget (< ~1500 tokens), wrapped in <page> delimiters
         header_and_elements = "\n".join(lines)
-        remaining = max_prompt_chars - len(header_and_elements) - len(scroll_line) - 16
+        remaining = max_prompt_chars - len(header_and_elements) - len(scroll_line) - 32
         if self.visible_text and remaining > 40:
             trimmed_text = self.visible_text
             if len(trimmed_text) > remaining:
                 trimmed_text = trimmed_text[: remaining - 3] + "..."
-            lines.append(f"TEXT: {trimmed_text}")
+            lines.append(f"<page>\nTEXT: {trimmed_text}\n</page>")
 
         lines.append(scroll_line)
         return "\n".join(lines)

@@ -95,10 +95,15 @@ class RAGStore:
         if not ids:
             return 0
 
+        from spark_cli.safety.secrets import redact_secrets, scan_text_for_secrets
+
+        sanitized_docs = [
+            redact_secrets(d) if scan_text_for_secrets(d) else d for d in documents
+        ]
         col = self.get_collection(collection_name)
         col.add(
             ids=ids,
-            documents=documents,
+            documents=sanitized_docs,
             embeddings=embeddings,
             metadatas=metadatas,
         )

@@ -1,0 +1,223 @@
+"""Rich confirmation prompt UI for Spark CLI Stage 6 safety gates."""
+
+from __future__ import annotations
+
+import builtins
+import os
+import select
+import sys
+from typing import Callable, Literal, Optional
+
+from rich.console import Console
+from rich.panel import Panel
+import typer
+
+from spark_cli.agent.actions import (
+    ClickAction,
+    DownloadAction,
+    GotoAction,
+    NewTabAction,
+    PressKeyAction,
+    SelectAction,
+    SparkAction,
+    TypeAction,
+    UploadFileAction,
+)
+from spark_cli.agent.snapshot import Snapshot
+from spark_cli.providers.base import BaseProvider
+from spark_cli.safety.risk import Risk, RiskLevel
+from spark_cli.ui.theme import CYAN, ORANGE, PURPLE, RED, YELLOW, create_console
+
+ConfirmChoice = Literal["y", "a", "n", "s"]
+
+_ORIG_INPUT = builtins.input
+_ORIG_TYPER_CONFIRM = typer.confirm
+
+
+def _describe_plain_action(action: SparkAction, snapshot: Optional[Snapshot]) -> str:
+    """Return a concise plain-English summary of what Spark wants to do."""
+    el_label = ""
+    if snapshot is not None and hasattr(action, "id"):
+        el = snapshot.get_element(getattr(action, "id"))
+        if el is not None and el.label:
+            el_label = el.label
+
+    if isinstance(action, ClickAction):
+        target = f'"{el_label}"' if el_label else f"element [{action.id}]"
+        return f"Click {target}"
+    if isinstance(action, TypeAction):
+        target = f'"{el_label}"' if el_label else f"element [{action.id}]"
+        return f"Type into {target}" + (" and submit" if action.submit else "")
+    if isinstance(action, SelectAction):
+        target = f'"{el_label}"' if el_label else f"element [{action.id}]"
+        return f'Select "{action.option}" in {target}'
+    if isinstance(action, UploadFileAction):
+        target = f'"{el_label}"' if el_label else f"element [{action.id}]"
+        return f'Upload file "{action.path}" to {target}'
+    if isinstance(action, DownloadAction):
+        target = f'"{el_label}"' if el_label else f"element [{action.id}]"
+        return f"Download file via {target}"
+    if isinstance(action, PressKeyAction):
+        return f"Press key '{action.key}'"
+    if isinstance(action, GotoAction):
+        return f"Navigate to {action.url}"
+    if isinstance(action, NewTabAction):
+        return f"Open new tab ({action.url or 'blank'})"
+    return action.action
+
+
+def _explain_action(
+    action_desc: str,
+    task: str,
+    url: str,
+    risk: Risk,
+    provider: Optional[BaseProvider],
+) -> str:
+    """Ask the local model for a 2-sentence explanation of why it wants this action."""
+    if provider is None:
+        return f"{action_desc} on {url} to advance the task '{task[:80]}' ({risk.reason})."
+
+    messages = [
+        {
+            "role": "system",
+            "content": "Explain in at most 2 short sentences why the browser agent wants to take this action.",
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Task: {task}\n"
+                f"URL: {url}\n"
+                f"Action: {action_desc}\n"
+                f"Risk note: {risk.reason}"
+            ),
+        },
+    ]
+    try:
+        reply = provider.chat(messages)
+        clean = (reply or "").strip()
+        return clean[:320] if clean else risk.reason
+    except Exception as exc:
+        return f"Could not generate explanation ({exc}). Risk reason: {risk.reason}"
+
+
+def _read_choice_with_timeout(
+    prompt_str: str,
+    timeout_s: float = 60.0,
+    input_fn: Optional[Callable[[str], str]] = None,
+) -> str:
+    """Read confirmation choice with a 60s default-NO timeout; auto-deny in non-TTY."""
+    if input_fn is not None:
+        return input_fn(prompt_str)
+
+    if builtins.input is not _ORIG_INPUT:
+        return builtins.input(prompt_str)
+
+    if typer.confirm is not _ORIG_TYPER_CONFIRM:
+        return "y" if typer.confirm("Allow this action?", default=False) else "n"
+
+    if os.environ.get("SPARK_NON_INTERACTIVE") == "1":
+        return "n"
+
+    try:
+        is_tty = sys.stdin.isatty()
+    except Exception:
+        is_tty = False
+
+    if not is_tty:
+        # Non-interactive mode (no TTY): deny everything above SAFE immediately
+        return "n"
+
+    sys.stdout.write(prompt_str)
+    sys.stdout.flush()
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], timeout_s)
+    except Exception:
+        ready = []
+
+    if not ready:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        return "n"
+
+    try:
+        line = sys.stdin.readline()
+    except Exception:
+        return "n"
+    if not line:
+        return "n"
+    return line.strip()
+
+
+def ask_action_confirmation(
+    risk: Risk,
+    action: SparkAction,
+    snapshot: Optional[Snapshot] = None,
+    *,
+    task: str = "",
+    url: Optional[str] = None,
+    provider: Optional[BaseProvider] = None,
+    console: Optional[Console] = None,
+    timeout_s: float = 60.0,
+    input_fn: Optional[Callable[[str], str]] = None,
+) -> ConfirmChoice:
+    """Display a colored Risk panel and prompt [y/a/n/s/e], defaulting to 'n'."""
+    out_console = console or create_console()
+    page_url = url or (snapshot.url if snapshot is not None else "") or "(unknown)"
+    action_desc = _describe_plain_action(action, snapshot)
+    el_label = risk.element_label or "(none)"
+
+    if risk.level == RiskLevel.DANGEROUS:
+        risk_color = RED
+    elif risk.level == RiskLevel.CAUTION:
+        risk_color = YELLOW
+    else:
+        risk_color = CYAN
+
+    while True:
+        body = "\n".join(
+            [
+                f"[bold]Action:[/bold] {action_desc}",
+                f"[bold]Element:[/bold] {el_label}",
+                f"[bold]Page URL:[/bold] [{CYAN}]{page_url}[/]",
+                f"[bold]Risk:[/bold] [bold {risk_color}]{risk.level.value}[/] — {risk.reason}",
+                "",
+                "[dim]Options: [bold]\\[y][/bold] yes once  "
+                "[bold]\\[a][/bold] yes for this kind this run  "
+                "[bold]\\[n][/bold] no (default)  "
+                "[bold]\\[s][/bold] stop the task  "
+                "[bold]\\[e][/bold] explain[/dim]",
+            ]
+        )
+        out_console.print(
+            Panel(
+                body,
+                title=f"[bold {risk_color}]⚡ Safety Gate ({risk.level.value})[/]",
+                border_style=PURPLE,
+                padding=(0, 2),
+            )
+        )
+
+        raw = _read_choice_with_timeout(
+            "Choice [y/a/n/s/e] (default n, 60s timeout): ",
+            timeout_s=timeout_s,
+            input_fn=input_fn,
+        )
+        choice = (raw or "n").strip().lower()
+        if choice in ("e", "explain"):
+            explanation = _explain_action(action_desc, task, page_url, risk, provider)
+            out_console.print(
+                Panel(
+                    explanation,
+                    title=f"[bold {ORANGE}]⚡ Why Spark Wants This[/]",
+                    border_style=CYAN,
+                    padding=(0, 2),
+                )
+            )
+            continue
+        if choice in ("y", "yes"):
+            return "y"
+        if choice in ("a", "always"):
+            return "a"
+        if choice in ("s", "stop"):
+            return "s"
+        return "n"

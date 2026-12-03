@@ -352,14 +352,16 @@ async def execute(
         elif isinstance(action, DownloadAction):
             locator = await _locate_by_spark_id(page, action.id)
             saved_path = await helpers.download(
-                page, locator, dest_dir=session.downloads_dir
+                session, locator, dest_dir=session.downloads_dir
             )
             data = str(saved_path)
             msg = f"Downloaded file to {saved_path}."
 
         elif isinstance(action, UploadFileAction):
             locator = await _locate_by_spark_id(page, action.id)
-            uploaded_path = await helpers.upload_file(page, locator, action.path)
+            uploaded_path = await helpers.upload_file(
+                session, locator, action.path, allowed_roots=allowed_upload_dirs
+            )
             data = str(uploaded_path)
             msg = f"Uploaded file '{uploaded_path.name}' to element [{action.id}]."
 

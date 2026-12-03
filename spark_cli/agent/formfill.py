@@ -160,6 +160,7 @@ async def run_form_fastpath(
     guard: AgentGuard,
     out_console: Console,
     verbose: bool = False,
+    quiet: bool = False,
 ) -> tuple[bool, ActionResult, str, list[str]]:
     """Run two-phase form fill: 1 LLM call to map fields, then code-only execution.
 
@@ -195,7 +196,7 @@ async def run_form_fastpath(
         schema,
         0.0,
     )
-    if verbose:
+    if verbose and not quiet:
         out_console.print(f"[dim]fastpath raw: {raw_output}[/dim]")
 
     mapping = _parse_field_mapping(raw_output, fields)
@@ -214,7 +215,8 @@ async def run_form_fastpath(
     action_logs: list[str] = []
     any_changed = False
 
-    out_console.print(f"[{CYAN}]⚡ Fast-path form fill ({len(mapping)} field(s))...[/]")
+    if not quiet:
+        out_console.print(f"[{CYAN}]⚡ Fast-path form fill ({len(mapping)} field(s))...[/]")
 
     for field in fields:
         if field.id not in mapping:
@@ -238,7 +240,8 @@ async def run_form_fastpath(
 
             shown = "[REDACTED]" if is_secret else text_val[:30]
             badge = f"[{GREEN}]✔[/]" if res.ok else f"[{RED}]✘[/]"
-            out_console.print(f'  [{CYAN}]⌨[/] [{field.id}] "{field.label}" <- "{shown}" {badge}')
+            if not quiet:
+                out_console.print(f'  [{CYAN}]⌨[/] [{field.id}] "{field.label}" <- "{shown}" {badge}')
             if res.ok:
                 any_changed = True
                 guard.mark_field_done(
@@ -257,7 +260,8 @@ async def run_form_fastpath(
             action_sel = SelectAction(id=field.id, option=opt_val)
             res_sel = await execute(action_sel, session, snapshot)
             badge = f"[{GREEN}]✔[/]" if res_sel.ok else f"[{RED}]✘[/]"
-            out_console.print(f'  [{CYAN}]▾[/] [{field.id}] "{field.label}" <- "{opt_val}" {badge}')
+            if not quiet:
+                out_console.print(f'  [{CYAN}]▾[/] [{field.id}] "{field.label}" <- "{opt_val}" {badge}')
             if res_sel.ok:
                 any_changed = True
                 guard.mark_field_done(field.id, field.label, f'"{opt_val}"')
@@ -278,7 +282,8 @@ async def run_form_fastpath(
             action_chk = ClickAction(id=field.id)
             res_chk = await execute(action_chk, session, snapshot)
             badge = f"[{YELLOW}]✔[/]" if res_chk.ok else f"[{RED}]✘[/]"
-            out_console.print(f'  [{YELLOW}]☑[/] [{field.id}] "{field.label}" -> {desired} {badge}')
+            if not quiet:
+                out_console.print(f'  [{YELLOW}]☑[/] [{field.id}] "{field.label}" -> {desired} {badge}')
             if res_chk.ok:
                 any_changed = True
                 guard.mark_field_done(field.id, field.label, str(desired).lower())

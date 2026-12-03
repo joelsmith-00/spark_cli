@@ -119,6 +119,7 @@ spark "search google for flights from SFO to NYC"
 - `--verbose`: Enable detailed logging.
 - `--dry-run`: Plan actions without executing browser mutations.
 - `--no-fastpath`: Disable the two-phase form fast-path and run step-by-step.
+- `--no-dashboard`: Disable the Rich Live terminal dashboard and print line-by-line steps.
 
 ### 7. Settings Management (`spark config`)
 ```bash
@@ -141,3 +142,31 @@ spark runs
 # Inspect step-by-step log for a run
 spark runs show <run_id>
 ```
+
+### 9. Safety System (`spark safety`, `spark access`, `spark audit`, `spark stop`)
+- **4-tier Risk Classifier**: classifies every action (`SAFE`, `CAUTION`, `DANGEROUS`, `BLOCKED`) via [rules.yaml](file:///home/joel-smith/spark_cli/spark_cli/safety/rules.yaml). `BLOCKED` actions (passwords, OTPs, credit cards, `file://`/`javascript:`/`data:`/`chrome://`, executables `.exe`/`.sh`/etc., CAPTCHA solving, extension installs) are never executed even in `yolo` mode.
+- **Safety Modes & Domain Policy (`~/.spark/safety.toml`)**:
+  ```bash
+  spark safety show
+  spark safety mode <strict|normal|yolo>
+  spark safety allow <domain>
+  spark safety deny <domain>
+  spark safety test
+  ```
+- **Secrets & Prompt-Injection Defence**: secret inputs trigger human handoff (`wait_for_human`), all run logs / RAG docs / audit records / dataset lines are redacted for tokens (`ghp_`, `sk-`, `AIza`, `Bearer ...`), card numbers, SSNs, emails, and phones, and untrusted web text is isolated in `<page>...</page>` with injection phrase stripping.
+- **Path Allowlist (`~/.spark/access.toml`)**:
+  ```bash
+  spark access list
+  spark access add <folder>
+  spark access remove <folder>
+  ```
+  Resolves symlinks and `..`, restricts file uploads/downloads to allowed roots, and permanently blocks sensitive directories (`~/.ssh`, `~/.gnupg`, `~/.config`, `~/.aws`, `~/.spark/profiles`, `/etc`, `/proc`, `/sys`, `/boot`). Future file-delete support must move files to `~/.spark/trash`.
+- **Audit Log & Kill Switch**:
+  ```bash
+  spark audit --last 20 --risk dangerous
+  spark stop         # Creates ~/.spark/STOP so running agents halt cleanly
+  spark stop --clear # Removes the kill switch
+  ```
+
+### 10. Live Dashboard
+In an interactive TTY (unless `--no-dashboard` is passed), Spark renders an in-place Rich `Live` dashboard with elapsed clock, sub-goal progress (`✔`/`▶`/`○`), last 8 actions, short model thought, token/timing stats bar, and automatic pause/resume around confirmations and human handoffs.

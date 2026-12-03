@@ -53,8 +53,7 @@ from spark_cli.agent.memory import (
 from spark_cli.agent.planner import Plan, create_plan
 from spark_cli.agent.prompts import SYSTEM_PROMPT, build_step_prompt
 from spark_cli.agent.runlog import RunLogger
-from spark_cli.agent.safety import ask_confirmation, needs_confirmation
-from spark_cli.agent.snapshot import Snapshot, take_snapshot
+from spark_cli.agent.snapshot import Snapshot, estimate_tokens, take_snapshot
 from spark_cli.browser import (
     BrowserSession,
     SparkBrowserError,
@@ -64,6 +63,22 @@ from spark_cli.browser import (
 from spark_cli.config import SparkConfig, load_config
 from spark_cli.providers.base import BaseProvider
 from spark_cli.providers.factory import get_provider
+from spark_cli.safety import (
+    Risk,
+    RiskLevel,
+    ask_action_confirmation,
+    check_domain_consistency,
+    classify,
+    detect_and_strip_injection,
+    evaluate_policy,
+    is_denied_url,
+    is_stop_requested,
+    load_domain_policy,
+    log_audit_event,
+    resolve_effective_mode,
+    should_notify_first_visit,
+)
+from spark_cli.ui.dashboard import SparkDashboard
 from spark_cli.ui.theme import CYAN, GREEN, ORANGE, PURPLE, RED, YELLOW, create_console
 
 
@@ -207,6 +222,7 @@ async def run_task(
     profile: Optional[str] = None,
     out_dir: Optional[str] = None,
     fastpath: bool = True,
+    no_dashboard: bool = False,
 ) -> RunResult:
     """Run the autonomous browser agent loop until finish, max_steps, or abort."""
     start_time = time.monotonic()
@@ -216,15 +232,17 @@ async def run_task(
     effective_max_steps = max_steps if max_steps is not None else cfg.max_steps
     effective_headless = cfg.headless if headless is None else headless
     active_profile = profile or cfg.profile
+    domain_policy = load_domain_policy()
+    effective_mode = resolve_effective_mode(cfg, domain_policy, yolo=yolo)
 
     # 1. Retrieve RAG hints before planning/loop
     hints = get_hints_for_task(task, url=url, config=cfg)
 
-    # 2. Generate numbered plan (1 LLM call)
+    # 2. Generate numbered plan (1 LLM call, skipped for <12 words)
     plan = await create_plan(task, url=url, provider=active_provider, hints=hints)
-    _print_plan(plan, out_console)
 
     if dry_run:
+        _print_plan(plan, out_console)
         return RunResult(
             success=True,
             result_text="Dry run: plan generated only (browser not launched).",
@@ -232,6 +250,20 @@ async def run_task(
             final_url=plan.start_url or url,
             duration_s=round(time.monotonic() - start_time, 3),
         )
+
+    dashboard = SparkDashboard(
+        task=task,
+        max_steps=effective_max_steps,
+        model=getattr(active_provider, "model", active_provider.name),
+        safety_mode=effective_mode,
+        console=out_console,
+        no_dashboard=no_dashboard,
+    )
+    if dashboard.use_live:
+        dashboard.set_plan(plan)
+        dashboard.start()
+    else:
+        _print_plan(plan, out_console)
 
     logger = RunLogger(
         task=task,
@@ -247,6 +279,9 @@ async def run_task(
     files_collected: list[str] = []
     warning: Optional[str] = None
     next_temp = 0.1
+    remembered_caution_kinds: set[str] = set()
+    seen_hosts: set[str] = set()
+    downloads_count = 0
 
     steps_taken = 0
     final_success = False
@@ -262,14 +297,40 @@ async def run_task(
     )
 
     try:
+        # Check deny_domains / blocked schemes before launching/opening initial URL
+        start_target = url or plan.start_url
+        if start_target:
+            init_risk = classify(GotoAction(url=start_target), task=task, url=start_target)
+            if is_denied_url(start_target, domain_policy) or init_risk.level == RiskLevel.BLOCKED:
+                block_reason = (
+                    f"Initial URL '{start_target}' blocked by safety policy."
+                    if is_denied_url(start_target, domain_policy)
+                    else init_risk.reason
+                )
+                log_audit_event(
+                    logger.run_id, f"goto {start_target}", RiskLevel.BLOCKED.value, "blocked", block_reason, url=start_target
+                )
+                final_success = False
+                final_text = block_reason
+                return RunResult(
+                    success=False,
+                    result_text=final_text,
+                    steps=0,
+                    final_url=start_target,
+                    run_id=logger.run_id,
+                    run_dir=str(logger.run_dir),
+                    duration_s=round(time.monotonic() - start_time, 3),
+                )
+
         if owns_session:
             await active_session.start()
 
         # Navigate to initial URL (explicit, planned, or user-provided)
-        start_target = url or plan.start_url
         if start_target:
             final_url = await active_session.goto(start_target)
+            dashboard.set_url(final_url)
         else:
+            dashboard.pause()
             out_console.print(
                 f"[{YELLOW}]No start URL specified or suggested by planner.[/]"
             )
@@ -279,8 +340,26 @@ async def run_task(
                 )
             except (EOFError, KeyboardInterrupt):
                 user_url = ""
+            dashboard.resume()
             if user_url.strip():
-                final_url = await active_session.goto(user_url.strip())
+                cand_url = user_url.strip()
+                if is_denied_url(cand_url, domain_policy):
+                    final_success = False
+                    final_text = f"Domain in '{cand_url}' is in deny_domains."
+                    log_audit_event(
+                        logger.run_id, f"goto {cand_url}", RiskLevel.BLOCKED.value, "blocked", final_text, url=cand_url
+                    )
+                    return RunResult(
+                        success=False,
+                        result_text=final_text,
+                        steps=0,
+                        final_url=cand_url,
+                        run_id=logger.run_id,
+                        run_dir=str(logger.run_dir),
+                        duration_s=round(time.monotonic() - start_time, 3),
+                    )
+                final_url = await active_session.goto(cand_url)
+                dashboard.set_url(final_url)
 
         start_step = 1
         last_two_outcomes: list[tuple[bool, bool]] = []
@@ -293,6 +372,7 @@ async def run_task(
             )
             guard.mark_url_visited(initial_snap.url)
             if should_run_form_fastpath(task, initial_snap):
+                dashboard.begin_step(1, "Fast-path form fill")
                 executed_any, ff_res, ff_raw, ff_logs = await run_form_fastpath(
                     task=task,
                     snapshot=initial_snap,
@@ -301,10 +381,12 @@ async def run_task(
                     guard=guard,
                     out_console=out_console,
                     verbose=verbose,
+                    quiet=dashboard.use_live,
                 )
                 if executed_any:
                     steps_taken = 1
                     start_step = 2
+                    ff_dur = time.monotonic() - ff_start
                     recent_actions.extend(ff_logs[-5:])
                     action_summaries.append(ff_res.message)
                     last_two_outcomes.append((ff_res.ok, ff_res.changed))
@@ -318,9 +400,18 @@ async def run_task(
                         ff_raw,
                         None,
                         ff_res,
-                        time.monotonic() - ff_start,
+                        ff_dur,
                         screenshot_jpeg=post_ff_snap.screenshot_jpeg,
                     )
+                    log_audit_event(
+                        logger.run_id,
+                        ff_res.message,
+                        RiskLevel.SAFE.value,
+                        "auto",
+                        "Fast-path form fill",
+                        url=initial_snap.url,
+                    )
+                    dashboard.finish_step(1, ff_res.message, "ok", ff_dur)
                     submit_btn = post_ff_snap.find_submit_button()
                     if submit_btn is not None and "submit" in (task or "").lower():
                         plan.subgoals = [
@@ -336,19 +427,100 @@ async def run_task(
                             and plan.current_index < len(plan.subgoals) - 1
                         ):
                             cur_sub = plan.current_subgoal()
-                            if await verify_subgoal(cur_sub, post_ff_snap, active_provider):
+                            if await verify_subgoal(
+                                cur_sub,
+                                post_ff_snap,
+                                active_provider,
+                                done_so_far=guard.done_so_far_items(),
+                            ):
                                 plan.mark_done(plan.current_index + 1)
                             else:
                                 break
+                    dashboard.set_plan(plan)
 
         for step_num in range(start_step, effective_max_steps + 1):
+            # Kill switch & time-limit guards (Stage 6)
+            if is_stop_requested():
+                final_success = False
+                final_text = "Stopped safely: ~/.spark/STOP kill switch detected."
+                log_audit_event(
+                    logger.run_id,
+                    "kill_switch",
+                    RiskLevel.BLOCKED.value,
+                    "blocked",
+                    final_text,
+                    url=final_url or "",
+                )
+                if not dashboard.use_live:
+                    out_console.print(f"[{RED}]⏹ {final_text}[/]")
+                break
+
+            if (time.monotonic() - start_time) >= (cfg.max_minutes * 60):
+                final_success = False
+                final_text = f"Time limit exceeded ({cfg.max_minutes} minute(s))."
+                log_audit_event(
+                    logger.run_id,
+                    "time_limit",
+                    RiskLevel.BLOCKED.value,
+                    "blocked",
+                    final_text,
+                    url=final_url or "",
+                )
+                if not dashboard.use_live:
+                    out_console.print(f"[{RED}]⏱ {final_text}[/]")
+                break
+
             steps_taken = step_num
             step_start = time.monotonic()
+            dashboard.begin_step(step_num, "Reading snapshot...")
 
             snapshot = await take_snapshot(active_session.page, include_screenshot=False)
             final_url = snapshot.url
+            dashboard.set_url(final_url)
             guard.mark_url_visited(final_url)
             before_sig = page_signature(snapshot)
+
+            # First-visit notice for non-start / non-trusted hosts
+            new_host = should_notify_first_visit(
+                final_url, url or plan.start_url, domain_policy, seen_hosts
+            )
+            if new_host:
+                notice_msg = f"First visit to un-trusted domain: {new_host}"
+                dashboard.set_notice(notice_msg)
+                if not dashboard.use_live:
+                    out_console.print(f"[{YELLOW}]ℹ {notice_msg}[/]")
+                log_audit_event(
+                    logger.run_id,
+                    f"visit {new_host}",
+                    RiskLevel.SAFE.value,
+                    "auto",
+                    notice_msg,
+                    url=final_url,
+                )
+
+            # Prompt-injection detection and sanitization of <page> text
+            inj_found, inj_phrases, cleaned_visible = detect_and_strip_injection(
+                snapshot.visible_text
+            )
+            if inj_found:
+                prompt_snapshot = snapshot.model_copy(
+                    update={"visible_text": cleaned_visible}
+                )
+                inj_msg = "Prompt injection stripped: " + ", ".join(inj_phrases[:4])
+                dashboard.set_injection_warning(inj_msg)
+                if not dashboard.use_live:
+                    out_console.print(f"[{RED}]⚠ {inj_msg}[/]")
+                log_audit_event(
+                    logger.run_id,
+                    "prompt_injection_scan",
+                    RiskLevel.CAUTION.value,
+                    "warning",
+                    inj_msg,
+                    url=final_url,
+                )
+            else:
+                prompt_snapshot = snapshot
+                dashboard.set_injection_warning(None)
 
             no_effect_warning: Optional[str] = None
             if (
@@ -363,7 +535,7 @@ async def run_task(
             prompt_text = build_step_prompt(
                 task=task,
                 plan=plan,
-                snapshot=snapshot,
+                snapshot=prompt_snapshot,
                 recent_actions=recent_actions,
                 warning=warning,
                 hints=hints,
@@ -383,6 +555,7 @@ async def run_task(
             step_temp = next_temp
             next_temp = 0.1
 
+            dashboard.begin_step(step_num, "Choosing action...")
             for attempt in range(1, 4):
                 try:
                     raw_output = await asyncio.to_thread(
@@ -395,7 +568,10 @@ async def run_task(
                     last_err = str(exc)
                     raise SparkBrowserError(f"Model call failed: {last_err}") from exc
 
-                if verbose:
+                dashboard.add_tokens(
+                    estimate_tokens(prompt_text) + estimate_tokens(raw_output)
+                )
+                if verbose and not dashboard.use_live:
                     out_console.print(f"[dim]raw[{attempt}]: {raw_output}[/dim]")
 
                 try:
@@ -420,6 +596,7 @@ async def run_task(
                     ok=False, message=last_err, new_url=snapshot.url, changed=False
                 )
                 recent_actions.append(f"{step_num}. invalid -> {last_err[:60]}")
+                dur_s = time.monotonic() - step_start
                 logger.log_step(
                     step_num,
                     snapshot,
@@ -427,68 +604,249 @@ async def run_task(
                     raw_output,
                     None,
                     fail_res,
-                    time.monotonic() - step_start,
+                    dur_s,
                 )
-                out_console.print(
-                    f"[{CYAN}][{step_num}][/] [{RED}]✘ Invalid action:[/] {last_err}"
+                log_audit_event(
+                    logger.run_id,
+                    "invalid_action",
+                    RiskLevel.SAFE.value,
+                    "blocked",
+                    last_err,
+                    url=snapshot.url,
                 )
+                dashboard.finish_step(step_num, f"Invalid action: {last_err}", "fail", dur_s)
+                if not dashboard.use_live:
+                    out_console.print(
+                        f"[{CYAN}][{step_num}][/] [{RED}]✘ Invalid action:[/] {last_err}"
+                    )
                 continue
 
-            if verbose and parsed_action.thought:
-                out_console.print(f"[dim]thought: {parsed_action.thought}[/dim]")
+            if parsed_action.thought:
+                dashboard.set_thought(parsed_action.thought)
+                if verbose and not dashboard.use_live:
+                    out_console.print(f"[dim]thought: {parsed_action.thought}[/dim]")
 
-            # Stage 5.5: ignore model-reported done_subgoal; progress is tracked by code.
             desc = _describe_action(parsed_action, snapshot)
             icon = _action_icon(parsed_action)
+            dashboard.begin_step(step_num, desc)
 
-            # Safety gate
-            if not yolo and cfg.safe_mode:
-                needs_confirm, reason = needs_confirmation(parsed_action, snapshot)
-                if needs_confirm:
-                    approved = await asyncio.to_thread(
-                        ask_confirmation, reason, out_console
+            # Enforce tab and download quotas
+            if isinstance(parsed_action, NewTabAction) and len(active_session.pages) >= cfg.max_tabs:
+                tab_msg = f"Tab limit reached (max_tabs={cfg.max_tabs})."
+                fail_tab = ActionResult(ok=False, message=tab_msg, new_url=snapshot.url, changed=False)
+                dur_s = time.monotonic() - step_start
+                logger.log_step(step_num, snapshot, prompt_text, raw_output, parsed_action, fail_tab, dur_s)
+                log_audit_event(logger.run_id, desc, RiskLevel.BLOCKED.value, "blocked", tab_msg, url=snapshot.url)
+                dashboard.finish_step(step_num, desc, "blocked", dur_s)
+                if not dashboard.use_live:
+                    out_console.print(f"[{CYAN}][{step_num}][/] {icon} {desc} [{RED}]✘ {tab_msg}[/]")
+                warning = tab_msg
+                continue
+
+            if isinstance(parsed_action, DownloadAction) and downloads_count >= cfg.max_downloads_per_run:
+                dl_msg = f"Download limit reached (max_downloads_per_run={cfg.max_downloads_per_run})."
+                fail_dl = ActionResult(ok=False, message=dl_msg, new_url=snapshot.url, changed=False)
+                dur_s = time.monotonic() - step_start
+                logger.log_step(step_num, snapshot, prompt_text, raw_output, parsed_action, fail_dl, dur_s)
+                log_audit_event(logger.run_id, desc, RiskLevel.BLOCKED.value, "blocked", dl_msg, url=snapshot.url)
+                dashboard.finish_step(step_num, desc, "blocked", dur_s)
+                if not dashboard.use_live:
+                    out_console.print(f"[{CYAN}][{step_num}][/] {icon} {desc} [{RED}]✘ {dl_msg}[/]")
+                warning = dl_msg
+                continue
+
+            # Stage 6 pipeline: classify -> domain consistency -> policy -> confirm -> audit
+            risk = classify(parsed_action, snapshot=snapshot, task=task, url=snapshot.url)
+            if risk.level == RiskLevel.SAFE:
+                drift_reason = check_domain_consistency(
+                    parsed_action, task, url or plan.start_url, domain_policy
+                )
+                if drift_reason:
+                    risk = Risk(
+                        level=RiskLevel.CAUTION,
+                        kind="unrelated_domain",
+                        reason=drift_reason,
+                        element_label=getattr(parsed_action, "url", "") or "",
                     )
-                    if not approved:
-                        warning = "the user refused this action"
-                        refused_res = ActionResult(
-                            ok=False,
-                            message="User refused action",
-                            new_url=snapshot.url,
-                            changed=False,
-                        )
-                        recent_actions.append(f"{step_num}. {desc} -> refused by user")
-                        logger.log_step(
-                            step_num,
-                            snapshot,
-                            prompt_text,
-                            raw_output,
-                            parsed_action,
-                            refused_res,
-                            time.monotonic() - step_start,
-                        )
+
+            target_nav_url = getattr(parsed_action, "url", None)
+            if target_nav_url is None and isinstance(parsed_action, ClickAction):
+                clk_el = snapshot.get_element(parsed_action.id)
+                if clk_el is not None and clk_el.href:
+                    target_nav_url = clk_el.href
+
+            decision = evaluate_policy(
+                risk=risk,
+                url=snapshot.url,
+                policy=domain_policy,
+                mode=effective_mode,
+                remembered_caution_kinds=remembered_caution_kinds,
+                target_url=target_nav_url,
+            )
+
+            if decision.decision == "block":
+                if risk.kind == "secret_input":
+                    block_res = ActionResult(
+                        ok=False,
+                        message=f"Blocked secret input: {decision.reason}",
+                        new_url=snapshot.url,
+                        changed=False,
+                    )
+                    dur_s = time.monotonic() - step_start
+                    logger.log_step(
+                        step_num,
+                        snapshot,
+                        prompt_text,
+                        raw_output,
+                        parsed_action,
+                        block_res,
+                        dur_s,
+                    )
+                    log_audit_event(
+                        logger.run_id,
+                        desc,
+                        risk.level.value,
+                        "blocked",
+                        decision.reason,
+                        url=snapshot.url,
+                    )
+                    dashboard.finish_step(step_num, desc, "blocked", dur_s)
+                    dashboard.set_waiting(f"Enter sensitive field ({risk.element_label or 'secret'}) directly in browser")
+                    dashboard.pause()
+                    try:
+                        await wait_for_human(active_session, "secret_input", console=out_console)
+                    finally:
+                        dashboard.set_waiting(None)
+                        dashboard.resume()
+                    warning = "Sensitive input blocked for agent; handed over to human user."
+                    continue
+
+                block_res = ActionResult(
+                    ok=False,
+                    message=f"Blocked by safety policy: {decision.reason}",
+                    new_url=snapshot.url,
+                    changed=False,
+                )
+                dur_s = time.monotonic() - step_start
+                recent_actions.append(f"{step_num}. {desc} -> blocked: {decision.reason[:50]}")
+                logger.log_step(
+                    step_num, snapshot, prompt_text, raw_output, parsed_action, block_res, dur_s
+                )
+                log_audit_event(
+                    logger.run_id,
+                    desc,
+                    RiskLevel.BLOCKED.value,
+                    "blocked",
+                    decision.reason,
+                    url=snapshot.url,
+                )
+                dashboard.finish_step(step_num, desc, "blocked", dur_s)
+                if not dashboard.use_live:
+                    out_console.print(
+                        f"[{CYAN}][{step_num}][/] {icon} {desc} [{RED}]✘ blocked ({decision.reason})[/]"
+                    )
+                warning = f"Action blocked by safety policy: {decision.reason}. Choose a different approach."
+                continue
+
+            if decision.decision == "ask":
+                dashboard.pause()
+                try:
+                    choice = await asyncio.to_thread(
+                        ask_action_confirmation,
+                        risk,
+                        parsed_action,
+                        snapshot,
+                        task=task,
+                        url=snapshot.url,
+                        provider=active_provider,
+                        console=out_console,
+                    )
+                finally:
+                    dashboard.resume()
+
+                if choice == "s":
+                    log_audit_event(
+                        logger.run_id, desc, risk.level.value, "asked-stop", risk.reason, url=snapshot.url
+                    )
+                    final_success = False
+                    final_text = "Task stopped by user at safety confirmation."
+                    stop_res = ActionResult(ok=False, message=final_text, new_url=snapshot.url, changed=False)
+                    dur_s = time.monotonic() - step_start
+                    logger.log_step(step_num, snapshot, prompt_text, raw_output, parsed_action, stop_res, dur_s)
+                    dashboard.finish_step(step_num, desc, "refused", dur_s)
+                    break
+
+                if choice == "n":
+                    log_audit_event(
+                        logger.run_id, desc, risk.level.value, "asked-no", risk.reason, url=snapshot.url
+                    )
+                    warning = "the user refused this action; choose a different approach or finish"
+                    refused_res = ActionResult(
+                        ok=False,
+                        message="User refused action",
+                        new_url=snapshot.url,
+                        changed=False,
+                    )
+                    dur_s = time.monotonic() - step_start
+                    recent_actions.append(f"{step_num}. {desc} -> refused by user")
+                    logger.log_step(
+                        step_num,
+                        snapshot,
+                        prompt_text,
+                        raw_output,
+                        parsed_action,
+                        refused_res,
+                        dur_s,
+                    )
+                    dashboard.finish_step(step_num, desc, "refused", dur_s)
+                    if not dashboard.use_live:
                         out_console.print(
                             f"[{CYAN}][{step_num}][/] {icon} {desc} [{YELLOW}]✘ refused[/]"
                         )
-                        continue
+                    continue
+
+                if choice == "a":
+                    if risk.level == RiskLevel.CAUTION:
+                        remembered_caution_kinds.add(risk.kind)
+                    log_audit_event(
+                        logger.run_id, desc, risk.level.value, "asked-once-kind", risk.reason, url=snapshot.url
+                    )
+                else:
+                    if risk.level == RiskLevel.CAUTION and effective_mode == "normal":
+                        remembered_caution_kinds.add(risk.kind)
+                    log_audit_event(
+                        logger.run_id, desc, risk.level.value, "asked-yes", risk.reason, url=snapshot.url
+                    )
+            else:
+                log_audit_event(
+                    logger.run_id, desc, risk.level.value, "auto", decision.reason, url=snapshot.url
+                )
 
             # AskUserAction
             if isinstance(parsed_action, AskUserAction):
-                out_console.print(
-                    Panel(
-                        f"[bold]{parsed_action.question}[/bold]",
-                        title=f"[bold {YELLOW}]⚡ Spark Question[/]",
-                        border_style=PURPLE,
-                        padding=(0, 2),
-                    )
-                )
+                dashboard.set_waiting(parsed_action.question)
+                dashboard.pause()
                 try:
-                    ans = await asyncio.to_thread(input, "Your answer: ")
-                except (EOFError, KeyboardInterrupt):
-                    ans = ""
+                    out_console.print(
+                        Panel(
+                            f"[bold]{parsed_action.question}[/bold]",
+                            title=f"[bold {YELLOW}]⚡ Spark Question[/]",
+                            border_style=PURPLE,
+                            padding=(0, 2),
+                        )
+                    )
+                    try:
+                        ans = await asyncio.to_thread(input, "Your answer: ")
+                    except (EOFError, KeyboardInterrupt):
+                        ans = ""
+                finally:
+                    dashboard.set_waiting(None)
+                    dashboard.resume()
                 warning = f"User answered '{parsed_action.question}': {ans}"
                 ask_res = ActionResult(
                     ok=True, message=f"User answered: {ans}", new_url=snapshot.url
                 )
+                dur_s = time.monotonic() - step_start
                 recent_actions.append(f"{step_num}. ask_user -> '{ans[:40]}'")
                 logger.log_step(
                     step_num,
@@ -497,9 +855,11 @@ async def run_task(
                     raw_output,
                     parsed_action,
                     ask_res,
-                    time.monotonic() - step_start,
+                    dur_s,
                 )
-                out_console.print(f"[{CYAN}][{step_num}][/] {icon} {desc} [{GREEN}]✔[/]")
+                dashboard.finish_step(step_num, desc, "ok", dur_s)
+                if not dashboard.use_live:
+                    out_console.print(f"[{CYAN}][{step_num}][/] {icon} {desc} [{GREEN}]✔[/]")
                 continue
 
             # FinishAction + silent finish guard
@@ -521,6 +881,7 @@ async def run_task(
                             new_url=snapshot.url,
                             changed=False,
                         )
+                        dur_s = time.monotonic() - step_start
                         recent_actions.append(
                             f"{step_num}. finish rejected -> {why[:50]}"
                         )
@@ -531,11 +892,13 @@ async def run_task(
                             raw_output,
                             parsed_action,
                             reject_res,
-                            time.monotonic() - step_start,
+                            dur_s,
                         )
-                        out_console.print(
-                            f"[{CYAN}][{step_num}][/] {icon} Finish deferred: {why}"
-                        )
+                        dashboard.finish_step(step_num, f"Finish deferred: {why}", "fail", dur_s)
+                        if not dashboard.use_live:
+                            out_console.print(
+                                f"[{CYAN}][{step_num}][/] {icon} Finish deferred: {why}"
+                            )
                         continue
 
                 final_success = parsed_action.success
@@ -550,6 +913,7 @@ async def run_task(
                     new_url=final_url,
                     changed=False,
                 )
+                dur_s = time.monotonic() - step_start
                 logger.log_step(
                     step_num,
                     snapshot,
@@ -557,13 +921,15 @@ async def run_task(
                     raw_output,
                     parsed_action,
                     fin_res,
-                    time.monotonic() - step_start,
+                    dur_s,
                     screenshot_jpeg=fin_snap.screenshot_jpeg,
                 )
-                out_console.print(
-                    f"[{CYAN}][{step_num}][/] {icon} {desc} "
-                    + (f"[{GREEN}]✔[/]" if final_success else f"[{RED}]✘[/]")
-                )
+                dashboard.finish_step(step_num, desc, "ok" if final_success else "fail", dur_s)
+                if not dashboard.use_live:
+                    out_console.print(
+                        f"[{CYAN}][{step_num}][/] {icon} {desc} "
+                        + (f"[{GREEN}]✔[/]" if final_success else f"[{RED}]✘[/]")
+                    )
                 break
 
             # Code-side no-op check (skip executing redundant type/select/checkbox/goto)
@@ -596,16 +962,20 @@ async def run_task(
                     if el and el.role in ("checkbox", "radio"):
                         guard.mark_field_done(parsed_action.id, el.label, "checked")
 
-                out_console.print(
-                    f"[{CYAN}][{step_num}][/] {icon} {desc} [{YELLOW}]↷ no-op[/]"
-                )
+                if not dashboard.use_live:
+                    out_console.print(
+                        f"[{CYAN}][{step_num}][/] {icon} {desc} [{YELLOW}]↷ no-op[/]"
+                    )
                 warning = res.message
                 final_url = snapshot.url
             else:
                 # Execute standard browser action
                 res = await execute(parsed_action, active_session, snapshot)
                 final_url = res.new_url or active_session.page.url
+                dashboard.set_url(final_url)
 
+                if res.ok and isinstance(parsed_action, DownloadAction):
+                    downloads_count += 1
                 if res.ok and isinstance(parsed_action, (DownloadAction, UploadFileAction)):
                     if isinstance(res.data, str) and res.data not in files_collected:
                         files_collected.append(res.data)
@@ -636,7 +1006,8 @@ async def run_task(
                         guard.mark_action_done(f'Clicked "{lbl}"')
 
                 badge = f"[{GREEN}]✔[/]" if res.ok else f"[{RED}]✘[/]"
-                out_console.print(f"[{CYAN}][{step_num}][/] {icon} {desc} {badge}")
+                if not dashboard.use_live:
+                    out_console.print(f"[{CYAN}][{step_num}][/] {icon} {desc} {badge}")
                 if not res.ok:
                     warning = f"Your last action failed: {res.message}"
 
@@ -686,6 +1057,7 @@ async def run_task(
                     done_so_far=guard.done_so_far_items(),
                 ):
                     plan.mark_done(plan.current_index + 1)
+                    dashboard.set_plan(plan)
 
             # Error page auto-recovery
             if is_error_page(after_snap.url, after_snap.title, after_snap.visible_text):
@@ -709,18 +1081,24 @@ async def run_task(
             )
             if guard.needs_stuck_escalation():
                 sub = plan.current_subgoal() or task
-                out_console.print(
-                    Panel(
-                        f"I'm stuck on: [bold]{sub}[/bold]. What should I do?",
-                        title=f"[bold {YELLOW}]⚡ Stuck Escalation[/]",
-                        border_style=PURPLE,
-                        padding=(0, 2),
-                    )
-                )
+                dashboard.set_waiting(f"Stuck on: {sub}")
+                dashboard.pause()
                 try:
-                    guidance = await asyncio.to_thread(input, "Guidance: ")
-                except (EOFError, KeyboardInterrupt):
-                    guidance = ""
+                    out_console.print(
+                        Panel(
+                            f"I'm stuck on: [bold]{sub}[/bold]. What should I do?",
+                            title=f"[bold {YELLOW}]⚡ Stuck Escalation[/]",
+                            border_style=PURPLE,
+                            padding=(0, 2),
+                        )
+                    )
+                    try:
+                        guidance = await asyncio.to_thread(input, "Guidance: ")
+                    except (EOFError, KeyboardInterrupt):
+                        guidance = ""
+                finally:
+                    dashboard.set_waiting(None)
+                    dashboard.resume()
                 guard.reset_stuck()
                 warning = f"User guidance while stuck: {guidance}"
             elif repeat_hint and noop_res is None:
@@ -730,6 +1108,10 @@ async def run_task(
             elif repeat_hint and noop_res is not None and raise_temp:
                 next_temp = 0.35
 
+            dur_s = time.monotonic() - step_start
+            step_status = "noop" if noop_res is not None else ("ok" if res.ok else "fail")
+            dashboard.finish_step(step_num, desc, step_status, dur_s)
+
             logger.log_step(
                 step_num,
                 snapshot,
@@ -737,24 +1119,33 @@ async def run_task(
                 raw_output,
                 parsed_action,
                 res,
-                time.monotonic() - step_start,
+                dur_s,
                 screenshot_jpeg=after_snap.screenshot_jpeg,
             )
 
             # Blocker detection (login / captcha / 2fa / consent)
             blocker = await detect_blocker(active_session.page)
             if blocker is not None:
-                await wait_for_human(active_session, blocker, console=out_console)
+                dashboard.set_waiting(f"Blocker detected ({blocker})")
+                dashboard.pause()
+                try:
+                    await wait_for_human(active_session, blocker, console=out_console)
+                finally:
+                    dashboard.set_waiting(None)
+                    dashboard.resume()
 
     except (KeyboardInterrupt, asyncio.CancelledError):
         final_success = False
         final_text = "Aborted by user (Ctrl+C)."
+        dashboard.stop()
         out_console.print(f"\n[{YELLOW}]Aborted by user (Ctrl+C). Saving partial run log...[/]")
     except Exception as exc:
         final_success = False
         final_text = f"Agent error: {exc}"
+        dashboard.stop()
         out_console.print(f"[{RED}]✘ Error:[/] {exc}")
     finally:
+        dashboard.stop()
         if owns_session:
             await active_session.close()
 
@@ -787,5 +1178,16 @@ async def run_task(
         run_dir=str(logger.run_dir),
         duration_s=total_duration,
     )
-    _print_final_panel(result_obj, out_console)
+    out_console.print(
+        dashboard.render_final_panel(
+            success=result_obj.success,
+            result_text=result_obj.result_text,
+            steps=result_obj.steps,
+            duration_s=result_obj.duration_s,
+            final_url=result_obj.final_url,
+            files=result_obj.files,
+            run_id=result_obj.run_id,
+            run_dir=result_obj.run_dir,
+        )
+    )
     return result_obj

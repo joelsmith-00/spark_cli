@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 import tomllib
 
 from pydantic import BaseModel, Field
@@ -43,9 +43,28 @@ class SparkConfig(BaseModel):
         ge=1,
         description="Maximum execution steps allowed per task run.",
     )
+    max_minutes: int = Field(
+        default=15,
+        ge=1,
+        description="Maximum wall-clock minutes allowed per task run.",
+    )
+    max_tabs: int = Field(
+        default=6,
+        ge=1,
+        description="Maximum simultaneously open browser tabs per task run.",
+    )
+    max_downloads_per_run: int = Field(
+        default=10,
+        ge=1,
+        description="Maximum files downloaded during a single task run.",
+    )
     safe_mode: bool = Field(
         default=True,
         description="Whether safe mode is enabled (requires confirmation on sensitive actions).",
+    )
+    safety_mode: Literal["strict", "normal", "yolo"] = Field(
+        default="normal",
+        description="Safety policy mode: strict | normal | yolo.",
     )
     profile: str = Field(
         default="default",
@@ -81,6 +100,7 @@ class SparkConfig(BaseModel):
         "screenshots",
         "snapshots",
         "dataset",
+        "trash",
     )
 
 

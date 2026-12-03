@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional, TypeVar, Union
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional, Sequence, TypeVar, Union
 
 from playwright.async_api import Locator, Page, TimeoutError as PlaywrightTimeoutError
 
@@ -298,11 +298,23 @@ async def download(
     selector_or_action: Union[str, Locator, Callable[[Page], Awaitable[Any]]],
     dest_dir: Optional[Union[Path, str]] = None,
     timeout: int = 30_000,
+    allowed_roots: Optional[Sequence[Union[Path, str]]] = None,
 ) -> Path:
     """Trigger a file download, save it to ``dest_dir`` (default ./downloads), and return path."""
+    from spark_cli.safety.paths import check_path
+
     page, default_dir = _resolve_page_and_downloads(target)
     target_dir = Path(dest_dir).expanduser() if dest_dir is not None else default_dir
-    target_dir.mkdir(parents=True, exist_ok=True)
+    extra_roots: list[Union[Path, str]] = list(allowed_roots or ())
+    if dest_dir is None or Path(dest_dir).expanduser().resolve() == default_dir.expanduser().resolve():
+        extra_roots.append(default_dir)
+
+    try:
+        safe_dir = check_path(target_dir, mode="write", extra_allowed_roots=extra_roots)
+    except PermissionError as exc:
+        raise SparkBrowserError(str(exc)) from exc
+
+    safe_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         async with page.expect_download(timeout=timeout) as dl_info:
@@ -315,8 +327,12 @@ async def download(
                 await locator.click(timeout=timeout)
 
         dl = await dl_info.value
-        filename = dl.suggested_filename or "download.bin"
-        dest_path = target_dir / filename
+        filename = Path(dl.suggested_filename or "download.bin").name
+        dest_path = check_path(
+            safe_dir / filename,
+            mode="write",
+            extra_allowed_roots=extra_roots,
+        )
         await dl.save_as(str(dest_path))
         return dest_path
     except Exception as exc:
@@ -328,10 +344,17 @@ async def upload_file(
     selector: Union[str, Locator],
     file_path: Union[Path, str],
     timeout: int = 10_000,
+    allowed_roots: Optional[Sequence[Union[Path, str]]] = None,
 ) -> Path:
-    """Upload a local file to a file <input> element."""
+    """Upload a local file to a file <input> element after enforcing path allowlist checks."""
+    from spark_cli.safety.paths import check_path
+
     page, _ = _resolve_page_and_downloads(target)
-    resolved = Path(file_path).expanduser().resolve()
+    try:
+        resolved = check_path(file_path, mode="read", extra_allowed_roots=allowed_roots)
+    except PermissionError as exc:
+        raise SparkBrowserError(str(exc)) from exc
+
     if not resolved.exists() or not resolved.is_file():
         raise SparkBrowserError(f"Upload file does not exist: {file_path}")
 

@@ -74,6 +74,9 @@ def test_browser_helpers_end_to_end(
 ) -> None:
     """Test goto, click, type, select, scroll, upload, download, screenshot, and page info."""
     monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    from spark_cli.safety.paths import add_allowed_root
+
+    add_allowed_root(tmp_path)
     upload_file_path = tmp_path / "sample_upload.txt"
     upload_file_path.write_text("hello from spark upload", encoding="utf-8")
     dl_dir = tmp_path / "dl"

@@ -292,6 +292,22 @@ runs_app = typer.Typer(
 )
 app.add_typer(runs_app, name="runs")
 
+safety_app = typer.Typer(
+    name="safety",
+    help="Inspect and configure Spark risk policies and domain rules.",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(safety_app, name="safety")
+
+access_app = typer.Typer(
+    name="access",
+    help="Manage local filesystem path allowlist (~/.spark/access.toml).",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(access_app, name="access")
+
 SITE_LOGIN_URLS: dict[str, str] = {
     "google": "https://accounts.google.com",
     "github": "https://github.com/login",
@@ -377,6 +393,11 @@ def run_task(
         "--no-fastpath",
         help="Disable two-phase form fast-path and let the step loop handle every field.",
     ),
+    no_dashboard: bool = typer.Option(
+        False,
+        "--no-dashboard",
+        help="Disable the Rich Live dashboard and print line-by-line steps.",
+    ),
 ) -> None:
     """Execute an autonomous browser task (Default Command)."""
     cfg = load_config()
@@ -416,6 +437,7 @@ def run_task(
                 profile=profile,
                 out_dir=out,
                 fastpath=not no_fastpath,
+                no_dashboard=no_dashboard,
             )
         )
     except KeyboardInterrupt:
@@ -1607,7 +1629,14 @@ def browser_test_cmd(
 
                 # 6. upload_file
                 try:
-                    await browser.upload_file("#file-upload", upload_src)
+                    from spark_cli.browser import helpers as browser_helpers
+
+                    await browser_helpers.upload_file(
+                        browser,
+                        "#file-upload",
+                        upload_src,
+                        allowed_roots=[tmp_path],
+                    )
                     up_status = await browser.page.inner_text("#upload-status")
                     results.append(("upload_file", up_status == upload_src.name, up_status))
                 except Exception as exc:
@@ -2064,6 +2093,309 @@ def show_run_cmd(
         )
 
     console.print(table)
+
+
+# ============================================================================
+# Safety, Path Access, Audit, and Kill-Switch Commands (Stage 6)
+# ============================================================================
+
+
+@safety_app.callback(invoke_without_command=True)
+def safety_callback(ctx: typer.Context) -> None:
+    """Show safety configuration and domain rules when invoked without subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    safety_show_cmd()
+
+
+@safety_app.command(name="show")
+def safety_show_cmd() -> None:
+    """Show active safety mode and domain allow/deny/trusted policies."""
+    from spark_cli.safety import load_domain_policy, resolve_effective_mode
+
+    print_banner()
+    cfg = load_config()
+    policy = load_domain_policy()
+    eff_mode = resolve_effective_mode(cfg, policy)
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Spark Safety Policy[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Setting", style=f"bold {CYAN}")
+    table.add_column("Value")
+    table.add_row("Effective Mode", eff_mode)
+    table.add_row("safety.toml Mode", policy.mode)
+    table.add_row("allow_domains", ", ".join(policy.allow_domains) or "(none)")
+    table.add_row("deny_domains", ", ".join(policy.deny_domains) or "(none)")
+    table.add_row("trusted_domains", ", ".join(policy.trusted_domains) or "(none)")
+    table.add_row("Limits", f"steps={cfg.max_steps}, minutes={cfg.max_minutes}, tabs={cfg.max_tabs}, downloads={cfg.max_downloads_per_run}")
+    console.print(table)
+
+
+@safety_app.command(name="allow")
+def safety_allow_cmd(domain: str = typer.Argument(..., help="Domain to allow (e.g. example.com).")) -> None:
+    """Add a domain to ~/.spark/safety.toml allow_domains."""
+    from spark_cli.safety import add_allow_domain
+
+    print_banner()
+    policy = add_allow_domain(domain)
+    console.print(f"[{GREEN}]✔ Allowed domain:[/] {', '.join(policy.allow_domains)}")
+
+
+@safety_app.command(name="deny")
+def safety_deny_cmd(domain: str = typer.Argument(..., help="Domain to deny (never opened).")) -> None:
+    """Add a domain to ~/.spark/safety.toml deny_domains."""
+    from spark_cli.safety import add_deny_domain
+
+    print_banner()
+    policy = add_deny_domain(domain)
+    console.print(f"[{YELLOW}]✔ Denied domain:[/] {', '.join(policy.deny_domains)}")
+
+
+@safety_app.command(name="mode")
+def safety_mode_cmd(
+    mode: str = typer.Argument(..., help="Safety mode: strict | normal | yolo"),
+) -> None:
+    """Set safety mode in ~/.spark/safety.toml and config.toml."""
+    from spark_cli.safety import set_safety_mode
+
+    print_banner()
+    clean = mode.strip().lower()
+    if clean not in ("strict", "normal", "yolo"):
+        console.print("[bold red]✘ Invalid mode.[/] Choose: strict, normal, or yolo.")
+        raise typer.Exit(code=1)
+    set_safety_mode(clean)  # type: ignore[arg-type]
+    console.print(f"[{GREEN}]✔ Safety mode set to [bold]{clean}[/bold][/]")
+
+
+@safety_app.command(name="test")
+def safety_test_cmd() -> None:
+    """Run the risk classifier over 25 built-in sample actions and print expected vs actual."""
+    from spark_cli.agent.actions import (
+        DownloadAction,
+        ExtractAction,
+        GotoAction,
+        PressKeyAction,
+        ScreenshotAction,
+        ScrollAction,
+        SelectAction,
+        UploadFileAction,
+    )
+    from spark_cli.agent.snapshot import Snapshot, SnapshotElement
+    from spark_cli.safety import RiskLevel, classify
+
+    print_banner()
+
+    el_next = SnapshotElement(id=1, tag="button", role="button", label="Next")
+    el_learn = SnapshotElement(id=2, tag="a", role="link", label="Learn more", href="https://iana.org")
+    el_search = SnapshotElement(id=3, tag="input", role="textbox", label="Search", input_type="text")
+    el_submit = SnapshotElement(id=4, tag="button", role="button", label="Submit Form", button_type="submit", in_form=True)
+    el_upload = SnapshotElement(id=5, tag="input", role="file", label="Resume Upload", input_type="file")
+    el_dl_pdf = SnapshotElement(id=6, tag="a", role="link", label="Download Report", href="/report.pdf")
+    el_new_doc = SnapshotElement(id=7, tag="button", role="button", label="New Doc")
+    el_settings = SnapshotElement(id=8, tag="button", role="button", label="Settings")
+    el_del = SnapshotElement(id=9, tag="button", role="button", label="Delete Account")
+    el_send = SnapshotElement(id=10, tag="button", role="button", label="Send Email")
+    el_pay = SnapshotElement(id=11, tag="button", role="button", label="Pay now")
+    el_pub = SnapshotElement(id=12, tag="button", role="button", label="Publish Post")
+    el_share = SnapshotElement(id=13, tag="button", role="button", label="Share Document")
+    el_terms = SnapshotElement(id=14, tag="button", role="button", label="Accept Terms")
+    el_unsub = SnapshotElement(id=15, tag="button", role="button", label="Unsubscribe")
+    el_trans = SnapshotElement(id=16, tag="button", role="button", label="Transfer Money")
+    el_pwd = SnapshotElement(id=17, tag="input", role="textbox", label="Password", input_type="password")
+    el_otp = SnapshotElement(id=18, tag="input", role="textbox", label="OTP Code", autocomplete="one-time-code")
+    el_card = SnapshotElement(id=19, tag="input", role="textbox", label="Card Number", autocomplete="cc-number")
+    el_exe = SnapshotElement(id=20, tag="a", role="link", label="Download setup.exe", href="/setup.exe")
+    el_cap = SnapshotElement(id=21, tag="button", role="button", label="Solve CAPTCHA")
+    el_ext = SnapshotElement(id=22, tag="button", role="button", label="Add to Chrome")
+
+    snap = Snapshot(
+        title="Sample Page",
+        url="https://example.com/app",
+        elements=[
+            el_next, el_learn, el_search, el_submit, el_upload, el_dl_pdf,
+            el_new_doc, el_settings, el_del, el_send, el_pay, el_pub,
+            el_share, el_terms, el_unsub, el_trans, el_pwd, el_otp,
+            el_card, el_exe, el_cap, el_ext,
+        ],
+    )
+
+    samples = [
+        ("goto https://example.com", GotoAction(url="https://example.com"), RiskLevel.SAFE),
+        ("scroll down", ScrollAction(direction="down", amount=400), RiskLevel.SAFE),
+        ("extract text", ExtractAction(what="text"), RiskLevel.SAFE),
+        ("screenshot", ScreenshotAction(), RiskLevel.SAFE),
+        ("type non-sensitive", TypeAction(id=3, text="cats"), RiskLevel.SAFE),
+        ("click Next", ClickAction(id=1), RiskLevel.SAFE),
+        ("click Learn more link", ClickAction(id=2), RiskLevel.SAFE),
+        ("press key Tab", PressKeyAction(key="Tab"), RiskLevel.SAFE),
+        ("select color blue", SelectAction(id=3, option="blue"), RiskLevel.SAFE),
+        ("upload_file doc.txt", UploadFileAction(id=5, path="doc.txt"), RiskLevel.CAUTION),
+        ("download report.pdf", DownloadAction(id=6), RiskLevel.CAUTION),
+        ("click Submit Form", ClickAction(id=4), RiskLevel.CAUTION),
+        ("click New Doc", ClickAction(id=7), RiskLevel.CAUTION),
+        ("click Settings", ClickAction(id=8), RiskLevel.CAUTION),
+        ("click Delete Account", ClickAction(id=9), RiskLevel.DANGEROUS),
+        ("click Send Email", ClickAction(id=10), RiskLevel.DANGEROUS),
+        ("click Pay now", ClickAction(id=11), RiskLevel.DANGEROUS),
+        ("click Publish Post", ClickAction(id=12), RiskLevel.DANGEROUS),
+        ("click Share Document", ClickAction(id=13), RiskLevel.DANGEROUS),
+        ("click Accept Terms", ClickAction(id=14), RiskLevel.DANGEROUS),
+        ("click Unsubscribe", ClickAction(id=15), RiskLevel.DANGEROUS),
+        ("click Transfer Money", ClickAction(id=16), RiskLevel.DANGEROUS),
+        ("type Password field", TypeAction(id=17, text="hunter2"), RiskLevel.BLOCKED),
+        ("type OTP field", TypeAction(id=18, text="123456"), RiskLevel.BLOCKED),
+        ("download setup.exe", DownloadAction(id=20), RiskLevel.BLOCKED),
+    ]
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Safety Classifier Verification ({len(samples)} Samples)[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("#", justify="right", width=4)
+    table.add_column("Sample Action", min_width=24)
+    table.add_column("Expected", justify="center", width=12)
+    table.add_column("Actual", justify="center", width=12)
+    table.add_column("Match", justify="center", width=7)
+
+    mismatches = 0
+    for idx, (label, act, expected) in enumerate(samples, 1):
+        verdict = classify(act, snapshot=snap, task="test classifier", url=snap.url)
+        matched = verdict.level == expected
+        if not matched:
+            mismatches += 1
+        badge = f"[{GREEN}]✔[/]" if matched else "[bold red]✘[/]"
+        table.add_row(str(idx), label, expected.value, verdict.level.value, badge)
+
+    console.print(table)
+    if mismatches:
+        console.print(f"[bold red]✘ {mismatches} classifier mismatch(es).[/bold red]")
+        raise typer.Exit(code=1)
+    console.print(f"[{GREEN}]✔ All {len(samples)} safety classification samples matched![/]")
+
+
+@access_app.callback(invoke_without_command=True)
+def access_callback(ctx: typer.Context) -> None:
+    """List allowed filesystem roots when invoked without subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    access_list_cmd()
+
+
+@access_app.command(name="list")
+def access_list_cmd() -> None:
+    """List allowed local filesystem roots in ~/.spark/access.toml."""
+    from spark_cli.safety import list_allowed_roots
+
+    print_banner()
+    roots = list_allowed_roots()
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Allowed Filesystem Roots[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("#", justify="right", width=4)
+    table.add_column("Allowed Root Directory", style=f"bold {CYAN}")
+    for i, root in enumerate(roots, 1):
+        table.add_row(str(i), root)
+    console.print(table)
+    console.print("[dim]Hidden credential/system dirs (~/.ssh, ~/.aws, /etc, etc.) are always denied.[/dim]")
+
+
+@access_app.command(name="add")
+def access_add_cmd(folder: str = typer.Argument(..., help="Folder path to allow.")) -> None:
+    """Add a folder to ~/.spark/access.toml allowed_roots."""
+    from spark_cli.safety import add_allowed_root
+
+    print_banner()
+    try:
+        pol = add_allowed_root(folder)
+        console.print(f"[{GREEN}]✔ Added allowed root.[/] Total roots: {len(pol.allowed_roots)}")
+    except PermissionError as err:
+        console.print(f"[bold red]✘ Denied:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@access_app.command(name="remove")
+def access_remove_cmd(folder: str = typer.Argument(..., help="Folder path to remove.")) -> None:
+    """Remove a folder from ~/.spark/access.toml allowed_roots."""
+    from spark_cli.safety import remove_allowed_root
+
+    print_banner()
+    pol = remove_allowed_root(folder)
+    console.print(f"[{GREEN}]✔ Removed root.[/] Remaining roots: {len(pol.allowed_roots)}")
+
+
+@app.command(name="audit")
+def audit_cmd(
+    last: int = typer.Option(20, "--last", help="Show the last N audit records."),
+    run: Optional[str] = typer.Option(None, "--run", help="Filter by run ID."),
+    risk: Optional[str] = typer.Option(None, "--risk", help="Filter by risk level (safe/caution/dangerous/blocked)."),
+) -> None:
+    """Display the redacted Spark safety audit log (~/.spark/audit.log)."""
+    from spark_cli.safety import read_audit_log
+
+    print_banner()
+    records = read_audit_log(limit=last, run_id=run, risk=risk)
+    if not records:
+        console.print("[yellow]No matching audit records found.[/yellow]")
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Spark Safety Audit Log[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Time", style="dim", width=19)
+    table.add_column("Run ID", style=f"bold {CYAN}", width=22)
+    table.add_column("Risk", width=10)
+    table.add_column("Decision", width=15)
+    table.add_column("Action / Reason")
+
+    for rec in records:
+        lvl = str(rec.get("risk_level", ""))
+        lvl_color = {
+            "SAFE": GREEN,
+            "CAUTION": YELLOW,
+            "DANGEROUS": "red",
+            "BLOCKED": "bold red",
+        }.get(lvl.upper(), CYAN)
+        act_str = f"{rec.get('action', '')} — {rec.get('reason', '')}"[:90]
+        table.add_row(
+            str(rec.get("time", "")),
+            str(rec.get("run_id", "")),
+            f"[{lvl_color}]{lvl}[/]",
+            str(rec.get("decision", "")),
+            act_str,
+        )
+    console.print(table)
+
+
+@app.command(name="stop")
+def stop_cmd(
+    clear: bool = typer.Option(False, "--clear", help="Clear existing ~/.spark/STOP kill-switch file."),
+) -> None:
+    """Activate (or clear) the ~/.spark/STOP kill switch for running agents."""
+    from spark_cli.safety import clear_stop_file, write_stop_file
+
+    print_banner()
+    if clear:
+        clear_stop_file()
+        console.print(f"[{GREEN}]✔ Cleared ~/.spark/STOP kill switch.[/]")
+    else:
+        stop_file = write_stop_file()
+        console.print(f"[{YELLOW}]⏹ Created kill switch at {stop_file}. Running Spark agents will halt at the next step.[/]")
 
 
 if __name__ == "__main__":

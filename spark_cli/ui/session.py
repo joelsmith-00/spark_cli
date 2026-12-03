@@ -462,6 +462,7 @@ class InteractiveSession:
         verbose = False
         dry_run = False
         no_fastpath = False
+        no_dashboard = False
 
         idx = 0
         while idx < len(tokens):
@@ -478,6 +479,8 @@ class InteractiveSession:
                 dry_run = True
             elif tok == "--no-fastpath":
                 no_fastpath = True
+            elif tok == "--no-dashboard":
+                no_dashboard = True
             elif tok == "--provider" and idx + 1 < len(tokens):
                 provider = tokens[idx + 1]
                 idx += 1
@@ -517,6 +520,7 @@ class InteractiveSession:
                 verbose=verbose,
                 dry_run=dry_run,
                 no_fastpath=no_fastpath,
+                no_dashboard=no_dashboard,
             )
         except (typer.Exit, SystemExit):
             pass
