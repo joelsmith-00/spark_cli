@@ -2681,5 +2681,75 @@ def list_outputs_cmd() -> None:
     console.print(table)
 
 
+@app.command(name="form-draft")
+def form_draft_cmd(
+    topic: str = typer.Argument(..., help="Topic or prompt for the Google Form draft."),
+    questions: int = typer.Option(
+        5,
+        "--questions",
+        "-n",
+        min=1,
+        max=30,
+        help="Number of questions to generate (1-30).",
+    ),
+    qtype: str = typer.Option(
+        "mcq",
+        "--type",
+        "-t",
+        help="Default question type (mcq, short_answer, paragraph, checkboxes, dropdown, linear_scale, date, time, mixed).",
+    ),
+    quiz: bool = typer.Option(
+        False,
+        "--quiz",
+        help="Generate quiz mode with correct answers, points, and explanations.",
+    ),
+    email: bool = typer.Option(
+        False,
+        "--email",
+        help="Enable email address collection on the form.",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Approve the generated form draft without prompting.",
+    ),
+) -> None:
+    """Generate and validate a Google Form JSON draft without opening a browser."""
+    from spark_cli.providers.factory import get_provider
+    from spark_cli.recipes.forms.generator import (
+        approve_form_spec,
+        generate_form_spec,
+        save_form_spec_json,
+    )
+
+    print_banner()
+    cfg = load_config()
+    provider = get_provider(cfg)
+
+    try:
+        spec = _run_async(
+            generate_form_spec(
+                topic=topic,
+                provider=provider,
+                num_questions=questions,
+                question_type=qtype,
+                quiz_mode=quiz,
+                collect_email=email,
+            )
+        )
+    except Exception as exc:
+        console.print(f"[bold red]✘ Failed to generate form draft:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    approved, final_spec = approve_form_spec(spec, console=console, yes=yes)
+    if not approved:
+        console.print(f"[{YELLOW}]Form draft cancelled (not saved).[/]")
+        raise typer.Exit(code=0)
+
+    out_path = save_form_spec_json(final_spec)
+    console.print(f"[{GREEN}]✔ Saved validated FormSpec JSON to:[/] [bold {CYAN}]{out_path}[/]")
+
+
 if __name__ == "__main__":
     app()
