@@ -1,5 +1,6 @@
 """Allowlist-guarded file tools with soft trash and audit logging (Stage 7.5A)."""
 
+from spark_cli.files.router import classify_local_route, execute_local_route
 from spark_cli.files.tools import (
     BulkItem,
     FileEntry,
@@ -33,8 +34,10 @@ __all__ = [
     "bulk_copy",
     "bulk_move",
     "bulk_trash",
+    "classify_local_route",
     "confirm_bulk_operation",
     "copy",
+    "execute_local_route",
     "file_info",
     "find",
     "format_duration",

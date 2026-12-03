@@ -238,8 +238,77 @@ spark recipe validate ~/.spark/recipes/hn-headlines.yaml
 spark recipe run hn-headlines --yes
 ```
 
-### 14. Troubleshooting
-- **Google Forms opens a sign-in screen**: Run `spark login google` in a visible window (`--show` is default for login) so Google cookies are saved in `~/.spark/profiles/default`, then retry.
+### 14. File Access, Safety & Trash (Stage 7.5A)
+All local file operations go through Spark's Stage 6 path allowlist (`~/.spark/access.toml`):
+
+```bash
+spark access list
+spark access add ~/Downloads
+spark access remove ~/Downloads
+```
+
+- **Protected folders always denied:** `~/.ssh`, `~/.gnupg`, `~/.config`, `~/.aws`, `~/.spark/profiles`, `/etc`, `/proc`, `/sys`, and `/boot` are always blocked even if an ancestor directory is allowlisted. Symlinks and `..` segments are canonicalized before checking.
+- **File commands & `/files` slash command:**
+  - `spark files ls <path>`
+  - `spark files find <path> --ext mp4 --min-size 10MB`
+  - `spark files info <path>` (reads size, MIME type, modified timestamp, and video duration via `ffprobe` when installed)
+  - `spark files read <path>`
+  - Natural language routing: `spark "list the pdf files in ~/Downloads"`
+- **No permanent deletes (Spark Trash):** Calling `spark files trash <path>` (or agent `fs_trash`, classified `DANGEROUS`) moves files into `~/.spark/trash/<YYYY-MM-DD>/` with a `manifest.json` index. Any overwrite asks confirmation first, and operations touching more than 3 files show a preview table before prompting.
+
+```bash
+spark files trash ~/Downloads/old.mp4
+spark files trash-list
+spark files restore <trash_id>
+```
+
+### 15. Resumable Job Queue Engine (Stage 7.5B)
+Long multi-item batches run strictly one item at a time inside persistent queues stored atomically at `~/.spark/queues/<queue_id>/queue.json`:
+
+- Features per-job retries with exponential backoff (default `max_retries=2`), per-job timeout, stop-on-N consecutive failures (`default=3`), kill-switch checks (`~/.spark/STOP`) between jobs, crash-safe resume (never repeating `done` jobs), and a live `QUEUE` progress table (`item 3/12 ▶ uploading`, `done`, `failed`, `ETA`).
+
+```bash
+spark queue list
+spark queue show <queue_id>
+spark queue resume <queue_id>
+spark queue retry-failed <queue_id>
+spark queue cancel <queue_id>
+```
+
+### 16. YouTube Bulk Upload (`youtube-upload`, Stage 7.5C)
+Batch-upload videos deterministically via YouTube Studio (`https://studio.youtube.com/?hl=en`) on top of the resumable job queue:
+
+```bash
+# Friendly shortcut alias:
+spark upload-youtube ~/Videos/YouTube --visibility private --made-for-kids no --limit 3
+
+# Natural-language routing (always asks confirmation and made-for-kids when omitted):
+spark "upload all videos in ~/Videos/YouTube to youtube"
+```
+
+- **Mandatory `--made-for-kids yes|no`:** Has NO automatic default and is never guessed by the LLM. If omitted, Spark asks in the terminal before starting.
+- **Visibility safety:** Defaults strictly to `private`. Passing `--visibility public` triggers a per-run `DANGEROUS` confirmation prompt. Spark never alters channel settings, monetization, or comments settings, never deletes videos, and skips already-uploaded files tracked by SHA-256 hash.
+- **Automatic stop conditions:** Immediately halts the whole queue on daily upload limits, channel/phone verification requirements, CAPTCHA, policy/copyright blocks, or `"Upload failed"` twice on a video; prompts human handoff on login/2FA screens.
+- **Outputs:** Saves `file,title,visibility,url,status` rows to `~/.spark/outputs/youtube/<YYYY-MM-DD>.csv`.
+- **Privacy & live smoke test:** Never commit real channel names, account emails, videos, or debug screenshots (`~/.spark/debug/`). To run an isolated live smoke test with a generated 3-second dummy video (`Spark Test - Delete Me`), install `ffmpeg` and run:
+  ```bash
+  SPARK_LIVE_TEST=1 spark upload-youtube --test --show
+  ```
+
+### 17. Allowlisted Apps (`spark apps`, Stage 7.5D)
+Desktop launching (`open_path`, `open_app`) only uses `xdg-open` and `gtk-launch` with `shell=False` against `~/.spark/apps.toml` (defaults: `browser`, `file_manager`, `text_editor`) and `~/.spark/access.toml`. There is intentionally NO arbitrary shell or `run-command` tool.
+
+```bash
+spark apps list
+spark apps open file_manager
+spark apps open-path ~/Downloads
+```
+
+### 18. Troubleshooting
+- **Google Forms / YouTube Studio opens a sign-in screen**: Run `spark login google` in a visible window (`--show` is default for login) so Google cookies are saved in `~/.spark/profiles/default`, then retry.
+- **File or upload folder denied (`outside allowed roots`)**: Add the folder with `spark access add <folder>`.
+- **`--test` reports missing `ffmpeg`**: Install with `sudo apt update && sudo apt install ffmpeg -y`.
+- **Queue stopped mid-batch**: Check `spark queue show <queue_id>` for errors or check whether `~/.spark/STOP` exists (`spark stop --clear`), then run `spark queue resume <queue_id>` or `spark queue retry-failed <queue_id>`.
 - **`quiz-from-pdf` denies file access**: Add the document's parent folder with `spark access add <folder>` before running.
 - **Form build interrupted mid-way**: Copy the run ID from `~/.spark/runs/` (`spark runs`) and resume cleanly with `spark recipe resume <run_id>` without duplicating completed questions.
 - **Force generic loop instead of a recipe**: Pass `--no-recipe` on `spark "<task>" --no-recipe`.

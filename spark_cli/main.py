@@ -330,6 +330,14 @@ queue_app = typer.Typer(
 )
 app.add_typer(queue_app, name="queue")
 
+apps_app = typer.Typer(
+    name="apps",
+    help="Manage allowlisted desktop apps (~/.spark/apps.toml) and safe path/app opening.",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(apps_app, name="apps")
+
 SITE_LOGIN_URLS: dict[str, str] = {
     "google": "https://accounts.google.com",
     "github": "https://github.com/login",
@@ -493,6 +501,21 @@ def run_task(
             console.print(
                 f"[yellow]Recipe routing unavailable ({exc}); falling back to generic agent loop.[/yellow]"
             )
+
+    if url is None and not dry_run:
+        from spark_cli.files.router import classify_local_route, execute_local_route
+
+        local_route = classify_local_route(task)
+        if local_route is not None:
+            try:
+                if _run_async(execute_local_route(local_route, console=console)):
+                    return
+            except PermissionError as err:
+                _handle_files_permission_error(err, str(local_route.get("path") or ""))
+                raise typer.Exit(code=1)
+            except Exception as exc:
+                console.print(f"[bold red]✘ Local task error:[/bold red] {exc}")
+                raise typer.Exit(code=1)
 
     try:
         result = _run_async(
@@ -3507,6 +3530,74 @@ def upload_youtube_cmd(
                 pass
         if temp_test_dir is not None and temp_test_dir.exists():
             shutil.rmtree(temp_test_dir, ignore_errors=True)
+
+
+@apps_app.callback(invoke_without_command=True)
+def apps_callback(ctx: typer.Context) -> None:
+    """List allowlisted desktop apps when invoked without a subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    apps_list_cmd()
+
+
+@apps_app.command(name="list")
+def apps_list_cmd() -> None:
+    """List allowlisted application categories and executables in ~/.spark/apps.toml."""
+    from spark_cli.system.apps import list_allowed_apps
+
+    print_banner()
+    apps_map = list_allowed_apps()
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Allowlisted Desktop Apps (~/.spark/apps.toml)[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Category", style=f"bold {CYAN}")
+    table.add_column("Allowed Executables / Desktop IDs")
+    for cat, entries in apps_map.items():
+        table.add_row(cat, ", ".join(entries))
+    console.print(table)
+
+
+@apps_app.command(name="open")
+def apps_open_cmd(
+    name: str = typer.Argument(..., help="Allowlisted app name or category (browser, file_manager, text_editor)."),
+    target: Optional[str] = typer.Option(None, "--target", help="Optional allowlisted file/folder argument."),
+) -> None:
+    """Launch an allowlisted app via gtk-launch or resolved executable (no shell)."""
+    from spark_cli.system.apps import open_app
+
+    print_banner()
+    try:
+        cmd = open_app(name, target=target)
+        console.print(f"[{GREEN}]✔ Launched:[/] {' '.join(cmd)}")
+    except PermissionError as err:
+        console.print(f"[bold red]✘ Denied:[/bold red] {err}")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@apps_app.command(name="open-path")
+def apps_open_path_cmd(
+    path: str = typer.Argument(..., help="Allowlisted file or directory path to open with xdg-open."),
+) -> None:
+    """Open an allowlisted file or folder cleanly using xdg-open."""
+    from spark_cli.system.apps import open_path
+
+    print_banner()
+    try:
+        opened = open_path(path)
+        console.print(f"[{GREEN}]✔ Opened path:[/] {opened}")
+    except PermissionError as err:
+        _handle_files_permission_error(err, path)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":
