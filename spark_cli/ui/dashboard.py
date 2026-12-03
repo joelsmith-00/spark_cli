@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import time
-from typing import Literal, Optional, Sequence
+from typing import Any, Literal, Optional, Sequence
 
 from rich import box
 from rich.console import Console, RenderableType
@@ -66,6 +66,7 @@ class DashboardState:
     waiting_reason: Optional[str] = None
     injection_warning: Optional[str] = None
     notice: Optional[str] = None
+    queue: Optional[dict[str, Any]] = None
     started_at: float = field(default_factory=time.monotonic)
     spinner_idx: int = 0
 
@@ -194,6 +195,29 @@ class SparkDashboard:
     def set_notice(self, message: Optional[str]) -> None:
         """Record a brief single-line policy/domain notice."""
         self.state.notice = message
+        self.refresh()
+
+    def set_queue_state(
+        self,
+        *,
+        summary: str,
+        done: int,
+        failed: int,
+        pending: int,
+        total: int,
+        eta: str = "--:--",
+        jobs: Sequence[dict[str, Any]] = (),
+    ) -> None:
+        """Update live job queue progress table rendered inside the dashboard."""
+        self.state.queue = {
+            "summary": summary,
+            "done": done,
+            "failed": failed,
+            "pending": pending,
+            "total": total,
+            "eta": eta,
+            "jobs": list(jobs),
+        }
         self.refresh()
 
     def begin_step(self, step_num: int, desc: str = "Thinking...") -> None:
@@ -368,6 +392,69 @@ class SparkDashboard:
             padding=(0, 1),
         )
 
+    def _build_queue_panel(self) -> Panel:
+        """Render live queue table showing active item, done/failed counts, and ETA."""
+        no_color = is_no_color()
+        q = self.state.queue or {}
+        summary = str(q.get("summary") or "Queue idle")
+        done_cnt = int(q.get("done") or 0)
+        failed_cnt = int(q.get("failed") or 0)
+        pending_cnt = int(q.get("pending") or 0)
+        eta = str(q.get("eta") or "--:--")
+        jobs = list(q.get("jobs") or [])
+
+        table = Table(
+            box=box.SIMPLE_HEAD,
+            border_style="none" if no_color else PURPLE,
+            header_style=("bold" if no_color else f"bold {YELLOW}"),
+            padding=(0, 1),
+            expand=True,
+        )
+        table.add_column("#", justify="right", width=4)
+        table.add_column("Item", style=None if no_color else CYAN)
+        table.add_column("State", width=12)
+        table.add_column("Time", justify="right", width=7)
+
+        # Keep visible rows centered around active/recent jobs (max 6)
+        visible_jobs = jobs[:6]
+        active_indices = [i for i, j in enumerate(jobs) if j.get("status") == "running"]
+        if active_indices:
+            start_i = max(0, active_indices[0] - 2)
+            visible_jobs = jobs[start_i : start_i + 6]
+
+        for j in visible_jobs:
+            st = str(j.get("status") or "pending")
+            if st == "done":
+                badge = "✔ done" if no_color else f"[{GREEN}]✔ done[/]"
+            elif st == "running":
+                badge = "▶ running" if no_color else f"[bold {YELLOW}]▶ running[/]"
+            elif st == "failed":
+                badge = "✘ failed" if no_color else f"[{RED}]✘ failed[/]"
+            elif st == "skipped":
+                badge = "↷ skipped" if no_color else f"[{DIM_GRAY}]↷ skipped[/]"
+            else:
+                badge = "○ pending" if no_color else f"[{DIM_GRAY}]○ pending[/]"
+            dur = float(j.get("duration_s") or 0.0)
+            dur_str = f"{dur:.1f}s" if dur > 0 else "—"
+            table.add_row(str(j.get("index", "")), _truncate(str(j.get("title") or j.get("id") or ""), 36), badge, dur_str)
+
+        stats_line = (
+            f"{summary}   |   done: {done_cnt}  failed: {failed_cnt}  pending: {pending_cnt}  ETA: {eta}"
+        )
+        grid = Table.grid(expand=True)
+        grid.add_row(Text(stats_line, style="bold" if no_color else f"bold {YELLOW}"))
+        if visible_jobs:
+            grid.add_row(table)
+
+        title = "QUEUE" if no_color else f"[bold {CYAN}]QUEUE[/]"
+        return Panel(
+            grid,
+            title=title,
+            box=box.ROUNDED,
+            border_style="none" if no_color else PURPLE,
+            padding=(0, 1),
+        )
+
     def _build_footer(self, width: int) -> Panel:
         """Render the bottom stats bar with step counter, tokens, avg timing, URL, and dot."""
         no_color = is_no_color()
@@ -416,18 +503,32 @@ class SparkDashboard:
         footer = self._build_footer(term_width)
 
         if compact:
-            root.split_column(
-                Layout(header, name="header", size=3),
-                Layout(plan_panel, name="plan"),
-                Layout(actions_panel, name="actions"),
-                Layout(footer, name="footer", size=footer_size),
-            )
+            if self.state.queue is not None:
+                root.split_column(
+                    Layout(header, name="header", size=3),
+                    Layout(self._build_queue_panel(), name="queue"),
+                    Layout(actions_panel, name="actions"),
+                    Layout(footer, name="footer", size=footer_size),
+                )
+            else:
+                root.split_column(
+                    Layout(header, name="header", size=3),
+                    Layout(plan_panel, name="plan"),
+                    Layout(actions_panel, name="actions"),
+                    Layout(footer, name="footer", size=footer_size),
+                )
         else:
             body = Layout(name="body")
-            body.split_row(
-                Layout(plan_panel, name="plan", ratio=2),
-                Layout(actions_panel, name="actions", ratio=3),
-            )
+            if self.state.queue is not None:
+                body.split_row(
+                    Layout(self._build_queue_panel(), name="queue", ratio=2),
+                    Layout(actions_panel, name="actions", ratio=3),
+                )
+            else:
+                body.split_row(
+                    Layout(plan_panel, name="plan", ratio=2),
+                    Layout(actions_panel, name="actions", ratio=3),
+                )
             root.split_column(
                 Layout(header, name="header", size=3),
                 body,

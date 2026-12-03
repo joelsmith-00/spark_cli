@@ -74,7 +74,7 @@ from spark_cli.providers.ollama import OllamaConnectionError, OllamaError
 from spark_cli.rag.loader import ingest_path
 from spark_cli.rag.retriever import retrieve
 from spark_cli.rag.store import DEFAULT_COLLECTIONS, RAGStore
-from spark_cli.ui.theme import CYAN, GREEN, PURPLE, YELLOW, create_console
+from spark_cli.ui.theme import CYAN, GREEN, PURPLE, RED, YELLOW, create_console
 
 # Load environment variables from local .env and ~/.spark/.env
 load_dotenv()
@@ -321,6 +321,14 @@ files_app = typer.Typer(
     add_completion=False,
 )
 app.add_typer(files_app, name="files")
+
+queue_app = typer.Typer(
+    name="queue",
+    help="Manage resumable Spark job queues (~/.spark/queues).",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(queue_app, name="queue")
 
 SITE_LOGIN_URLS: dict[str, str] = {
     "google": "https://accounts.google.com",
@@ -3181,6 +3189,192 @@ def files_restore_cmd(
     except Exception as err:
         console.print(f"[bold red]✘ Error:[/bold red] {err}")
         raise typer.Exit(code=1)
+
+
+@queue_app.callback(invoke_without_command=True)
+def queue_callback(ctx: typer.Context) -> None:
+    """List queues when invoked without a subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    queue_list_cmd()
+
+
+@queue_app.command(name="list")
+def queue_list_cmd() -> None:
+    """List saved resumable job queues in ~/.spark/queues."""
+    from spark_cli.queue.engine import list_queues
+
+    print_banner()
+    queues = list_queues()
+    if not queues:
+        console.print("[dim]No queues recorded yet.[/dim]")
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Spark Job Queues ({len(queues)})[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Queue ID", style=f"bold {CYAN}", no_wrap=True)
+    table.add_column("Kind")
+    table.add_column("Status")
+    table.add_column("Done", justify="right")
+    table.add_column("Failed", justify="right")
+    table.add_column("Pending", justify="right")
+    table.add_column("Updated", style="dim")
+
+    for q in queues:
+        cnt = q.counts()
+        st_color = GREEN if q.status == "completed" else (RED if q.status in ("stopped", "cancelled") else YELLOW)
+        table.add_row(
+            q.queue_id,
+            q.kind,
+            f"[{st_color}]{q.status}[/]",
+            str(cnt["done"]),
+            str(cnt["failed"]),
+            str(cnt["pending"] + cnt["running"]),
+            q.updated_at,
+        )
+    console.print(table)
+
+
+@queue_app.command(name="show")
+def queue_show_cmd(
+    queue_id: str = typer.Argument(..., help="Queue ID to inspect."),
+) -> None:
+    """Show job-by-job status and errors for a saved queue."""
+    from spark_cli.queue.engine import load_queue
+
+    print_banner()
+    try:
+        q = load_queue(queue_id)
+    except FileNotFoundError as err:
+        console.print(f"[bold red]✘ Not found:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    cnt = q.counts()
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Queue: {q.queue_id} ({q.status})[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("#", justify="right", width=4)
+    table.add_column("Job ID", style=f"bold {CYAN}", no_wrap=True)
+    table.add_column("Item")
+    table.add_column("Status")
+    table.add_column("Tries", justify="right", width=6)
+    table.add_column("Time", justify="right", width=7)
+    table.add_column("Error / Result", style="dim")
+
+    for idx, j in enumerate(q.jobs, 1):
+        label = str(j.payload.get("title") or j.payload.get("name") or j.kind)
+        detail = j.error if j.error else (str(j.result)[:48] if j.result else "—")
+        st_color = GREEN if j.status == "done" else (RED if j.status == "failed" else YELLOW)
+        table.add_row(
+            str(idx),
+            j.id,
+            label[:36],
+            f"[{st_color}]{j.status}[/]",
+            str(j.attempts),
+            f"{j.duration_s:.1f}s" if j.duration_s else "—",
+            detail,
+        )
+    console.print(table)
+    console.print(
+        f"[dim]Summary: total={cnt['total']}, done={cnt['done']}, failed={cnt['failed']}, pending={cnt['pending']}[/dim]"
+    )
+    if q.stop_reason:
+        console.print(f"[{YELLOW}]Stop reason:[/] {q.stop_reason}")
+
+
+@queue_app.command(name="resume")
+def queue_resume_cmd(
+    queue_id: str = typer.Argument(..., help="Queue ID to resume."),
+    show: bool = typer.Option(False, "--show", help="Show browser window when supported."),
+    no_dashboard: bool = typer.Option(False, "--no-dashboard", help="Disable Rich Live dashboard."),
+    yolo: bool = typer.Option(False, "--yolo", help="Skip CAUTION/DANGEROUS prompts (never BLOCKED)."),
+) -> None:
+    """Resume pending jobs in a persisted queue (skips already completed jobs)."""
+    from spark_cli.queue.engine import get_queue_handler, load_queue
+
+    print_banner()
+    try:
+        q = load_queue(queue_id)
+    except FileNotFoundError as err:
+        console.print(f"[bold red]✘ Not found:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    # Ensure built-in recipe modules (such as youtube-upload) register their queue handlers
+    import spark_cli.recipes  # noqa: F401
+
+    handler = get_queue_handler(q.kind)
+    if handler is None:
+        console.print(
+            f"[yellow]No CLI resume handler registered for queue kind '{q.kind}'.[/yellow]"
+        )
+        raise typer.Exit(code=1)
+
+    final_q = _run_async(
+        handler(q.queue_id, headless=not show, no_dashboard=no_dashboard, yolo=yolo, ui=console)
+    )
+    console.print(
+        f"[{CYAN}]Queue '{final_q.queue_id}' finished with status: {final_q.status}[/]"
+    )
+    if final_q.status != "completed":
+        raise typer.Exit(code=1)
+
+
+@queue_app.command(name="retry-failed")
+def queue_retry_failed_cmd(
+    queue_id: str = typer.Argument(..., help="Queue ID whose failed jobs should be reset and retried."),
+    reset_only: bool = typer.Option(False, "--reset-only", help="Only reset failed jobs to pending without running."),
+    show: bool = typer.Option(False, "--show", help="Show browser window when supported."),
+    no_dashboard: bool = typer.Option(False, "--no-dashboard", help="Disable Rich Live dashboard."),
+    yolo: bool = typer.Option(False, "--yolo", help="Skip CAUTION/DANGEROUS prompts (never BLOCKED)."),
+) -> None:
+    """Reset failed jobs to pending and resume if a handler is registered."""
+    from spark_cli.queue.engine import get_queue_handler, reset_failed_jobs
+
+    print_banner()
+    try:
+        q = reset_failed_jobs(queue_id)
+    except FileNotFoundError as err:
+        console.print(f"[bold red]✘ Not found:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    console.print(f"[{GREEN}]✔ Reset failed jobs to pending for queue '{q.queue_id}'.[/]")
+    if reset_only:
+        return
+
+    import spark_cli.recipes  # noqa: F401
+
+    handler = get_queue_handler(q.kind)
+    if handler is not None:
+        final_q = _run_async(
+            handler(q.queue_id, headless=not show, no_dashboard=no_dashboard, yolo=yolo, ui=console)
+        )
+        if final_q.status != "completed":
+            raise typer.Exit(code=1)
+
+
+@queue_app.command(name="cancel")
+def queue_cancel_cmd(
+    queue_id: str = typer.Argument(..., help="Queue ID to cancel."),
+) -> None:
+    """Cancel a queue and mark remaining pending jobs skipped."""
+    from spark_cli.queue.engine import cancel_queue
+
+    print_banner()
+    try:
+        q = cancel_queue(queue_id)
+    except FileNotFoundError as err:
+        console.print(f"[bold red]✘ Not found:[/bold red] {err}")
+        raise typer.Exit(code=1)
+    console.print(f"[{YELLOW}]Cancelled queue '{q.queue_id}' (status={q.status}).[/]")
 
 
 if __name__ == "__main__":
