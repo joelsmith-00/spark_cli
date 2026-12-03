@@ -315,6 +315,13 @@ recipe_app = typer.Typer(
 )
 app.add_typer(recipe_app, name="recipe")
 
+files_app = typer.Typer(
+    name="files",
+    help="Allowlisted local file tools with soft Trash (~/.spark/trash) and audit logging.",
+    add_completion=False,
+)
+app.add_typer(files_app, name="files")
+
 SITE_LOGIN_URLS: dict[str, str] = {
     "google": "https://accounts.google.com",
     "github": "https://github.com/login",
@@ -2931,6 +2938,248 @@ def form_cmd(
         raise typer.Exit(code=1)
 
     if not result.success:
+        raise typer.Exit(code=1)
+
+
+def _handle_files_permission_error(err: PermissionError, path: str) -> None:
+    """Display friendly guidance when a file path is outside ~/.spark/access.toml roots."""
+    console.print(f"[bold red]✘ Access denied:[/bold red] {err}")
+    if "outside allowed roots" in str(err).lower():
+        hint_target = str(Path(path).expanduser())
+        console.print(
+            Panel(
+                f"To allow Spark to access this folder, run:\n[bold {CYAN}]spark access add {hint_target}[/]",
+                title=f"[bold {YELLOW}]⚡ Allowlist Required[/]",
+                border_style=PURPLE,
+                padding=(0, 2),
+            )
+        )
+
+
+@files_app.command(name="ls")
+def files_ls_cmd(
+    path: str = typer.Argument(".", help="Directory inside allowed roots to list."),
+    all_files: bool = typer.Option(False, "--all", "-a", help="Include hidden dotfiles."),
+) -> None:
+    """List directory contents inside allowlisted roots."""
+    from spark_cli.files.tools import list_dir
+
+    print_banner()
+    try:
+        entries = _run_async(list_dir(path, include_hidden=all_files))
+    except PermissionError as err:
+        _handle_files_permission_error(err, path)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Files: {Path(path).expanduser().resolve()}[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Type", width=6)
+    table.add_column("Name", style=f"bold {CYAN}")
+    table.add_column("Size", justify="right", width=10)
+    table.add_column("Modified", style="dim", width=20)
+    for ent in entries:
+        kind = "[purple]dir[/]" if ent.is_dir else ("link" if ent.is_symlink else "file")
+        table.add_row(kind, ent.name + ("/" if ent.is_dir else ""), ent.size_human, ent.modified)
+    console.print(table)
+
+
+@files_app.command(name="find")
+def files_find_cmd(
+    path: str = typer.Argument(..., help="Directory inside allowed roots to search."),
+    ext: Optional[str] = typer.Option(None, "--ext", help="Filter extension(s), e.g. mp4 or mp4,mov."),
+    min_size: Optional[str] = typer.Option(None, "--min-size", help="Minimum size, e.g. 10MB."),
+    max_size: Optional[str] = typer.Option(None, "--max-size", help="Maximum size, e.g. 500MB."),
+    glob_pat: str = typer.Option("*", "--glob", help="Filename glob pattern."),
+    name: Optional[str] = typer.Option(None, "--name", help="Case-insensitive filename substring."),
+    no_recursive: bool = typer.Option(False, "--no-recursive", help="Only inspect top-level folder."),
+) -> None:
+    """Search files inside allowlisted roots by extension, glob, name, or size."""
+    from spark_cli.files.tools import find
+
+    print_banner()
+    try:
+        matches = _run_async(
+            find(
+                path,
+                glob=glob_pat,
+                name=name,
+                ext=ext,
+                min_size=min_size,
+                max_size=max_size,
+                recursive=not no_recursive,
+            )
+        )
+    except PermissionError as err:
+        _handle_files_permission_error(err, path)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Find Results ({len(matches)})[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("#", justify="right", width=4)
+    table.add_column("Path", style=f"bold {CYAN}")
+    table.add_column("Size", justify="right", width=10)
+    table.add_column("Modified", style="dim", width=20)
+    for idx, ent in enumerate(matches, 1):
+        table.add_row(str(idx), ent.path, ent.size_human, ent.modified)
+    console.print(table)
+
+
+@files_app.command(name="info")
+def files_info_cmd(
+    path: str = typer.Argument(..., help="File or folder inside allowed roots to inspect."),
+) -> None:
+    """Show metadata (size, type, modified, video duration via ffprobe if installed)."""
+    from spark_cli.files.tools import file_info
+
+    print_banner()
+    try:
+        info = _run_async(file_info(path))
+    except PermissionError as err:
+        _handle_files_permission_error(err, path)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    lines = [
+        f"[bold {YELLOW}]Name:[/] {info.name}",
+        f"[bold {YELLOW}]Path:[/] {info.path}",
+        f"[bold {YELLOW}]Kind:[/] {info.kind} ({info.mime_type})",
+        f"[bold {YELLOW}]Size:[/] {info.size_human} ({info.size_bytes} bytes)",
+        f"[bold {YELLOW}]Modified:[/] {info.modified}",
+    ]
+    if info.duration_human is not None:
+        lines.append(f"[bold {YELLOW}]Duration:[/] {info.duration_human} ({info.duration_s:.1f}s)")
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"[bold {CYAN}]⚡ File Info[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+
+
+@files_app.command(name="read")
+def files_read_cmd(
+    path: str = typer.Argument(..., help="Text file inside allowed roots to read."),
+    max_bytes: int = typer.Option(32768, "--max-bytes", help="Maximum bytes to read."),
+) -> None:
+    """Display contents of an allowlisted text file (size-limited)."""
+    from spark_cli.files.tools import read_text
+
+    print_banner()
+    try:
+        content = _run_async(read_text(path, max_bytes=max_bytes))
+    except PermissionError as err:
+        _handle_files_permission_error(err, path)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+    console.print(content)
+
+
+@files_app.command(name="trash")
+def files_trash_cmd(
+    paths: list[str] = typer.Argument(..., help="File(s) or folder(s) inside allowed roots to move to Trash."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm single-item DANGEROUS trash without prompt."),
+) -> None:
+    """Move file(s)/folder(s) safely to ~/.spark/trash (never permanent delete)."""
+    from spark_cli.files.tools import bulk_trash, trash
+
+    print_banner()
+    try:
+        if len(paths) > 3:
+            entries = _run_async(bulk_trash(paths, console=console))
+            console.print(f"[{GREEN}]✔ Moved {len(entries)} items to Trash.[/]")
+            return
+
+        if not yes:
+            for p in paths:
+                if not typer.confirm(f"Move '{p}' to ~/.spark/trash?", default=False):
+                    console.print(f"[{YELLOW}]Cancelled.[/]")
+                    raise typer.Exit(code=0)
+
+        for p in paths:
+            ent = _run_async(trash(p))
+            console.print(
+                f"[{GREEN}]✔ Trashed '{ent.name}'[/] (ID: [bold {CYAN}]{ent.id}[/], restore via: [dim]spark files restore {ent.id}[/dim])"
+            )
+    except PermissionError as err:
+        _handle_files_permission_error(err, paths[0] if paths else "")
+        raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@files_app.command(name="trash-list")
+def files_trash_list_cmd() -> None:
+    """List items currently stored in ~/.spark/trash."""
+    from spark_cli.files.tools import format_size, list_trash
+
+    print_banner()
+    entries = _run_async(list_trash())
+    if not entries:
+        console.print("[dim]Trash is empty.[/dim]")
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Spark Trash ({len(entries)})[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("ID", style=f"bold {CYAN}", width=12)
+    table.add_column("Name")
+    table.add_column("Original Path", style="dim")
+    table.add_column("Size", justify="right", width=10)
+    table.add_column("Trashed At", style="dim", width=20)
+    for ent in entries:
+        table.add_row(ent.id, ent.name, ent.original_path, format_size(ent.size_bytes), ent.trashed_at)
+    console.print(table)
+
+
+@files_app.command(name="restore")
+def files_restore_cmd(
+    trash_id: str = typer.Argument(..., help="Trash ID from `spark files trash-list`."),
+    dest: Optional[str] = typer.Option(None, "--dest", help="Optional alternate destination inside allowed roots."),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Overwrite destination if it already exists."),
+) -> None:
+    """Restore an item from ~/.spark/trash back to its original allowlisted location."""
+    from spark_cli.files.tools import restore
+
+    print_banner()
+    try:
+        restored_path = _run_async(
+            restore(trash_id, dest=dest, overwrite=True if overwrite else None)
+        )
+        console.print(f"[{GREEN}]✔ Restored to:[/] {restored_path}")
+    except PermissionError as err:
+        _handle_files_permission_error(err, dest or "")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
         raise typer.Exit(code=1)
 
 

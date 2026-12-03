@@ -34,6 +34,7 @@ ACTIONS:
 - {"action":"extract","what":"text"}
 - {"action":"download","id":6}
 - {"action":"upload_file","id":7,"path":"/path/file"}
+- {"action":"fs_list|fs_read|fs_trash","path":"..."} | {"action":"fs_find","path":"...","ext":"..."} | {"action":"fs_copy|fs_move","src":"...","dst":"..."}
 - {"action":"screenshot"}
 - {"action":"ask_user","question":"..."}
 - {"action":"finish","success":true,"result":"..."}"""

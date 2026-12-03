@@ -18,6 +18,12 @@ from spark_cli.agent.actions import (
     DownloadAction,
     ExtractAction,
     FinishAction,
+    FsCopyAction,
+    FsFindAction,
+    FsListAction,
+    FsMoveAction,
+    FsReadAction,
+    FsTrashAction,
     GoBackAction,
     GotoAction,
     NewTabAction,
@@ -32,6 +38,7 @@ from spark_cli.agent.actions import (
     WaitAction,
 )
 from spark_cli.agent.snapshot import Snapshot, SnapshotElement
+from spark_cli.safety.paths import check_path
 from spark_cli.safety.secrets import is_blocked_secret_field
 
 RULES_PATH = Path(__file__).with_name("rules.yaml")
@@ -150,6 +157,52 @@ def classify(
             kind=action.action,
             reason=f"Read-only or navigation state action ({action.action}).",
             element_label=el_label,
+        )
+
+    # 1b. File-system actions (allowlist-checked first: outside allowed roots or protected -> BLOCKED)
+    if isinstance(
+        action,
+        (FsListAction, FsFindAction, FsReadAction, FsCopyAction, FsMoveAction, FsTrashAction),
+    ):
+        if isinstance(action, (FsListAction, FsFindAction, FsReadAction)):
+            checks = [(action.path, "read")]
+        elif isinstance(action, FsCopyAction):
+            checks = [(action.src, "read"), (action.dst, "write")]
+        elif isinstance(action, FsMoveAction):
+            checks = [(action.src, "write"), (action.dst, "write")]
+        else:
+            checks = [(action.path, "write")]
+
+        for raw_p, mode in checks:
+            try:
+                check_path(raw_p, mode=mode)  # type: ignore[arg-type]
+            except PermissionError as err:
+                return Risk(
+                    level=RiskLevel.BLOCKED,
+                    kind="fs_outside_allowed_roots",
+                    reason=str(err),
+                    element_label=str(raw_p),
+                )
+
+        if isinstance(action, (FsListAction, FsFindAction, FsReadAction)):
+            return Risk(
+                level=RiskLevel.SAFE,
+                kind=action.action,
+                reason=f"Read-only file operation inside allowed root ({action.path}).",
+                element_label=action.path,
+            )
+        if isinstance(action, (FsCopyAction, FsMoveAction)):
+            return Risk(
+                level=RiskLevel.CAUTION,
+                kind="fs_modify",
+                reason=f"Modify files inside allowed roots ({action.src} -> {action.dst}).",
+                element_label=action.dst,
+            )
+        return Risk(
+            level=RiskLevel.DANGEROUS,
+            kind="fs_trash",
+            reason=f"Move '{action.path}' to Spark Trash.",
+            element_label=action.path,
         )
 
     # 2. Goto / NewTab checks

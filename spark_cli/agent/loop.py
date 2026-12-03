@@ -20,6 +20,12 @@ from spark_cli.agent.actions import (
     DownloadAction,
     ExtractAction,
     FinishAction,
+    FsCopyAction,
+    FsFindAction,
+    FsListAction,
+    FsMoveAction,
+    FsReadAction,
+    FsTrashAction,
     GoBackAction,
     GotoAction,
     NewTabAction,
@@ -133,6 +139,18 @@ def _describe_action(action: SparkAction, snapshot: Optional[Snapshot] = None) -
         return f"Downloading via [{action.id}]"
     if isinstance(action, UploadFileAction):
         return f"Uploading file to [{action.id}]"
+    if isinstance(action, FsListAction):
+        return f"Listing files in '{action.path}'"
+    if isinstance(action, FsFindAction):
+        return f"Finding files in '{action.path}'"
+    if isinstance(action, FsReadAction):
+        return f"Reading file '{action.path}'"
+    if isinstance(action, FsCopyAction):
+        return f"Copying '{action.src}' -> '{action.dst}'"
+    if isinstance(action, FsMoveAction):
+        return f"Moving '{action.src}' -> '{action.dst}'"
+    if isinstance(action, FsTrashAction):
+        return f"Trashing '{action.path}'"
     if isinstance(action, ScreenshotAction):
         return "Taking screenshot"
     if isinstance(action, AskUserAction):
@@ -156,6 +174,12 @@ def _action_icon(action: SparkAction) -> str:
         "extract": f"[{GREEN}]📋[/]",
         "download": f"[{GREEN}]⬇[/]",
         "upload_file": f"[{ORANGE}]⬆[/]",
+        "fs_list": f"[{CYAN}]📁[/]",
+        "fs_find": f"[{CYAN}]🔍[/]",
+        "fs_read": f"[{GREEN}]📄[/]",
+        "fs_copy": f"[{YELLOW}]📋[/]",
+        "fs_move": f"[{YELLOW}]📦[/]",
+        "fs_trash": f"[{RED}]🗑[/]",
         "ask_user": f"[{YELLOW}]❓[/]",
         "finish": f"[{GREEN}]🏁[/]",
     }

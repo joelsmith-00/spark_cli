@@ -66,6 +66,7 @@ SLASH_COMMANDS: dict[str, str] = {
     "/runs": "List recent agent runs or show details (show <id>)",
     "/recipes": "List built-in and user recipes",
     "/form": "Create a Google Form from a topic (/form <topic> --questions N)",
+    "/files": "Inspect and manage allowlisted files (ls | find | info | trash | restore | trash-list)",
     "/outputs": "List saved outputs in ~/.spark/outputs",
     "/clear": "Clear the terminal screen",
     "/exit": "Exit Spark interactive session",
@@ -90,6 +91,14 @@ SUBCOMMANDS: dict[str, dict[str, str]] = {
     },
     "/runs": {
         "show": "Inspect step log for a run ID",
+    },
+    "/files": {
+        "ls": "List folder entries",
+        "find": "Search files with filters",
+        "info": "Inspect file metadata",
+        "trash": "Move file to Spark Trash",
+        "restore": "Restore trashed file by ID",
+        "trash-list": "List Spark Trash contents",
     },
     "/login": {
         "google": "Sign in to Google",
@@ -512,6 +521,55 @@ class InteractiveSession:
 
             if cmd == "/outputs":
                 list_outputs_cmd()
+                return True
+
+            if cmd == "/files":
+                from spark_cli.main import (
+                    files_find_cmd,
+                    files_info_cmd,
+                    files_ls_cmd,
+                    files_restore_cmd,
+                    files_trash_cmd,
+                    files_trash_list_cmd,
+                )
+
+                sub = tokens[1].lower() if len(tokens) > 1 else "ls"
+                rest = tokens[2:] if len(tokens) > 2 else []
+                if sub == "ls":
+                    files_ls_cmd(path=rest[0] if rest else ".", all_files="--all" in rest or "-a" in rest)
+                elif sub == "info" and rest:
+                    files_info_cmd(path=rest[0])
+                elif sub == "find" and rest:
+                    target_p = rest[0]
+                    ext_v = None
+                    min_v = None
+                    glob_v = "*"
+                    i = 1
+                    while i < len(rest):
+                        if rest[i] == "--ext" and i + 1 < len(rest):
+                            ext_v = rest[i + 1]
+                            i += 2
+                        elif rest[i] == "--min-size" and i + 1 < len(rest):
+                            min_v = rest[i + 1]
+                            i += 2
+                        elif rest[i] == "--glob" and i + 1 < len(rest):
+                            glob_v = rest[i + 1]
+                            i += 2
+                        else:
+                            i += 1
+                    files_find_cmd(path=target_p, ext=ext_v, min_size=min_v, glob_pat=glob_v)
+                elif sub == "trash" and rest:
+                    yes_v = "--yes" in rest or "-y" in rest
+                    p_list = [r for r in rest if r not in ("--yes", "-y")]
+                    files_trash_cmd(paths=p_list, yes=yes_v)
+                elif sub == "trash-list":
+                    files_trash_list_cmd()
+                elif sub == "restore" and rest:
+                    files_restore_cmd(trash_id=rest[0])
+                else:
+                    self.console.print(
+                        "[yellow]Usage:[/yellow] /files ls <path> | find <path> [--ext ...] [--min-size ...] | info <path> | trash <path> | restore <id> | trash-list"
+                    )
                 return True
 
             self.console.print(

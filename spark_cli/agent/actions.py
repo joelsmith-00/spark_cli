@@ -144,6 +144,56 @@ class UploadFileAction(_ActionMetaMixin):
     path: str
 
 
+class FsListAction(_ActionMetaMixin):
+    """List files and subdirectories inside an allowlisted directory."""
+
+    action: Literal["fs_list"] = "fs_list"
+    path: str
+
+
+class FsFindAction(_ActionMetaMixin):
+    """Find files inside an allowlisted directory matching optional filters."""
+
+    action: Literal["fs_find"] = "fs_find"
+    path: str
+    glob: str = "*"
+    ext: Optional[str] = None
+    min_size: Optional[str] = None
+
+
+class FsReadAction(_ActionMetaMixin):
+    """Read text from an allowlisted file (bounded size)."""
+
+    action: Literal["fs_read"] = "fs_read"
+    path: str
+    max_bytes: int = Field(default=32768, ge=1, le=262144)
+
+
+class FsCopyAction(_ActionMetaMixin):
+    """Copy a file within allowlisted roots."""
+
+    action: Literal["fs_copy"] = "fs_copy"
+    src: str
+    dst: str
+    overwrite: bool = False
+
+
+class FsMoveAction(_ActionMetaMixin):
+    """Move a file within allowlisted roots."""
+
+    action: Literal["fs_move"] = "fs_move"
+    src: str
+    dst: str
+    overwrite: bool = False
+
+
+class FsTrashAction(_ActionMetaMixin):
+    """Move an allowlisted file or directory into ~/.spark/trash."""
+
+    action: Literal["fs_trash"] = "fs_trash"
+    path: str
+
+
 class ScreenshotAction(_ActionMetaMixin):
     """Capture a screenshot of the current viewport."""
 
@@ -180,6 +230,12 @@ SparkAction = Annotated[
         ExtractAction,
         DownloadAction,
         UploadFileAction,
+        FsListAction,
+        FsFindAction,
+        FsReadAction,
+        FsCopyAction,
+        FsMoveAction,
+        FsTrashAction,
         ScreenshotAction,
         AskUserAction,
         FinishAction,
@@ -203,6 +259,12 @@ ACTION_MODELS: tuple[type[BaseModel], ...] = (
     ExtractAction,
     DownloadAction,
     UploadFileAction,
+    FsListAction,
+    FsFindAction,
+    FsReadAction,
+    FsCopyAction,
+    FsMoveAction,
+    FsTrashAction,
     ScreenshotAction,
     AskUserAction,
     FinishAction,

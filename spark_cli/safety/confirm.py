@@ -15,6 +15,12 @@ import typer
 from spark_cli.agent.actions import (
     ClickAction,
     DownloadAction,
+    FsCopyAction,
+    FsFindAction,
+    FsListAction,
+    FsMoveAction,
+    FsReadAction,
+    FsTrashAction,
     GotoAction,
     NewTabAction,
     PressKeyAction,
@@ -63,6 +69,18 @@ def _describe_plain_action(action: SparkAction, snapshot: Optional[Snapshot]) ->
         return f"Navigate to {action.url}"
     if isinstance(action, NewTabAction):
         return f"Open new tab ({action.url or 'blank'})"
+    if isinstance(action, FsListAction):
+        return f"List folder '{action.path}'"
+    if isinstance(action, FsFindAction):
+        return f"Find files in '{action.path}'"
+    if isinstance(action, FsReadAction):
+        return f"Read file '{action.path}'"
+    if isinstance(action, FsCopyAction):
+        return f"Copy '{action.src}' to '{action.dst}'"
+    if isinstance(action, FsMoveAction):
+        return f"Move '{action.src}' to '{action.dst}'"
+    if isinstance(action, FsTrashAction):
+        return f"Move '{action.path}' to Trash"
     return action.action
 
 

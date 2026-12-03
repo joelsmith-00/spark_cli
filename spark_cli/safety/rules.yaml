@@ -127,3 +127,15 @@ safe_keywords:
   - "view"
   - "open"
   - "read"
+
+fs_safe_actions:
+  - "fs_list"
+  - "fs_find"
+  - "fs_read"
+
+fs_caution_actions:
+  - "fs_copy"
+  - "fs_move"
+
+fs_dangerous_actions:
+  - "fs_trash"

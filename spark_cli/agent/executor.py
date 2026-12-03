@@ -23,6 +23,12 @@ from spark_cli.agent.actions import (
     DownloadAction,
     ExtractAction,
     FinishAction,
+    FsCopyAction,
+    FsFindAction,
+    FsListAction,
+    FsMoveAction,
+    FsReadAction,
+    FsTrashAction,
     GoBackAction,
     GotoAction,
     NewTabAction,
@@ -375,6 +381,69 @@ async def execute(
             should_wait_stable = False
             data = action.question
             msg = f"User input requested: {action.question}"
+
+        elif isinstance(action, FsListAction):
+            should_wait_stable = False
+            from spark_cli.files import tools as file_tools
+
+            entries = await file_tools.list_dir(action.path)
+            data = [e.model_dump() for e in entries]
+            names = ", ".join(e.name + ("/" if e.is_dir else "") for e in entries[:25])
+            msg = f"Listed {len(entries)} entries in '{action.path}': {names or '(empty)'}"
+
+        elif isinstance(action, FsFindAction):
+            should_wait_stable = False
+            from spark_cli.files import tools as file_tools
+
+            matches = await file_tools.find(
+                action.path,
+                glob=action.glob,
+                ext=action.ext,
+                min_size=action.min_size,
+            )
+            data = [m.model_dump() for m in matches]
+            paths = ", ".join(m.path for m in matches[:20])
+            msg = f"Found {len(matches)} matching files in '{action.path}': {paths or '(none)'}"
+
+        elif isinstance(action, FsReadAction):
+            should_wait_stable = False
+            from spark_cli.files import tools as file_tools
+
+            text = await file_tools.read_text(action.path, max_bytes=action.max_bytes)
+            data = text
+            msg = text
+
+        elif isinstance(action, FsCopyAction):
+            should_wait_stable = False
+            from spark_cli.files import tools as file_tools
+
+            dest = await file_tools.copy(
+                action.src,
+                action.dst,
+                overwrite=True if action.overwrite else False,
+            )
+            data = str(dest)
+            msg = f"Copied '{action.src}' to '{dest}'."
+
+        elif isinstance(action, FsMoveAction):
+            should_wait_stable = False
+            from spark_cli.files import tools as file_tools
+
+            dest = await file_tools.move(
+                action.src,
+                action.dst,
+                overwrite=True if action.overwrite else False,
+            )
+            data = str(dest)
+            msg = f"Moved '{action.src}' to '{dest}'."
+
+        elif isinstance(action, FsTrashAction):
+            should_wait_stable = False
+            from spark_cli.files import tools as file_tools
+
+            trashed = await file_tools.trash(action.path)
+            data = trashed.model_dump()
+            msg = f"Moved '{action.path}' to Trash (id={trashed.id})."
 
         elif isinstance(action, FinishAction):
             return ActionResult(
