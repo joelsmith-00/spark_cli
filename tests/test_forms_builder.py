@@ -342,6 +342,72 @@ def test_modern_real_google_forms_aria_and_publish_regression(
     assert srv_state["questions"][1]["required"] is False
 
 
+def test_modern_real_google_forms_quiz_email_and_detached_ak_regression(
+    forms_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test reproducing real Quiz checkbox, View responses settings listbox, detached Answer key panel, points, and feedback modal."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ensure_spark_home()
+    cfg = load_config()
+    forms_server.reset_mock_form()
+
+    spec = FormSpec(
+        title="Spark Test - Modern Quiz Email Regression",
+        description="Quiz and email regression",
+        quiz_mode=True,
+        collect_email=True,
+        questions=[
+            Question(
+                type="multiple_choice",
+                text="Q1 Quiz Detached AK",
+                options=["Choice A", "Choice B", "Choice C"],
+                required=True,
+                correct_answers=["Choice B"],
+                points=2,
+                explanation="Because B is right.",
+            ),
+            Question(
+                type="multiple_choice",
+                text="Q2 Quiz Points",
+                options=["True", "False"],
+                required=True,
+                correct_answers=["True"],
+                points=1,
+            ),
+        ],
+    )
+
+    res = asyncio.run(
+        run_recipe(
+            GoogleFormRecipe(),
+            {
+                "topic": spec.title,
+                "form_spec": spec,
+                "forms_url": f"{forms_server.base_url}/forms/u/0/modern?hl=en",
+                "yes": True,
+            },
+            provider=FakeBuilderProvider(),
+            config=cfg,
+            headless=True,
+            no_dashboard=True,
+            yolo=True,
+        )
+    )
+    assert res.success is True, res.message
+    verif = res.outputs.get("verification") or {}
+    assert verif.get("ok") is True, verif
+    assert verif.get("actual_count") == 2
+
+    srv_state = forms_server._server._mock_form_state  # type: ignore[union-attr]
+    assert srv_state["quiz_mode"] is True
+    assert srv_state["collect_email"] is True
+    assert srv_state["questions"][0]["points"] == 2
+    assert srv_state["questions"][0]["correct_answers"] == ["Choice B"]
+    assert srv_state["questions"][0]["explanation"] == "Because B is right."
+    assert srv_state["questions"][1]["points"] == 1
+    assert srv_state["questions"][1]["correct_answers"] == ["True"]
+
+
 @pytest.mark.live
 @pytest.mark.skipif(
     os.environ.get("SPARK_LIVE_TEST") != "1",

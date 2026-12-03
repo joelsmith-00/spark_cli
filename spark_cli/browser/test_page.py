@@ -681,10 +681,113 @@ def _render_mock_forms_modern_editor_html(server: ThreadingHTTPServer) -> str:
     <button type="button" aria-label="Add question" onclick="addModernCard()">Add question</button>
   </div>
 
+  <div id="mod-ak-panel" hidden>
+    <h3>Choose correct answers:</h3>
+    <input type="number" id="ak-points-inp" aria-label="points" value="0" />
+    <div id="ak-options-box"></div>
+    <button type="button" onclick="openFeedbackModal()">Add answer feedback</button>
+    <button type="button" onclick="saveModAk()">Done</button>
+  </div>
+
+  <dialog id="feedback-modal" aria-label="Add feedback">
+    <h3>Add feedback</h3>
+    <textarea id="feedback-inp" aria-label="Enter feedback"></textarea>
+    <button type="button" onclick="saveFeedbackModal()">Save</button>
+  </dialog>
+
+  <div id="mod-settings" hidden>
+    <h2>Settings</h2>
+    <button type="button" id="mod-quiz-chk" role="checkbox" aria-label="Make this a quiz" aria-checked="false"
+            onclick="toggleModQuiz(this)">Make this a quiz</button>
+    <div>
+      <button type="button" id="mod-resp-btn" aria-label="View responses settings" aria-expanded="false"
+              onclick="toggleModResp(this)">View responses settings</button>
+      <div id="mod-resp-panel" hidden>
+        <div role="listbox" aria-label="Select how to collect responder emails">
+          <div role="option" aria-selected="true" onclick="selectModEmail(this, false)">Do not collect</div>
+          <div role="option" aria-selected="false" onclick="selectModEmail(this, true)">Verified</div>
+          <div role="option" aria-selected="false" onclick="selectModEmail(this, true)">Responder input</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script>
     let mqId = 0;
     let modTimer = null;
-    function showModTab(t) {{}}
+    let modQuiz = false;
+    let modEmail = false;
+    let activeAkCard = null;
+    let pendingFeedback = '';
+    function showModTab(t) {{
+      document.getElementById('mod-questions').hidden = (t !== 'questions');
+      document.getElementById('mod-settings').hidden = (t !== 'settings');
+      document.querySelectorAll('[role="tab"]').forEach(tab => {{
+        tab.setAttribute('aria-selected', String(tab.textContent.trim().toLowerCase() === t));
+      }});
+    }}
+    function toggleModQuiz(btn) {{
+      modQuiz = btn.getAttribute('aria-checked') !== 'true';
+      btn.setAttribute('aria-checked', String(modQuiz));
+      document.querySelectorAll('.mod-ak-btn').forEach(b => b.hidden = !modQuiz);
+      modSave();
+    }}
+    function toggleModResp(btn) {{
+      const p = document.getElementById('mod-resp-panel');
+      const exp = btn.getAttribute('aria-expanded') === 'true';
+      btn.setAttribute('aria-expanded', String(!exp));
+      p.hidden = exp;
+    }}
+    function selectModEmail(opt, enabled) {{
+      document.querySelectorAll('#mod-resp-panel [role="option"]').forEach(o => o.setAttribute('aria-selected', 'false'));
+      opt.setAttribute('aria-selected', 'true');
+      modEmail = !!enabled;
+      modSave();
+    }}
+    function openModAk(card) {{
+      activeAkCard = card;
+      const box = document.getElementById('ak-options-box');
+      box.innerHTML = '';
+      document.getElementById('ak-points-inp').value = card.dataset.points || '0';
+      pendingFeedback = card.dataset.explanation || '';
+      const savedAns = JSON.parse(card.dataset.correctAnswers || '[]');
+      card.querySelectorAll('input[aria-label="option value"]').forEach(inp => {{
+        const val = inp.value.trim();
+        const chk = document.createElement('div');
+        chk.setAttribute('role', 'checkbox');
+        chk.setAttribute('aria-label', val);
+        chk.setAttribute('aria-checked', String(savedAns.includes(val)));
+        chk.textContent = val;
+        chk.onclick = () => chk.setAttribute('aria-checked', String(chk.getAttribute('aria-checked') !== 'true'));
+        box.appendChild(chk);
+      }});
+      document.getElementById('mod-ak-panel').hidden = false;
+    }}
+    function openFeedbackModal() {{
+      const d = document.getElementById('feedback-modal');
+      document.getElementById('feedback-inp').value = pendingFeedback || '';
+      d.hidden = false;
+      d.setAttribute('open', 'open');
+    }}
+    function saveFeedbackModal() {{
+      pendingFeedback = document.getElementById('feedback-inp').value.trim();
+      const d = document.getElementById('feedback-modal');
+      d.hidden = true;
+      d.removeAttribute('open');
+    }}
+    function saveModAk() {{
+      if (activeAkCard) {{
+        activeAkCard.dataset.points = document.getElementById('ak-points-inp').value || '0';
+        const ans = [];
+        document.querySelectorAll('#ak-options-box [role="checkbox"]').forEach(c => {{
+          if (c.getAttribute('aria-checked') === 'true') ans.push(c.textContent.trim());
+        }});
+        activeAkCard.dataset.correctAnswers = JSON.stringify(ans);
+        activeAkCard.dataset.explanation = pendingFeedback || '';
+      }}
+      document.getElementById('mod-ak-panel').hidden = true;
+      modSave();
+    }}
     function openPublishModal() {{
       const d = document.getElementById('publish-modal');
       d.hidden = false;
@@ -704,13 +807,16 @@ def _render_mock_forms_modern_editor_html(server: ThreadingHTTPServer) -> str:
         const payload = {{
           title: document.getElementById('mod-title').innerText.trim(),
           description: document.getElementById('mod-desc').innerText.trim(),
-          collect_email: false,
-          quiz_mode: false,
+          collect_email: modEmail,
+          quiz_mode: modQuiz,
           questions: cards.map(c => ({{
             text: c.querySelector('.mod-qtxt').innerText.trim(),
             type: c.querySelector('[role="option"][aria-selected="true"]').textContent.trim(),
             options: Array.from(c.querySelectorAll('input[aria-label="option value"]')).map(i => i.value),
             required: c.querySelector('[aria-label="Required"]').getAttribute('aria-checked') === 'true',
+            points: parseInt(c.dataset.points || '0', 10) || 0,
+            correct_answers: JSON.parse(c.dataset.correctAnswers || '[]'),
+            explanation: c.dataset.explanation || '',
           }}))
         }};
         fetch('/forms/api/state', {{
@@ -746,6 +852,7 @@ def _render_mock_forms_modern_editor_html(server: ThreadingHTTPServer) -> str:
         <div class="mod-opts"></div>
         <input type="text" aria-label="Add option" placeholder="Add option" onclick="addModernOption(this.closest('.mod-card'), '')" />
         <div>
+          <button type="button" class="mod-ak-btn" ${{modQuiz ? '' : 'hidden'}} onclick="openModAk(this.closest('.mod-card'))">Answer key and points</button>
           <button type="button" role="checkbox" aria-label="Required" aria-checked="false"
                   onclick="this.setAttribute('aria-checked', String(this.getAttribute('aria-checked') !== 'true')); modSave();">Required</button>
           <button type="button" aria-label="Delete question">Delete question</button>

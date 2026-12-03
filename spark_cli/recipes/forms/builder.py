@@ -196,9 +196,6 @@ async def _dismiss_onboarding_dialogs(page: Page) -> None:
             dlg = dlgs.nth(i)
             if not await dlg.is_visible():
                 continue
-            label = (await dlg.get_attribute("aria-label") or "").lower()
-            if "send" in label or "publish" in label:
-                continue
             close_btn = dlg.get_by_role(
                 "button", name=re.compile(r"^\s*(Close|Got it|Dismiss|No thanks)\s*$", re.I)
             ).first
@@ -395,15 +392,34 @@ async def _fill_choice_options(card: Locator, options: list[str]) -> None:
                 )
             target_inp = existing.nth(new_count - 1)
         await _fill_textbox(target_inp, opt_text)
-        await asyncio.sleep(0.1)
-        # Verify DOM actually retained opt_text (Google Forms sometimes resets default 'Option 2' after fill)
-        if await _read_textbox_val(target_inp) != opt_text.strip():
-            await target_inp.click()
-            await target_inp.press("Control+a")
-            await target_inp.press("Backspace")
-            await target_inp.type(opt_text, delay=15)
+        try:
             await target_inp.press("Tab")
-            await asyncio.sleep(0.1)
+        except Exception:
+            pass
+        await asyncio.sleep(0.12)
+
+    # Blur and re-verify all option slots after DOM/Closure settles (Google Forms can asynchronously revert 'Option 2'/'Option 3')
+    await asyncio.sleep(0.3)
+    for _pass in range(2):
+        fixed_any = False
+        existing = card.locator(opt_selector)
+        cnt = await existing.count()
+        for idx, opt_text in enumerate(options):
+            if idx >= cnt:
+                break
+            target_inp = existing.nth(idx)
+            if await _read_textbox_val(target_inp) != opt_text.strip():
+                await target_inp.scroll_into_view_if_needed()
+                await target_inp.click()
+                await target_inp.press("Control+a")
+                await target_inp.press("Backspace")
+                await target_inp.type(opt_text, delay=10)
+                await target_inp.press("Tab")
+                await asyncio.sleep(0.15)
+                fixed_any = True
+        if not fixed_any:
+            break
+        await asyncio.sleep(0.25)
 
 
 async def _set_required_toggle(card: Locator, desired: bool) -> None:
@@ -460,6 +476,7 @@ async def _configure_settings_and_email(sess: BrowserSession, spec: FormSpec) ->
         quiz_sw, _ = await _find_first_visible(
             page,
             [
+                ('role=checkbox name~"Make this a quiz"', lambda: page.get_by_role("checkbox", name=re.compile(r"Make this a quiz", re.I))),
                 ('role=switch name~"Make this a quiz"', lambda: page.get_by_role("switch", name=re.compile(r"Make this a quiz", re.I))),
                 ('[aria-label*="Make this a quiz" i]', lambda: page.locator('[aria-label*="Make this a quiz" i]')),
             ],
@@ -467,41 +484,36 @@ async def _configure_settings_and_email(sess: BrowserSession, spec: FormSpec) ->
         )
         if not await _is_switch_checked(quiz_sw):
             await quiz_sw.click()
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.25)
 
     if spec.collect_email:
-        # Expand Settings -> Responses section if collapsed
-        resp_btn = page.locator('#tab-settings button:has-text("Responses"), [aria-label*="Responses" i][aria-expanded="false"]')
-        if await resp_btn.count() > 0 and await resp_btn.first.is_visible():
-            expanded = (await resp_btn.first.get_attribute("aria-expanded") or "").lower()
-            if expanded == "false":
-                await resp_btn.first.click()
-                await asyncio.sleep(0.15)
+        # Expand Settings -> Responses section if collapsed ("View responses settings" on real Google Forms)
+        for expand_fn in (
+            lambda: page.get_by_role("button", name=re.compile(r"View responses settings", re.I)),
+            lambda: page.locator('#tab-settings button:has-text("Responses"), [aria-label*="Responses" i][aria-expanded="false"]'),
+        ):
+            try:
+                eb = expand_fn().first
+                if await eb.count() > 0 and await eb.is_visible():
+                    exp = (await eb.get_attribute("aria-expanded") or "").lower()
+                    if exp in ("false", ""):
+                        await eb.click()
+                        await asyncio.sleep(0.3)
+                        break
+            except Exception:
+                continue
 
-        try:
-            email_ctrl, _ = await _find_first_visible(
-                page,
-                [
-                    ('[aria-label*="Collect email addresses" i]', lambda: page.locator('[aria-label*="Collect email addresses" i]')),
-                    ('role=combobox name~"Collect email"', lambda: page.get_by_role("combobox", name=re.compile(r"Collect email", re.I))),
-                    ('role=listbox name~"Collect email"', lambda: page.get_by_role("listbox", name=re.compile(r"Collect email", re.I))),
-                    ('role=switch name~"Collect email"', lambda: page.get_by_role("switch", name=re.compile(r"Collect email", re.I))),
-                ],
-                timeout_ms=4000,
-            )
-        except SparkBrowserError:
-            resp_tab = page.get_by_role("tab", name=re.compile(r"^\s*Responses\s*$", re.I)).first
-            if await resp_tab.count() > 0:
-                await resp_tab.click()
-                await asyncio.sleep(0.15)
-            email_ctrl, _ = await _find_first_visible(
-                page,
-                [
-                    ('[aria-label*="Collect email addresses" i]', lambda: page.locator('[aria-label*="Collect email addresses" i]')),
-                    ('role=switch name~"Collect email"', lambda: page.get_by_role("switch", name=re.compile(r"Collect email", re.I))),
-                ],
-                timeout_ms=3000,
-            )
+        email_ctrl, _ = await _find_first_visible(
+            page,
+            [
+                ('role=listbox name~"collect responder emails"', lambda: page.get_by_role("listbox", name=re.compile(r"collect responder emails|collect email", re.I))),
+                ('role=option "Do not collect"', lambda: page.get_by_role("option", name=re.compile(r"^\s*Do not collect\s*$", re.I))),
+                ('[aria-label*="Collect email addresses" i]', lambda: page.locator('[aria-label*="Collect email addresses" i]')),
+                ('role=combobox name~"Collect email"', lambda: page.get_by_role("combobox", name=re.compile(r"Collect email", re.I))),
+                ('role=switch name~"Collect email"', lambda: page.get_by_role("switch", name=re.compile(r"Collect email", re.I))),
+            ],
+            timeout_ms=4000,
+        )
 
         tag = (await email_ctrl.evaluate("el => el.tagName.toLowerCase()")) or ""
         role = (await email_ctrl.get_attribute("role") or "").lower()
@@ -512,19 +524,24 @@ async def _configure_settings_and_email(sess: BrowserSession, spec: FormSpec) ->
                     break
                 except Exception:
                     continue
-        elif role in ("combobox", "listbox"):
+        elif role in ("combobox", "listbox", "option"):
             await email_ctrl.click()
+            await asyncio.sleep(0.25)
             opt, _ = await _find_first_visible(
                 page,
                 [
-                    ('option "Responder input"', lambda: page.get_by_role("option", name=re.compile(r"Responder input|Verified", re.I))),
+                    ('option "Responder input"', lambda: page.get_by_role("option", name=re.compile(r"^\s*Responder input\s*$", re.I))),
+                    ('option "Verified"', lambda: page.get_by_role("option", name=re.compile(r"^\s*Verified\s*$", re.I))),
+                    ('option~"Responder input|Verified"', lambda: page.get_by_role("option", name=re.compile(r"Responder input|Verified", re.I))),
                 ],
                 timeout_ms=3000,
             )
             await opt.click()
+            await asyncio.sleep(0.25)
         else:
             if not await _is_switch_checked(email_ctrl):
                 await email_ctrl.click()
+                await asyncio.sleep(0.2)
 
     questions_tab, _ = await _find_first_visible(
         page,
@@ -549,16 +566,87 @@ async def _configure_answer_key(page: Page, card: Locator, q: Question) -> None:
         timeout_ms=4000,
     )
     await ak_btn.click()
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(0.75)
 
-    # Set points
+    # Google Forms may mount the Answer Key view outside the original [data-spark-qcard] wrapper.
+    # Use `card` when Done lives inside it (mock server); otherwise tag the active Answer Key panel.
+    ak_scope: Locator = card
+    card_done = card.get_by_role("button", name=re.compile(r"^\s*Done\s*$", re.I)).first
+    if not (await card_done.count() > 0 and await card_done.is_visible()):
+        found_ak = await page.evaluate(
+            """() => {
+                document.querySelectorAll('[data-spark-akcard]').forEach(el => el.removeAttribute('data-spark-akcard'));
+                const done = Array.from(document.querySelectorAll('[role="button"], button'))
+                    .find(el => /^\\s*done\\s*$/i.test((el.innerText || el.getAttribute('aria-label') || '').trim()) && el.getClientRects().length > 0);
+                if (!done) return false;
+                let cur = done.parentElement;
+                let chosen = null;
+                while (cur && cur !== document.body) {
+                    const hasPtsOrChk = !!(cur.querySelector('input[aria-label="points" i], [role="checkbox"]'));
+                    const txt = (cur.innerText || '').toLowerCase();
+                    if (hasPtsOrChk && txt.includes('choose correct answers')) {
+                        chosen = cur;
+                        break;
+                    }
+                    if (hasPtsOrChk) chosen = cur;
+                    cur = cur.parentElement;
+                }
+                if (chosen) {
+                    chosen.setAttribute('data-spark-akcard', '1');
+                    return true;
+                }
+                return false;
+            }"""
+        )
+        if found_ak:
+            ak_scope = page.locator('[data-spark-akcard="1"]').first
+
+    # Set points (Google Forms uses <input type="number"> -> role="spinbutton" and needs input/change + blur)
     try:
         pts_inp, _ = await _find_first_visible(
-            card,
-            [('[aria-label*="Points" i]', lambda: card.locator('[aria-label*="Points" i]'))],
+            ak_scope,
+            [
+                ('role=spinbutton name="points"', lambda: ak_scope.get_by_role("spinbutton", name=re.compile(r"points", re.I))),
+                ('role=textbox name="points"', lambda: ak_scope.get_by_role("textbox", name=re.compile(r"points", re.I))),
+                ('[aria-label*="Points" i]', lambda: ak_scope.locator('[aria-label*="Points" i]')),
+            ],
             timeout_ms=2500,
         )
-        await _fill_textbox(pts_inp, str(q.points))
+        await pts_inp.scroll_into_view_if_needed()
+        await pts_inp.click()
+        is_google = "docs.google.com" in (page.url or "")
+        if is_google:
+            await pts_inp.press("Control+a")
+            await pts_inp.press("Backspace")
+            await pts_inp.type(str(q.points), delay=30)
+            await pts_inp.evaluate(
+                """el => {
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }"""
+            )
+            await asyncio.sleep(0.2)
+            await pts_inp.press("Enter")
+            await asyncio.sleep(0.25)
+            await pts_inp.press("Tab")
+        else:
+            try:
+                await pts_inp.fill(str(q.points))
+            except Exception:
+                await pts_inp.press("Control+a")
+                await pts_inp.press("Backspace")
+                await pts_inp.type(str(q.points), delay=20)
+            await pts_inp.evaluate(
+                """el => {
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }"""
+            )
+            try:
+                await pts_inp.press("Tab")
+            except Exception:
+                pass
+        await asyncio.sleep(0.35)
     except SparkBrowserError:
         pass
 
@@ -566,41 +654,67 @@ async def _configure_answer_key(page: Page, card: Locator, q: Question) -> None:
     for ans in q.correct_answers:
         ans_pat = re.compile(rf"^\s*{re.escape(ans)}\s*$", re.I)
         opt_btn, _ = await _find_first_visible(
-            card,
+            ak_scope,
             [
-                (f'ak checkbox "{ans}"', lambda p=ans_pat: card.locator('.ak-options [role="checkbox"], .answer-key-panel [role="checkbox"]').filter(has_text=p)),
-                (f'ak option "{ans}"', lambda p=ans_pat: card.locator('.answer-key-panel [role="option"], .answer-key-panel label').filter(has_text=p)),
-                (f'card answer text "{ans}"', lambda p=ans_pat: card.get_by_role("checkbox", name=p)),
+                (f'ak checkbox "{ans}"', lambda p=ans_pat: ak_scope.locator('.ak-options [role="checkbox"], .answer-key-panel [role="checkbox"]').filter(has_text=p)),
+                (f'ak option "{ans}"', lambda p=ans_pat: ak_scope.locator('.answer-key-panel [role="option"], .answer-key-panel label').filter(has_text=p)),
+                (f'card answer text "{ans}"', lambda p=ans_pat: ak_scope.get_by_role("checkbox", name=p)),
             ],
             timeout_ms=3000,
         )
         if not await _is_switch_checked(opt_btn):
             await opt_btn.click()
+            await asyncio.sleep(0.15)
 
-    # Optional answer feedback
+    # Optional answer feedback (real Google Forms opens page-level dialog "Add feedback")
     if q.explanation:
-        fb_btn = card.locator('.add-feedback-btn, button:has-text("Add answer feedback")')
-        if await fb_btn.count() > 0 and await fb_btn.first.is_visible():
-            await fb_btn.first.click()
-        fb_inp = card.locator('[aria-label*="Answer feedback" i], [aria-label*="feedback" i], textarea[placeholder*="feedback" i]')
-        if await fb_inp.count() > 0 and await fb_inp.first.is_visible():
-            await _fill_textbox(fb_inp.first, q.explanation)
-        save_fb = page.locator('button:has-text("Save"):visible')
-        if await save_fb.count() > 0 and await save_fb.first.is_visible():
+        fb_btn = ak_scope.get_by_role("button", name=re.compile(r"Add answer feedback", re.I)).first
+        if await fb_btn.count() == 0:
+            fb_btn = ak_scope.locator('.add-feedback-btn, button:has-text("Add answer feedback")').first
+        if await fb_btn.count() > 0 and await fb_btn.is_visible():
+            await fb_btn.click()
+            await asyncio.sleep(0.3)
+
+        # Check inline inside card first (mock), then page dialog (real Google Forms)
+        inline_fb = ak_scope.locator('[aria-label*="Answer feedback" i], [aria-label*="feedback" i], textarea[placeholder*="feedback" i]').first
+        if await inline_fb.count() > 0 and await inline_fb.is_visible():
+            await _fill_textbox(inline_fb, q.explanation)
+        else:
             try:
-                await save_fb.first.click()
-            except Exception:
+                fb_dlg, _ = await _find_first_visible(
+                    page,
+                    [
+                        ('role=dialog name~"Add feedback"', lambda: page.get_by_role("dialog", name=re.compile(r"Add feedback|feedback", re.I))),
+                        ('visible role=dialog', lambda: page.get_by_role("dialog")),
+                    ],
+                    timeout_ms=2500,
+                )
+                fb_tb, _ = await _find_first_visible(
+                    fb_dlg,
+                    [
+                        ('role=textbox name~"Enter feedback"', lambda: fb_dlg.get_by_role("textbox", name=re.compile(r"feedback", re.I))),
+                        ('[aria-label*="feedback" i]', lambda: fb_dlg.locator('[aria-label*="feedback" i]')),
+                    ],
+                    timeout_ms=2500,
+                )
+                await _fill_textbox(fb_tb, q.explanation)
+                save_btn = fb_dlg.get_by_role("button", name=re.compile(r"^\s*Save\s*$", re.I)).first
+                if await save_btn.count() > 0 and await save_btn.is_visible():
+                    await save_btn.click()
+                    await asyncio.sleep(0.25)
+            except SparkBrowserError:
                 pass
 
     done_btn, _ = await _find_first_visible(
-        card,
+        ak_scope,
         [
-            ('role=button exact "Done"', lambda: card.get_by_role("button", name=re.compile(r"^\s*Done\s*$", re.I))),
-            ('.ak-done-btn', lambda: card.locator('.ak-done-btn')),
+            ('role=button exact "Done"', lambda: ak_scope.get_by_role("button", name=re.compile(r"^\s*Done\s*$", re.I))),
+            ('.ak-done-btn', lambda: ak_scope.locator('.ak-done-btn')),
         ],
         timeout_ms=3000,
     )
     await done_btn.click()
+    await asyncio.sleep(0.25)
 
 
 def _normalize_compare(text: str) -> str:
@@ -988,6 +1102,15 @@ async def build_google_form(
             try:
                 if dashboard is not None:
                     dashboard.set_notice(f"question {_q_num}/{total_q}")
+
+                # Ensure any lingering Answer Key editor from a prior retry is closed first
+                stale_done = sess.page.get_by_role("button", name=re.compile(r"^\s*Done\s*$", re.I)).first
+                if await stale_done.count() > 0 and await stale_done.is_visible():
+                    try:
+                        await stale_done.click()
+                        await asyncio.sleep(0.25)
+                    except Exception:
+                        pass
 
                 cards = await _get_question_cards(sess.page)
                 count = await cards.count()
