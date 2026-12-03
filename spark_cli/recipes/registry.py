@@ -107,16 +107,17 @@ def _keyword_match_score(task: str, recipe: Recipe) -> float:
         if not kw_low:
             continue
         if re.search(r"\b" + re.escape(kw_low) + r"\b", task_low):
-            weight = 0.72 if " " in kw_low else 0.55
+            weight = 0.78 if len(kw_low.split()) >= 3 else (0.72 if " " in kw_low else 0.55)
             best = max(best, weight)
 
-    # Token overlap over keywords + description terms
+    # Token overlap over keywords (require >=2 shared content tokens so 1 generic word like 'form' never triggers)
     task_tokens = set(re.findall(r"[a-z0-9]{3,}", task_low))
     kw_tokens = set()
     for kw in recipe.keywords:
         kw_tokens.update(re.findall(r"[a-z0-9]{3,}", kw.lower()))
-    if kw_tokens and task_tokens:
-        overlap = len(task_tokens & kw_tokens) / max(1, min(len(task_tokens), len(kw_tokens)))
+    shared = task_tokens & kw_tokens
+    if kw_tokens and len(shared) >= 2:
+        overlap = len(shared) / max(1, min(len(task_tokens), len(kw_tokens)))
         best = max(best, min(0.8, overlap * 0.65))
 
     # URL presence slightly reinforces recipes expecting a URL when keyword already matched
@@ -234,12 +235,34 @@ async def extract_recipe_inputs(
     except Exception:
         extracted = {}
 
-    # Deterministic fallback for URL input if explicit URL was passed or inline in task text
-    if url and "url" in {i.name for i in recipe.inputs} and not extracted.get("url"):
+    # Deterministic fallbacks for URL and Google Form quantities/types when 3B omits them
+    input_names = {i.name for i in recipe.inputs}
+    if url and "url" in input_names and not extracted.get("url"):
         extracted["url"] = url
-    elif "url" in {i.name for i in recipe.inputs} and not extracted.get("url"):
+    elif "url" in input_names and not extracted.get("url"):
         m = _URL_IN_TASK_RE.search(task or "")
         if m:
             extracted["url"] = m.group(0).rstrip(".,;)")
+
+    if "questions" in input_names and not extracted.get("questions"):
+        m_num = re.search(r"\b(\d{1,2})\s+(?:questions?|mcqs?|short\s+answer|checkbox(?:es)?|dropdowns?|items?)\b", task or "", re.I)
+        if m_num:
+            extracted["questions"] = int(m_num.group(1))
+
+    if "type" in input_names and not extracted.get("type"):
+        t_low = (task or "").lower()
+        if "short answer" in t_low or "short-answer" in t_low:
+            extracted["type"] = "short_answer"
+        elif "paragraph" in t_low or "long answer" in t_low:
+            extracted["type"] = "paragraph"
+        elif "checkbox" in t_low:
+            extracted["type"] = "checkboxes"
+        elif "dropdown" in t_low:
+            extracted["type"] = "dropdown"
+        elif "mcq" in t_low or "multiple choice" in t_low:
+            extracted["type"] = "mcq"
+
+    if "topic" in input_names and not extracted.get("topic"):
+        extracted["topic"] = (task or "").strip()
 
     return recipe.resolve_inputs(extracted)

@@ -65,6 +65,7 @@ SLASH_COMMANDS: dict[str, str] = {
     "/playground": "Launch interactive no-LLM action playground",
     "/runs": "List recent agent runs or show details (show <id>)",
     "/recipes": "List built-in and user recipes",
+    "/form": "Create a Google Form from a topic (/form <topic> --questions N)",
     "/outputs": "List saved outputs in ~/.spark/outputs",
     "/clear": "Clear the terminal screen",
     "/exit": "Exit Spark interactive session",
@@ -222,6 +223,7 @@ class InteractiveSession:
             browser_test_cmd,
             delete_profile_cmd,
             doctor_cmd,
+            form_cmd,
             inspect_cmd,
             list_models_cmd,
             list_outputs_cmd,
@@ -437,6 +439,75 @@ class InteractiveSession:
 
             if cmd == "/recipes":
                 list_recipes_cmd()
+                return True
+
+            if cmd == "/form":
+                if not args:
+                    self.console.print(
+                        '[yellow]Usage:[/yellow] /form "<topic>" [--questions 5] [--type mcq] [--quiz] [--email] [--yes] [--copy]'
+                    )
+                    return True
+                f_pos: list[str] = []
+                f_questions = 5
+                f_type = "mcq"
+                f_quiz = False
+                f_email = False
+                f_yes = False
+                f_copy = False
+                f_headless: Optional[bool] = None
+                f_profile: Optional[str] = None
+                f_no_dashboard = False
+                f_yolo = False
+                f_idx = 0
+                while f_idx < len(args):
+                    tok = args[f_idx]
+                    if tok in ("--questions", "-n") and f_idx + 1 < len(args):
+                        try:
+                            f_questions = int(args[f_idx + 1])
+                        except ValueError:
+                            pass
+                        f_idx += 1
+                    elif tok in ("--type", "-t") and f_idx + 1 < len(args):
+                        f_type = args[f_idx + 1]
+                        f_idx += 1
+                    elif tok == "--quiz":
+                        f_quiz = True
+                    elif tok == "--email":
+                        f_email = True
+                    elif tok in ("--yes", "-y"):
+                        f_yes = True
+                    elif tok == "--copy":
+                        f_copy = True
+                    elif tok == "--headless":
+                        f_headless = True
+                    elif tok == "--show":
+                        f_headless = False
+                    elif tok == "--no-dashboard":
+                        f_no_dashboard = True
+                    elif tok == "--yolo":
+                        f_yolo = True
+                    elif tok == "--profile" and f_idx + 1 < len(args):
+                        f_profile = args[f_idx + 1]
+                        f_idx += 1
+                    else:
+                        f_pos.append(tok)
+                    f_idx += 1
+                if not f_pos:
+                    self.console.print('[yellow]Usage:[/yellow] /form "<topic>" ...')
+                    return True
+                form_cmd(
+                    topic=" ".join(f_pos),
+                    questions=f_questions,
+                    qtype=f_type,
+                    quiz=f_quiz,
+                    email=f_email,
+                    yes=f_yes,
+                    copy=f_copy,
+                    headless=f_headless,
+                    profile=f_profile,
+                    no_dashboard=f_no_dashboard,
+                    yolo=f_yolo,
+                )
                 return True
 
             if cmd == "/outputs":

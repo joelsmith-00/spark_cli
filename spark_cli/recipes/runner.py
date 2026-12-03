@@ -61,6 +61,7 @@ def confirm_recipe_inputs(
     *,
     yes: bool = False,
     input_fn: Optional[Callable[[str], str]] = None,
+    status_out: Optional[dict[str, str]] = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Show ``Using recipe: <name>``, print inputs table, and ask ``Run this? [y/n/edit]``."""
     console.print(f"[bold {CYAN}]Using recipe:[/] [bold {YELLOW}]{recipe.name}[/]")
@@ -70,16 +71,24 @@ def confirm_recipe_inputs(
     while True:
         render_recipe_inputs_table(recipe, current, console)
         if yes:
+            if status_out is not None:
+                status_out["reason"] = "approved"
             return True, current
 
         try:
             ans = (reader("Run this? [y/n/edit]: ") or "n").strip().lower()
         except (EOFError, KeyboardInterrupt):
+            if status_out is not None:
+                status_out["reason"] = "eof"
             return False, current
 
         if ans in ("y", "yes"):
+            if status_out is not None:
+                status_out["reason"] = "approved"
             return True, current
         if ans in ("n", "no"):
+            if status_out is not None:
+                status_out["reason"] = "declined"
             return False, current
         if ans in ("e", "edit"):
             try:
@@ -294,15 +303,25 @@ async def try_route_and_run_recipe(
         console.print(f"[{YELLOW}]Recipe '{recipe.name}' skipped ({err}); using generic agent loop.[/]")
         return None
 
+    confirm_status: dict[str, str] = {}
     approved, final_inputs = confirm_recipe_inputs(
         recipe,
         extracted,
         console,
         yes=yes,
         input_fn=input_fn,
+        status_out=confirm_status,
     )
     if not approved:
-        return None
+        if confirm_status.get("reason") == "eof":
+            return None
+        console.print(f"[{YELLOW}]Recipe '{recipe.name}' cancelled.[/]")
+        return RecipeResult(
+            success=True,
+            recipe_name=recipe.name,
+            message="Cancelled by user.",
+            outputs={"cancelled": True},
+        )
 
     return await run_recipe(
         recipe,

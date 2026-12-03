@@ -174,20 +174,73 @@ In an interactive TTY (unless `--no-dashboard` is passed), Spark renders an in-p
 ### 11. Recipes
 Spark recipes combine deterministic browser steps (`Step` with retries, ARIA/label locators, `progress.json` checkpoints, and targeted Stage 5 agent fallback) with strict-JSON content generation so small local models stay reliable.
 
+Built-in recipes:
+- `page-summarizer` — Extract page text and save 5 bullets + 1-sentence takeaway markdown in `~/.spark/outputs/summaries/`.
+- `google-form` — Generate questions in batches of 5 JSON items and build Google Forms/Quizzes deterministically.
+- `attendance-form` — Build class attendance forms (`Name`, `Register Number`, `Department`, `Date`, `Present/Absent`).
+- `quiz-from-pdf` — Enforce Stage 6 path allowlist, ingest `.pdf`/`.docx`/`.txt` with Stage 2 RAG, and generate grounded quizzes.
+- `data-scraper` — Detect HTML tables or repeated lists and export CSV + JSON under `~/.spark/outputs/data/`.
+
 ```bash
-# List built-in and ~/.spark/recipes/*.yaml recipes
 spark recipes
-
-# Run a recipe directly (skip prompt with --yes)
 spark recipe run page-summarizer --arg url=https://example.com --yes
-
-# Validate a user YAML recipe before running
-spark recipe validate ~/.spark/recipes/my_recipe.yaml
-
-# Natural-language routing (bypass with --no-recipe)
-spark "summarize this page https://example.com" --yes
-spark "summarize this page https://example.com" --no-recipe
-
-# List saved outputs generated under ~/.spark/outputs
+spark recipe run attendance-form --arg class_name="CSE-A" --arg date="2026-12-03" --yes
+spark recipe run quiz-from-pdf --file ~/Downloads/notes.pdf --arg questions=5 --yes
+spark recipe run data-scraper --arg url=https://example.com/table --yes
+spark recipe resume <run_id>
 spark outputs
 ```
+
+Natural-language prompts route automatically (e.g. `spark "create a google form with 10 MCQs on python"`). Pass `--no-recipe` to force the generic Stage 5 agent loop instead.
+
+### 12. Google Forms (`spark form`, `spark form-draft`, `/form`)
+Use `spark form` as a shortcut for `google-form`, or `spark form-draft` to inspect and save the validated JSON draft without opening Chrome:
+
+```bash
+# 1. Draft & inspect quiz JSON offline (saves ~/.spark/outputs/forms/form_spec.json)
+spark form-draft "Python basics" --questions 5 --type mcq --quiz --email
+
+# 2. Build a live Google Quiz, copy share link, and verify preview in a new tab
+spark form "Python basics" --questions 5 --type mcq --quiz --email --copy --yes
+
+# 3. Interactive REPL shortcut
+spark
+> /form "Python basics" --questions 5 --type mcq --quiz --yes
+```
+
+Safety & reliability guarantees:
+- **No sharing modifications**: Spark recipes NEVER change sharing permissions, add collaborators, or send invites (`BLOCKED` by policy).
+- **Batched JSON + validation**: Generates up to 30 questions in batches of 5, deduplicates stems, verifies 1 valid answer per quiz MCQ, and lets you edit JSON in `$EDITOR` at `[y/n/edit]`.
+- **Preview verification & crash resume**: Checks the published `/viewform` question count & titles in a new tab without submitting, and saves per-question checkpoints to `progress.json` for `spark recipe resume <run_id>`.
+
+### 13. Writing Your Own YAML Recipe
+Drop a `.yaml` file into `~/.spark/recipes/` and validate it before running:
+
+```yaml
+name: hn-headlines
+description: Extract top Hacker News headlines
+keywords: ["hacker news", "hn headlines"]
+inputs:
+  - name: url
+    type: str
+    default: "https://news.ycombinator.com"
+steps:
+  - name: Open site
+    action: goto
+    url: "{url}"
+  - name: Extract page text
+    action: extract
+    what: text
+```
+
+```bash
+spark recipe validate ~/.spark/recipes/hn-headlines.yaml
+spark recipe run hn-headlines --yes
+```
+
+### 14. Troubleshooting
+- **Google Forms opens a sign-in screen**: Run `spark login google` in a visible window (`--show` is default for login) so Google cookies are saved in `~/.spark/profiles/default`, then retry.
+- **`quiz-from-pdf` denies file access**: Add the document's parent folder with `spark access add <folder>` before running.
+- **Form build interrupted mid-way**: Copy the run ID from `~/.spark/runs/` (`spark runs`) and resume cleanly with `spark recipe resume <run_id>` without duplicating completed questions.
+- **Force generic loop instead of a recipe**: Pass `--no-recipe` on `spark "<task>" --no-recipe`.
+- **Disable Rich Live TUI in logs/CI**: Pass `--no-dashboard` or `NO_COLOR=1`.
