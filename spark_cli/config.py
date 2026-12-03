@@ -66,6 +66,12 @@ class SparkConfig(BaseModel):
         default="normal",
         description="Safety policy mode: strict | normal | yolo.",
     )
+    recipe_match_threshold: float = Field(
+        default=0.35,
+        ge=0.0,
+        le=1.0,
+        description="Minimum score (0.0-1.0) required to auto-route a task to a recipe.",
+    )
     profile: str = Field(
         default="default",
         description="Default browser profile name.",
@@ -101,6 +107,8 @@ class SparkConfig(BaseModel):
         "snapshots",
         "dataset",
         "trash",
+        "recipes",
+        "outputs",
     )
 
 
@@ -138,6 +146,18 @@ def get_snapshots_dir() -> Path:
     """Return the snapshots output directory under SPARK_HOME."""
     ensure_spark_home()
     return get_spark_home() / "snapshots"
+
+
+def get_recipes_dir() -> Path:
+    """Return the user recipes directory (~/.spark/recipes)."""
+    ensure_spark_home()
+    return get_spark_home() / "recipes"
+
+
+def get_outputs_dir() -> Path:
+    """Return the saved recipe outputs directory (~/.spark/outputs)."""
+    ensure_spark_home()
+    return get_spark_home() / "outputs"
 
 
 def get_spark_home() -> Path:

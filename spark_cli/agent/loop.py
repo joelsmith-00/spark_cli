@@ -329,6 +329,16 @@ async def run_task(
         if start_target:
             final_url = await active_session.goto(start_target)
             dashboard.set_url(final_url)
+        elif not owns_session:
+            # Caller supplied an active BrowserSession (e.g. recipe step fallback):
+            # keep its current page & DOM state rather than navigating or prompting.
+            try:
+                cur_page_url = active_session.page.url
+            except Exception:
+                cur_page_url = ""
+            if cur_page_url and cur_page_url != "about:blank":
+                final_url = cur_page_url
+                dashboard.set_url(final_url)
         else:
             dashboard.pause()
             out_console.print(

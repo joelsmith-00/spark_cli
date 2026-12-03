@@ -64,6 +64,8 @@ SLASH_COMMANDS: dict[str, str] = {
     "/act": "Execute a JSON action on a URL once",
     "/playground": "Launch interactive no-LLM action playground",
     "/runs": "List recent agent runs or show details (show <id>)",
+    "/recipes": "List built-in and user recipes",
+    "/outputs": "List saved outputs in ~/.spark/outputs",
     "/clear": "Clear the terminal screen",
     "/exit": "Exit Spark interactive session",
 }
@@ -222,7 +224,9 @@ class InteractiveSession:
             doctor_cmd,
             inspect_cmd,
             list_models_cmd,
+            list_outputs_cmd,
             list_profiles_cmd,
+            list_recipes_cmd,
             list_runs_cmd,
             login_cmd,
             open_cmd,
@@ -431,6 +435,14 @@ class InteractiveSession:
                     self.console.print("[yellow]Usage:[/yellow] /runs | /runs show <run_id>")
                 return True
 
+            if cmd == "/recipes":
+                list_recipes_cmd()
+                return True
+
+            if cmd == "/outputs":
+                list_outputs_cmd()
+                return True
+
             self.console.print(
                 f"[yellow]Unknown command '{tokens[0]}'.[/yellow] Type [cyan]/help[/cyan] for commands."
             )
@@ -463,6 +475,8 @@ class InteractiveSession:
         dry_run = False
         no_fastpath = False
         no_dashboard = False
+        no_recipe = False
+        yes = False
 
         idx = 0
         while idx < len(tokens):
@@ -481,6 +495,10 @@ class InteractiveSession:
                 no_fastpath = True
             elif tok == "--no-dashboard":
                 no_dashboard = True
+            elif tok == "--no-recipe":
+                no_recipe = True
+            elif tok in ("--yes", "-y"):
+                yes = True
             elif tok == "--provider" and idx + 1 < len(tokens):
                 provider = tokens[idx + 1]
                 idx += 1
@@ -521,6 +539,8 @@ class InteractiveSession:
                 dry_run=dry_run,
                 no_fastpath=no_fastpath,
                 no_dashboard=no_dashboard,
+                no_recipe=no_recipe,
+                yes=yes,
             )
         except (typer.Exit, SystemExit):
             pass

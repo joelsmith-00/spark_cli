@@ -170,3 +170,24 @@ spark runs show <run_id>
 
 ### 10. Live Dashboard
 In an interactive TTY (unless `--no-dashboard` is passed), Spark renders an in-place Rich `Live` dashboard with elapsed clock, sub-goal progress (`✔`/`▶`/`○`), last 8 actions, short model thought, token/timing stats bar, and automatic pause/resume around confirmations and human handoffs.
+
+### 11. Recipes
+Spark recipes combine deterministic browser steps (`Step` with retries, ARIA/label locators, `progress.json` checkpoints, and targeted Stage 5 agent fallback) with strict-JSON content generation so small local models stay reliable.
+
+```bash
+# List built-in and ~/.spark/recipes/*.yaml recipes
+spark recipes
+
+# Run a recipe directly (skip prompt with --yes)
+spark recipe run page-summarizer --arg url=https://example.com --yes
+
+# Validate a user YAML recipe before running
+spark recipe validate ~/.spark/recipes/my_recipe.yaml
+
+# Natural-language routing (bypass with --no-recipe)
+spark "summarize this page https://example.com" --yes
+spark "summarize this page https://example.com" --no-recipe
+
+# List saved outputs generated under ~/.spark/outputs
+spark outputs
+```

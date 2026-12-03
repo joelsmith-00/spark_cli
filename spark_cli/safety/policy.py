@@ -174,6 +174,8 @@ def evaluate_policy(
     mode: SafetyMode,
     remembered_caution_kinds: Optional[Set[str]] = None,
     target_url: Optional[str] = None,
+    *,
+    in_recipe: bool = False,
 ) -> PolicyDecision:
     """Decide whether to allow, ask user confirmation, or block a classified action."""
     if is_denied_url(target_url, policy) or is_denied_url(url, policy):
@@ -198,16 +200,18 @@ def evaluate_policy(
     if risk.level == RiskLevel.CAUTION:
         if mode == "strict":
             return PolicyDecision(decision="ask", reason=risk.reason)
-        # normal mode: skip CAUTION for trusted_domains or previously allowed kinds
-        if domain_matches(url, policy.trusted_domains):
-            return PolicyDecision(
-                decision="allow",
-                reason=f"Allowed CAUTION ({risk.kind}) on trusted domain '{extract_host(url)}'.",
-            )
         if remembered_caution_kinds is not None and risk.kind in remembered_caution_kinds:
             return PolicyDecision(
                 decision="allow",
                 reason=f"Remembered CAUTION approval for '{risk.kind}' in this run.",
+            )
+        # In recipes, creating/editing content on a trusted domain is CAUTION (ask once per run)
+        if not (in_recipe and risk.kind in ("create_edit", "form_submit", "settings")) and domain_matches(
+            url, policy.trusted_domains
+        ):
+            return PolicyDecision(
+                decision="allow",
+                reason=f"Allowed CAUTION ({risk.kind}) on trusted domain '{extract_host(url)}'.",
             )
         return PolicyDecision(decision="ask", reason=risk.reason)
 

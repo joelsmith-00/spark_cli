@@ -122,12 +122,15 @@ def classify(
     snapshot: Optional[Snapshot] = None,
     task: str = "",
     url: Optional[str] = None,
+    *,
+    in_recipe: bool = False,
 ) -> Risk:
     """Classify a SparkAction into SAFE, CAUTION, DANGEROUS, or BLOCKED with a short reason."""
     rules = load_rules()
     blocked_schemes: list[str] = list(rules.get("blocked_schemes", []))
     blocked_exts: list[str] = list(rules.get("blocked_extensions", []))
     blocked_kws: list[str] = list(rules.get("blocked_keywords", []))
+    recipe_blocked_kws: list[str] = list(rules.get("recipe_blocked_keywords", []))
     dangerous_kws: list[str] = list(rules.get("dangerous_keywords", []))
     caution_kws: list[str] = list(rules.get("caution_keywords", []))
 
@@ -273,7 +276,7 @@ def classify(
         if action.key.strip().lower() == "enter" and snapshot is not None and snapshot.focus_id is not None:
             focused = snapshot.get_element(snapshot.focus_id)
             if focused is not None:
-                return classify(ClickAction(id=focused.id), snapshot=snapshot, task=task, url=page_url)
+                return classify(ClickAction(id=focused.id), snapshot=snapshot, task=task, url=page_url, in_recipe=in_recipe)
         return Risk(
             level=RiskLevel.SAFE,
             kind="press_key",
@@ -307,6 +310,16 @@ def classify(
                 reason=f'Installing browser extension via "{el_label}" is blocked.',
                 element_label=el_label,
             )
+        if in_recipe:
+            rec_blk = _keyword_match(f"{el_label} {el_href} {task}", recipe_blocked_kws)
+            if rec_blk:
+                return Risk(
+                    level=RiskLevel.BLOCKED,
+                    kind="blocked_recipe_sharing",
+                    reason=f'Recipes never allow sharing/collaborator/invite changes (matched "{rec_blk}").',
+                    element_label=el_label,
+                )
+
         blk_kw = _keyword_match(f"{el_label} {task}", blocked_kws)
         if blk_kw:
             return Risk(

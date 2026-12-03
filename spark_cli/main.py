@@ -308,6 +308,13 @@ access_app = typer.Typer(
 )
 app.add_typer(access_app, name="access")
 
+recipe_app = typer.Typer(
+    name="recipe",
+    help="Run and validate deterministic Spark automation recipes.",
+    add_completion=False,
+)
+app.add_typer(recipe_app, name="recipe")
+
 SITE_LOGIN_URLS: dict[str, str] = {
     "google": "https://accounts.google.com",
     "github": "https://github.com/login",
@@ -398,6 +405,17 @@ def run_task(
         "--no-dashboard",
         help="Disable the Rich Live dashboard and print line-by-line steps.",
     ),
+    no_recipe: bool = typer.Option(
+        False,
+        "--no-recipe",
+        help="Bypass automatic recipe matching and run the generic agent loop.",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Auto-approve matched recipe inputs without prompting.",
+    ),
 ) -> None:
     """Execute an autonomous browser task (Default Command)."""
     cfg = load_config()
@@ -421,6 +439,45 @@ def run_task(
             "profile": profile or cfg.profile,
         }
     )
+
+    if not no_recipe and not dry_run:
+        try:
+            from spark_cli.recipes.registry import match_recipe
+
+            _, kw_score = match_recipe(task, config=run_cfg, provider=None)
+            if kw_score >= 0.08:
+                from spark_cli.providers.factory import get_provider
+                from spark_cli.recipes.runner import try_route_and_run_recipe
+
+                provider_inst = get_provider(run_cfg)
+                recipe_result = _run_async(
+                    try_route_and_run_recipe(
+                        task=task,
+                        url=url,
+                        provider=provider_inst,
+                        config=run_cfg,
+                        console=console,
+                        headless=headless,
+                        yolo=yolo,
+                        yes=yes,
+                        profile=profile,
+                        out_dir=out,
+                        no_dashboard=no_dashboard,
+                    )
+                )
+                if recipe_result is not None:
+                    if not recipe_result.success:
+                        raise typer.Exit(code=1)
+                    return
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Aborted by user.[/yellow]")
+            raise typer.Exit(code=130)
+        except typer.Exit:
+            raise
+        except Exception as exc:
+            console.print(
+                f"[yellow]Recipe routing unavailable ({exc}); falling back to generic agent loop.[/yellow]"
+            )
 
     try:
         result = _run_async(
@@ -2396,6 +2453,232 @@ def stop_cmd(
     else:
         stop_file = write_stop_file()
         console.print(f"[{YELLOW}]⏹ Created kill switch at {stop_file}. Running Spark agents will halt at the next step.[/]")
+
+
+def _parse_recipe_run_inputs(
+    arg_pairs: Optional[list[str]],
+    input_file: Optional[Path],
+) -> dict[str, object]:
+    """Load recipe inputs from ``--file`` (JSON/YAML) and ``--arg key=value`` options."""
+    import json
+    import yaml
+
+    inputs: dict[str, object] = {}
+    if input_file is not None:
+        if not input_file.exists():
+            raise typer.BadParameter(f"Input file not found: {input_file}")
+        raw_text = input_file.read_text(encoding="utf-8")
+        loaded = (
+            json.loads(raw_text)
+            if input_file.suffix.lower() == ".json"
+            else yaml.safe_load(raw_text)
+        )
+        if not isinstance(loaded, dict):
+            raise typer.BadParameter(
+                f"Input file {input_file} must contain a mapping/object at top level."
+            )
+        inputs.update({str(k): v for k, v in loaded.items()})
+
+    for item in arg_pairs or []:
+        if "=" not in item:
+            raise typer.BadParameter(
+                f"Invalid --arg {item!r}; expected key=value format."
+            )
+        key, val = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise typer.BadParameter(f"Empty key in --arg {item!r}.")
+        inputs[key] = val
+    return inputs
+
+
+@app.command(name="recipes")
+def list_recipes_cmd() -> None:
+    """List available built-in and user-defined recipes."""
+    from spark_cli.recipes.registry import list_all_recipes
+
+    print_banner()
+    recipes = list_all_recipes()
+    if not recipes:
+        console.print("[dim]No recipes registered.[/dim]")
+        return
+
+    table = Table(
+        title="Spark Recipes",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Name", style=f"bold {CYAN}")
+    table.add_column("Description", style="white")
+    table.add_column("Inputs", style=CYAN)
+    table.add_column("Source", style=YELLOW)
+
+    for rec in recipes:
+        inputs_desc = (
+            ", ".join(
+                f"{inp.name}{'*' if inp.required and inp.default is None else ''}"
+                for inp in rec.inputs
+            )
+            or "-"
+        )
+        src_badge = f"[{GREEN}]builtin[/]" if rec.source == "builtin" else f"[{YELLOW}]user[/]"
+        table.add_row(rec.name, rec.description, inputs_desc, src_badge)
+
+    console.print(table)
+    console.print(
+        "[dim]Run a recipe directly with: spark recipe run <name> --arg key=value[/dim]"
+    )
+
+
+@recipe_app.command(name="run")
+def recipe_run_cmd(
+    name: str = typer.Argument(..., help="Registered recipe name to execute."),
+    arg: Optional[list[str]] = typer.Option(
+        None,
+        "--arg",
+        help="Recipe input as key=value (can be specified multiple times).",
+    ),
+    file: Optional[Path] = typer.Option(
+        None,
+        "--file",
+        help="Path to a YAML or JSON file with recipe inputs.",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Run without interactive confirmation prompt.",
+    ),
+    headless: Optional[bool] = typer.Option(
+        None,
+        "--headless/--show",
+        help="Run browser in headless or visible window mode.",
+    ),
+    no_dashboard: bool = typer.Option(
+        False,
+        "--no-dashboard",
+        help="Disable the Rich Live dashboard and print line-by-line steps.",
+    ),
+    yolo: bool = typer.Option(
+        False,
+        "--yolo",
+        help="Auto-approve non-dangerous safety prompts.",
+    ),
+) -> None:
+    """Execute a recipe by name with deterministic steps."""
+    from spark_cli.providers.factory import get_provider
+    from spark_cli.recipes.registry import get_recipe_by_name
+    from spark_cli.recipes.runner import confirm_recipe_inputs, run_recipe
+
+    print_banner()
+    recipe = get_recipe_by_name(name)
+    if recipe is None:
+        console.print(f"[bold red]✘ Recipe not found:[/bold red] {name}")
+        raise typer.Exit(code=1)
+
+    try:
+        raw_inputs = _parse_recipe_run_inputs(arg, file)
+        resolved = recipe.resolve_inputs(raw_inputs)
+    except Exception as exc:
+        console.print(f"[bold red]✘ Invalid recipe inputs:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    approved, final_inputs = confirm_recipe_inputs(
+        recipe,
+        resolved,
+        console,
+        yes=yes,
+    )
+    if not approved:
+        console.print(f"[{YELLOW}]Recipe run cancelled.[/]")
+        raise typer.Exit(code=0)
+
+    cfg = load_config()
+    provider = get_provider(cfg)
+
+    try:
+        result = _run_async(
+            run_recipe(
+                recipe,
+                final_inputs,
+                provider=provider,
+                config=cfg,
+                ui=console,
+                headless=headless,
+                yolo=yolo,
+                no_dashboard=no_dashboard,
+            )
+        )
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Aborted by user.[/yellow]")
+        raise typer.Exit(code=130)
+    except Exception as exc:
+        console.print(f"[bold red]✘ Recipe error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    if not result.success:
+        raise typer.Exit(code=1)
+
+
+@recipe_app.command(name="validate")
+def recipe_validate_cmd(
+    yaml_file: Path = typer.Argument(..., help="Path to a YAML recipe file to validate."),
+) -> None:
+    """Validate a YAML recipe definition against the Spark schema."""
+    from spark_cli.recipes.loader import validate_yaml_recipe_file
+
+    print_banner()
+    try:
+        spec = validate_yaml_recipe_file(yaml_file)
+    except Exception as exc:
+        console.print(f"[bold red]✘ Invalid recipe YAML:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[{GREEN}]✔ Valid recipe YAML:[/] [bold {CYAN}]{spec.name}[/] "
+        f"({len(spec.steps)} step(s), {len(spec.inputs)} input(s))"
+    )
+
+
+@app.command(name="outputs")
+def list_outputs_cmd() -> None:
+    """List saved output files generated by Spark recipes in ~/.spark/outputs."""
+    from datetime import datetime
+    from spark_cli.config import ensure_spark_home, get_outputs_dir
+
+    print_banner()
+    ensure_spark_home()
+    out_root = get_outputs_dir()
+    files = sorted(
+        (p for p in out_root.rglob("*") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not files:
+        console.print(f"[dim]No saved outputs yet in {out_root}.[/dim]")
+        return
+
+    table = Table(
+        title=f"Saved Recipe Outputs ({out_root})",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("File", style=f"bold {CYAN}")
+    table.add_column("Size", justify="right", style="white", width=10)
+    table.add_column("Modified", style="dim", width=19)
+
+    for path in files:
+        st = path.stat()
+        rel = str(path.relative_to(out_root))
+        mtime = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        size_str = f"{st.st_size} B" if st.st_size < 1024 else f"{st.st_size / 1024:.1f} KB"
+        table.add_row(rel, size_str, mtime)
+
+    console.print(table)
 
 
 if __name__ == "__main__":

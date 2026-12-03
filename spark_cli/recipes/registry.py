@@ -1,0 +1,235 @@
+"""Recipe registry, RAG indexing, semantic/keyword routing, and input extraction."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from typing import Any, Optional
+
+from spark_cli.agent.actions import _parse_dict_tolerantly, _strip_markdown_fences
+from spark_cli.config import SparkConfig, load_config
+from spark_cli.providers.base import BaseProvider
+from spark_cli.rag.retriever import retrieve
+from spark_cli.rag.store import RAGStore
+from spark_cli.recipes.base import Recipe
+from spark_cli.recipes.loader import discover_user_recipes
+from spark_cli.recipes.page_summarizer import PageSummarizerRecipe
+
+_URL_IN_TASK_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+
+
+def get_builtin_recipes() -> list[Recipe]:
+    """Return built-in Stage 7A recipes."""
+    return [PageSummarizerRecipe()]
+
+
+def list_all_recipes() -> list[Recipe]:
+    """Return built-in recipes plus valid user YAML recipes (~/.spark/recipes)."""
+    builtin = get_builtin_recipes()
+    user = discover_user_recipes()
+    seen = {r.name for r in builtin}
+    combined = list(builtin)
+    for ur in user:
+        if ur.name not in seen:
+            combined.append(ur)
+            seen.add(ur.name)
+    return combined
+
+
+def get_recipe_by_name(name: str) -> Optional[Recipe]:
+    """Lookup a built-in or user YAML recipe by name (case-insensitive)."""
+    target = (name or "").strip().lower()
+    for r in list_all_recipes():
+        if r.name.lower() == target:
+            return r
+    return None
+
+
+def index_recipes_in_rag(
+    recipes: Optional[list[Recipe]] = None,
+    *,
+    config: Optional[SparkConfig] = None,
+    provider: Optional[BaseProvider] = None,
+    store: Optional[RAGStore] = None,
+) -> int:
+    """Index each recipe's description and keywords into Stage 2's ``recipes`` collection."""
+    items = recipes if recipes is not None else list_all_recipes()
+    if not items:
+        return 0
+    try:
+        from spark_cli.providers.factory import get_provider
+
+        cfg = config or load_config()
+        emb_provider = provider or get_provider(config=cfg, warn_on_fallback=False)
+        rag_store = store or RAGStore()
+        ids = [f"recipe_{r.name}" for r in items]
+        docs = [
+            f"{r.name}: {r.description} Keywords: {', '.join(r.keywords)}"
+            for r in items
+        ]
+        vecs = emb_provider.embed(docs)
+        if not vecs:
+            return 0
+        metas = [
+            {"recipe": r.name, "source": f"recipe:{r.source}"}
+            for r in items
+        ]
+        rag_store.add_chunks("recipes", ids=ids, documents=docs, embeddings=vecs, metadatas=metas)
+        return len(ids)
+    except Exception:
+        return 0
+
+
+def _keyword_match_score(task: str, recipe: Recipe) -> float:
+    """Compute a deterministic [0.0, 1.0] keyword & phrase match score."""
+    task_low = (task or "").strip().lower()
+    if not task_low:
+        return 0.0
+
+    best = 0.0
+    name_low = recipe.name.lower().replace("-", " ")
+    if recipe.name.lower() in task_low or name_low in task_low:
+        best = max(best, 0.9)
+
+    for kw in recipe.keywords:
+        kw_low = kw.strip().lower()
+        if not kw_low:
+            continue
+        if re.search(r"\b" + re.escape(kw_low) + r"\b", task_low):
+            weight = 0.72 if " " in kw_low else 0.55
+            best = max(best, weight)
+
+    # Token overlap over keywords + description terms
+    task_tokens = set(re.findall(r"[a-z0-9]{3,}", task_low))
+    kw_tokens = set()
+    for kw in recipe.keywords:
+        kw_tokens.update(re.findall(r"[a-z0-9]{3,}", kw.lower()))
+    if kw_tokens and task_tokens:
+        overlap = len(task_tokens & kw_tokens) / max(1, min(len(task_tokens), len(kw_tokens)))
+        best = max(best, min(0.8, overlap * 0.65))
+
+    # URL presence slightly reinforces recipes expecting a URL when keyword already matched
+    if best >= 0.4 and any(inp.name == "url" for inp in recipe.inputs) and _URL_IN_TASK_RE.search(task_low):
+        best = min(1.0, best + 0.15)
+    return round(best, 4)
+
+
+def match_recipe(
+    task: str,
+    *,
+    config: Optional[SparkConfig] = None,
+    provider: Optional[BaseProvider] = None,
+    store: Optional[RAGStore] = None,
+) -> tuple[Optional[Recipe], float]:
+    """Match a natural language task to the best registered recipe using keywords + RAG."""
+    cfg = config or load_config()
+    recipes = list_all_recipes()
+    if not recipes:
+        return None, 0.0
+
+    rag_scores: dict[str, float] = {}
+    if provider is not None:
+        try:
+            index_recipes_in_rag(recipes, config=cfg, provider=provider, store=store)
+            hits = retrieve(
+                task,
+                collections="recipes",
+                k=3,
+                store=store or RAGStore(),
+                provider=provider,
+            )
+            for h in hits:
+                rname = str(h.get("metadata", {}).get("recipe", ""))
+                if rname:
+                    rag_scores[rname] = max(rag_scores.get(rname, 0.0), float(h.get("score", 0.0)))
+        except Exception:
+            pass
+
+    best_recipe: Optional[Recipe] = None
+    best_score = 0.0
+
+    for recipe in recipes:
+        kw_score = _keyword_match_score(task, recipe)
+        rag_sim = rag_scores.get(recipe.name, 0.0)
+        # Combine keyword signal cleanly with RAG similarity (RAG alone cannot override unrelated keywords below threshold)
+        score = kw_score if rag_sim <= 0 else round(max(kw_score, 0.7 * kw_score + 0.3 * rag_sim), 4)
+        if score > best_score:
+            best_score = score
+            best_recipe = recipe
+
+    if best_recipe is not None and best_score >= cfg.recipe_match_threshold:
+        return best_recipe, best_score
+    return None, best_score
+
+
+def build_input_extraction_schema(recipe: Recipe) -> dict[str, Any]:
+    """Build strict JSON schema for extracting a recipe's inputs from natural language."""
+    props: dict[str, Any] = {}
+    req: list[str] = []
+    for inp in recipe.inputs:
+        req.append(inp.name)
+        if inp.type == "bool":
+            props[inp.name] = {"type": ["boolean", "null"]}
+        elif inp.type == "int":
+            props[inp.name] = {"type": ["integer", "null"]}
+        else:
+            props[inp.name] = {"type": ["string", "null"]}
+    return {
+        "type": "object",
+        "properties": props,
+        "required": req,
+        "additionalProperties": False,
+    }
+
+
+async def extract_recipe_inputs(
+    recipe: Recipe,
+    task: str,
+    url: Optional[str],
+    provider: BaseProvider,
+) -> dict[str, Any]:
+    """Extract typed inputs for ``recipe`` from task + URL with ONE forced-JSON LLM call."""
+    if not recipe.inputs:
+        return {}
+
+    schema = build_input_extraction_schema(recipe)
+    inputs_desc = "\n".join(
+        f"- {inp.name} ({inp.type}, default={inp.default!r}): {inp.description}"
+        for inp in recipe.inputs
+    )
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Extract the recipe input values from the task text. "
+                "Return strict JSON matching the schema; use null when not specified."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Recipe: {recipe.name}\nInputs:\n{inputs_desc}\n\nTask: {task}\nExplicit URL: {url or 'none'}",
+        },
+    ]
+
+    extracted: dict[str, Any] = {}
+    try:
+        raw = await asyncio.to_thread(provider.chat_json, messages, schema, 0.0)
+        cleaned = _strip_markdown_fences(raw or "")
+        start, end = cleaned.find("{"), cleaned.rfind("}")
+        if start != -1 and end > start:
+            parsed = _parse_dict_tolerantly(cleaned[start : end + 1])
+            if isinstance(parsed, dict):
+                extracted = parsed
+    except Exception:
+        extracted = {}
+
+    # Deterministic fallback for URL input if explicit URL was passed or inline in task text
+    if url and "url" in {i.name for i in recipe.inputs} and not extracted.get("url"):
+        extracted["url"] = url
+    elif "url" in {i.name for i in recipe.inputs} and not extracted.get("url"):
+        m = _URL_IN_TASK_RE.search(task or "")
+        if m:
+            extracted["url"] = m.group(0).rstrip(".,;)")
+
+    return recipe.resolve_inputs(extracted)

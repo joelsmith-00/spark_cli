@@ -25,6 +25,19 @@ blocked_keywords:
   - "add to chrome"
   - "install add-on"
 
+recipe_blocked_keywords:
+  - "change sharing"
+  - "sharing permissions"
+  - "share settings"
+  - "add collaborators"
+  - "add collaborator"
+  - "send invites"
+  - "send invite"
+  - "invite people"
+  - "invite collaborators"
+  - "anyone with the link"
+  - "make public"
+
 secret_input_keywords:
   - "password"
   - "passwd"
