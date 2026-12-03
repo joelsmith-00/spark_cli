@@ -1,6 +1,8 @@
 """Deterministic Recipe Engine for Spark CLI (Stage 7A)."""
 
+from spark_cli.recipes.attendance_form import AttendanceFormRecipe
 from spark_cli.recipes.base import Recipe, RecipeInput, RecipeResult
+from spark_cli.recipes.data_scraper import DataScraperRecipe
 from spark_cli.recipes.forms.google_form import GoogleFormRecipe, resume_google_form_run
 from spark_cli.recipes.loader import (
     YamlInputSpec,
@@ -27,6 +29,7 @@ from spark_cli.recipes.progress import (
     load_progress,
     save_progress,
 )
+from spark_cli.recipes.quiz_from_pdf import QuizFromPdfRecipe
 from spark_cli.recipes.registry import (
     extract_recipe_inputs,
     get_builtin_recipes,
@@ -43,8 +46,11 @@ from spark_cli.recipes.runner import (
 from spark_cli.recipes.steps import Step, StepResult, execute_recipe_steps, run_step
 
 __all__ = [
+    "AttendanceFormRecipe",
+    "DataScraperRecipe",
     "GoogleFormRecipe",
     "PageSummarizerRecipe",
+    "QuizFromPdfRecipe",
     "Recipe",
     "RecipeInput",
     "RecipeProgress",

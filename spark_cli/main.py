@@ -2467,17 +2467,18 @@ def _parse_recipe_run_inputs(
     if input_file is not None:
         if not input_file.exists():
             raise typer.BadParameter(f"Input file not found: {input_file}")
-        raw_text = input_file.read_text(encoding="utf-8")
-        loaded = (
-            json.loads(raw_text)
-            if input_file.suffix.lower() == ".json"
-            else yaml.safe_load(raw_text)
-        )
-        if not isinstance(loaded, dict):
-            raise typer.BadParameter(
-                f"Input file {input_file} must contain a mapping/object at top level."
-            )
-        inputs.update({str(k): v for k, v in loaded.items()})
+        ext = input_file.suffix.lower()
+        if ext in (".json", ".yaml", ".yml"):
+            raw_text = input_file.read_text(encoding="utf-8")
+            loaded = json.loads(raw_text) if ext == ".json" else yaml.safe_load(raw_text)
+            if not isinstance(loaded, dict):
+                raise typer.BadParameter(
+                    f"Input file {input_file} must contain a mapping/object at top level."
+                )
+            inputs.update({str(k): v for k, v in loaded.items()})
+        else:
+            # Document argument (e.g. `--file notes.pdf` for quiz-from-pdf)
+            inputs["file"] = str(input_file)
 
     for item in arg_pairs or []:
         if "=" not in item:

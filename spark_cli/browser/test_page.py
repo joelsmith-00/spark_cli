@@ -596,6 +596,36 @@ def _render_mock_forms_view_html(server: ThreadingHTTPServer) -> str:
 """
 
 
+SCRAPE_TABLE_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><title>Course Catalog Table</title></head>
+<body>
+  <h1>CS Department Courses</h1>
+  <table id="courses">
+    <thead>
+      <tr><th>Code</th><th>Course</th><th>Credits</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>CS101</td><td>Intro to Python</td><td>4</td></tr>
+      <tr><td>CS202</td><td>Data Structures</td><td>4</td></tr>
+      <tr><td>CS305</td><td>Operating Systems</td><td>3</td></tr>
+    </tbody>
+  </table>
+</body></html>
+"""
+
+SCRAPE_LIST_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><title>Workshop Schedule List</title></head>
+<body>
+  <h1>Workshops</h1>
+  <ul role="list">
+    <li role="listitem"><span data-field="name">Git Essentials</span> - <span data-field="room">Lab A</span></li>
+    <li role="listitem"><span data-field="name">SQLite Deep Dive</span> - <span data-field="room">Lab B</span></li>
+    <li role="listitem"><span data-field="name">FastAPI Intro</span> - <span data-field="room">Lab C</span></li>
+  </ul>
+</body></html>
+"""
+
+
 class _TestRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler serving local browser test routes."""
 
@@ -634,6 +664,10 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self._send_html(_render_mock_forms_editor_html(self.server))  # type: ignore[arg-type]
         elif self.path.startswith("/forms/d/e/mock-view-123/viewform"):
             self._send_html(_render_mock_forms_view_html(self.server))  # type: ignore[arg-type]
+        elif self.path == "/scrape-table":
+            self._send_html(SCRAPE_TABLE_HTML)
+        elif self.path == "/scrape-list":
+            self._send_html(SCRAPE_LIST_HTML)
         elif self.path == "/download":
             payload = b"Spark Stage 3 download test payload\n"
             self.send_response(200)
