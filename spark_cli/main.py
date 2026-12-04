@@ -3600,5 +3600,137 @@ def apps_open_path_cmd(
         raise typer.Exit(code=1)
 
 
+# ============================================================================
+# Stage 8A Commands: Persistent Chat Mode
+# ============================================================================
+
+
+@app.command(name="chat")
+def chat_cmd(
+    url: Optional[str] = typer.Argument(
+        None,
+        help="Optional initial URL to open in the persistent chat browser session.",
+    ),
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        help="Browser profile name override.",
+    ),
+    headless: Optional[bool] = typer.Option(
+        None,
+        "--headless/--show",
+        help="Run browser in headless or visible window mode.",
+    ),
+    resume: Optional[str] = typer.Option(
+        None,
+        "--resume",
+        help="Resume a previously saved chat session by chat ID.",
+    ),
+    max_steps: int = typer.Option(
+        15,
+        "--max-steps",
+        help="Maximum steps per chat turn (default 15).",
+    ),
+    yolo: bool = typer.Option(
+        False,
+        "--yolo",
+        help="Auto-approve CAUTION actions during chat turns.",
+    ),
+    provider: Optional[str] = typer.Option(
+        None,
+        "--provider",
+        help="LLM provider override.",
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        help="Model identifier override.",
+    ),
+    no_dashboard: bool = typer.Option(
+        True,
+        "--no-dashboard/--dashboard",
+        help="Disable Rich Live dashboard during chat turns (default on).",
+    ),
+    no_recipe: bool = typer.Option(
+        False,
+        "--no-recipe",
+        help="Bypass automatic recipe matching in chat turns.",
+    ),
+) -> None:
+    """Open one persistent browser session for multi-turn follow-up instructions."""
+    from spark_cli.chat.manager import run_chat_session
+
+    print_banner()
+    cfg = load_config()
+    chat_cfg = cfg.model_copy(
+        update={
+            "provider": provider or cfg.provider,
+            "model": model or cfg.model,
+            "profile": profile or cfg.profile,
+        }
+    )
+    try:
+        _run_async(
+            run_chat_session(
+                url=url,
+                resume_id=resume,
+                profile=profile,
+                headless=headless,
+                max_steps=max_steps,
+                yolo=yolo,
+                no_dashboard=no_dashboard,
+                no_recipe=no_recipe,
+                config=chat_cfg,
+                console=console,
+            )
+        )
+    except FileNotFoundError as err:
+        console.print(f"[bold red]✘ Not Found:[/bold red] {err}")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Chat error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@app.command(name="chats")
+def chats_cmd(
+    limit: int = typer.Option(20, "--limit", help="Maximum saved chats to show."),
+) -> None:
+    """List saved multi-turn chat sessions (~/.spark/chats/)."""
+    from spark_cli.chat.store import list_chats
+
+    print_banner()
+    records = list_chats(limit=limit)
+    if not records:
+        console.print(f"[{YELLOW}]No saved chats yet. Start one with [cyan]spark chat[/cyan].[/]")
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Saved Chat Sessions (~/.spark/chats)[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Chat ID", style=f"bold {CYAN}", no_wrap=True)
+    table.add_column("Updated")
+    table.add_column("Profile")
+    table.add_column("Turns", justify="right")
+    table.add_column("Last URL", style=CYAN)
+    table.add_column("Last Message")
+
+    for rec in records:
+        table.add_row(
+            str(rec["chat_id"]),
+            str(rec.get("updated_at", "")),
+            str(rec.get("profile", "default")),
+            str(rec.get("turns", 0)),
+            str(rec.get("last_url", ""))[:40],
+            str(rec.get("last_message", ""))[:45],
+        )
+    console.print(table)
+    console.print("[dim]Resume a session with: spark chat --resume <chat_id>[/dim]")
+
+
 if __name__ == "__main__":
     app()

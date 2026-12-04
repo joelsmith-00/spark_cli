@@ -289,6 +289,7 @@ async def try_route_and_run_recipe(
     task: str,
     url: Optional[str],
     *,
+    session: Optional[BrowserSession] = None,
     provider: BaseProvider,
     config: SparkConfig,
     console: Console,
@@ -334,6 +335,7 @@ async def try_route_and_run_recipe(
     return await run_recipe(
         recipe,
         final_inputs,
+        session=session,
         provider=provider,
         config=config,
         ui=console,

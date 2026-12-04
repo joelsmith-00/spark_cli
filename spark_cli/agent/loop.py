@@ -243,6 +243,8 @@ async def run_task(
     out_dir: Optional[str] = None,
     fastpath: bool = True,
     no_dashboard: bool = False,
+    extra_hints: Optional[list[str]] = None,
+    skip_url_prompt: bool = False,
 ) -> RunResult:
     """Run the autonomous browser agent loop until finish, max_steps, or abort."""
     start_time = time.monotonic()
@@ -257,6 +259,8 @@ async def run_task(
 
     # 1. Retrieve RAG hints before planning/loop
     hints = get_hints_for_task(task, url=url, config=cfg)
+    if extra_hints:
+        hints = [*extra_hints, *hints]
 
     # 2. Generate numbered plan (1 LLM call, skipped for <12 words)
     plan = await create_plan(task, url=url, provider=active_provider, hints=hints)
@@ -360,6 +364,8 @@ async def run_task(
             if cur_page_url and cur_page_url != "about:blank":
                 final_url = cur_page_url
                 dashboard.set_url(final_url)
+        elif skip_url_prompt:
+            final_url = None
         else:
             dashboard.pause()
             out_console.print(
