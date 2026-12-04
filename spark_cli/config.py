@@ -96,6 +96,10 @@ class SparkConfig(BaseModel):
         default="~/.spark/screenshots",
         description="Directory where browser screenshots are saved.",
     )
+    auto_report: bool = Field(
+        default=False,
+        description="Automatically generate a self-contained HTML report after runs complete.",
+    )
 
     REQUIRED_SUBDIRECTORIES: ClassVar[tuple[str, ...]] = (
         "runs",
@@ -109,6 +113,8 @@ class SparkConfig(BaseModel):
         "trash",
         "recipes",
         "outputs",
+        "reports",
+        "chats",
     )
 
 

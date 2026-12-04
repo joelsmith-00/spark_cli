@@ -2069,16 +2069,49 @@ def playground_cmd(
 
 
 @runs_app.callback(invoke_without_command=True)
-def list_runs_cmd(ctx: Optional[typer.Context] = None) -> None:
-    """List recent agent runs from ~/.spark/runs/."""
+def list_runs_cmd(
+    ctx: Optional[typer.Context] = None,
+    success: Optional[bool] = typer.Option(
+        None,
+        "--success/--failed",
+        help="Filter runs by outcome (succeeded or failed).",
+    ),
+    since: Optional[str] = typer.Option(
+        None,
+        "--since",
+        help="Filter runs since relative duration (e.g. 24h, 7d) or ISO date (2026-12-01).",
+    ),
+    recipe: Optional[str] = typer.Option(
+        None,
+        "--recipe",
+        help="Filter runs by recipe name.",
+    ),
+    search: Optional[str] = typer.Option(
+        None,
+        "--search",
+        help="Case-insensitive search across run ID, task, URL, and result.",
+    ),
+    limit: int = typer.Option(
+        20,
+        "--limit",
+        help="Maximum runs to display.",
+    ),
+) -> None:
+    """List recent agent runs from ~/.spark/runs/ with optional filters."""
     if ctx is not None and ctx.invoked_subcommand is not None:
         return
 
     print_banner()
-    records = list_runs(limit=20)
+    records = list_runs(
+        limit=limit,
+        success=success,
+        since=since,
+        recipe=recipe,
+        search=search,
+    )
     if not records:
         console.print(
-            "[yellow]No agent runs recorded yet.[/yellow]\n"
+            "[yellow]No matching agent runs found.[/yellow]\n"
             'Run a task like [cyan]spark https://example.com "tell me what this page says"[/cyan].'
         )
         return
@@ -2091,7 +2124,7 @@ def list_runs_cmd(ctx: Optional[typer.Context] = None) -> None:
         padding=(0, 1),
         title_justify="center",
     )
-    table.add_column("Run ID", style=f"bold {CYAN}", min_width=22)
+    table.add_column("Run ID", style=f"bold {CYAN}", min_width=22, no_wrap=True)
     table.add_column("Date", style="dim", min_width=19)
     table.add_column("Task", min_width=26)
     table.add_column("Success", justify="center", min_width=9)
@@ -2188,6 +2221,28 @@ def show_run_cmd(
         )
 
     console.print(table)
+
+
+@runs_app.command(name="export")
+def export_run_cmd(
+    run_id: str = typer.Argument(..., help="Run ID to export."),
+    fmt: str = typer.Option("md", "--format", "-f", help="Export format: md or json."),
+    out: Optional[str] = typer.Option(None, "--out", help="Optional output file path."),
+) -> None:
+    """Export a saved run's steps and audit decisions as Markdown or JSON."""
+    from spark_cli.agent.runlog import export_run
+
+    try:
+        out_path = Path(out).expanduser() if out else None
+        rendered = export_run(run_id, fmt=fmt, out_path=out_path)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[bold red]✘ Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    if out_path is not None:
+        console.print(f"[{GREEN}]✔ Exported {fmt.lower()} run log to:[/] {out_path}")
+    else:
+        console.print(rendered, markup=False)
 
 
 # ============================================================================
@@ -3730,6 +3785,176 @@ def chats_cmd(
         )
     console.print(table)
     console.print("[dim]Resume a session with: spark chat --resume <chat_id>[/dim]")
+
+
+# ============================================================================
+# Stage 8B Commands: Batch Mode, Replay, and HTML Reports
+# ============================================================================
+
+
+@app.command(name="batch")
+def batch_cmd(
+    source_or_action: str = typer.Argument(
+        ...,
+        metavar="<FILE|resume>",
+        help="Path to tasks.txt/tasks.csv, or 'resume' followed by <queue_id>.",
+    ),
+    queue_id: Optional[str] = typer.Argument(
+        None,
+        help="Queue ID when using 'spark batch resume <queue_id>'.",
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip batch confirmation prompt."),
+    stop_on_error: bool = typer.Option(
+        False, "--stop-on-error", help="Halt batch immediately on first task failure."
+    ),
+    map_cols: Optional[list[str]] = typer.Option(
+        None, "--map", help="CSV column mapping (e.g. --map task=prompt,url=link)."
+    ),
+    recipe: Optional[str] = typer.Option(
+        None, "--recipe", help="Explicit recipe name to run per batch row."
+    ),
+    headless: Optional[bool] = typer.Option(
+        None, "--headless/--show", help="Run browser headless or visible."
+    ),
+    yolo: bool = typer.Option(False, "--yolo", help="Approve CAUTION actions automatically."),
+    max_steps: Optional[int] = typer.Option(None, "--max-steps", help="Max steps per task."),
+    no_dashboard: bool = typer.Option(False, "--no-dashboard", help="Disable live dashboard."),
+    no_recipe: bool = typer.Option(False, "--no-recipe", help="Disable recipe auto-routing."),
+) -> None:
+    """Run a batch of tasks from .txt/.csv or resume a paused batch queue."""
+    from spark_cli.batch.runner import parse_col_map, resume_batch_queue, run_batch
+
+    print_banner()
+    cfg = load_config()
+    try:
+        if source_or_action == "resume":
+            if not queue_id:
+                console.print("[bold red]✘ Usage:[/bold red] spark batch resume <queue_id>")
+                raise typer.Exit(code=1)
+            q = _run_async(
+                resume_batch_queue(
+                    queue_id,
+                    headless=headless,
+                    no_dashboard=no_dashboard,
+                    yolo=yolo,
+                    ui=console,
+                    config=cfg,
+                )
+            )
+            if q.status != "completed":
+                raise typer.Exit(code=1)
+            return
+
+        col_map = parse_col_map(map_cols)
+        q = _run_async(
+            run_batch(
+                Path(source_or_action),
+                yes=yes,
+                stop_on_error=stop_on_error,
+                col_map=col_map,
+                recipe_name=recipe,
+                headless=headless,
+                yolo=yolo,
+                max_steps=max_steps,
+                no_dashboard=no_dashboard,
+                no_recipe=no_recipe,
+                config=cfg,
+                console=console,
+            )
+        )
+        if q.status == "cancelled":
+            return
+        if q.status != "completed":
+            raise typer.Exit(code=1)
+    except PermissionError as err:
+        _handle_files_permission_error(err, source_or_action)
+        raise typer.Exit(code=1)
+    except (FileNotFoundError, ValueError) as err:
+        console.print(f"[bold red]✘ Batch error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@app.command(name="replay")
+def replay_cmd(
+    run_id: str = typer.Argument(..., help="Run ID to replay."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview replay steps without launching browser."),
+    headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Headless or visible browser."),
+    yolo: bool = typer.Option(False, "--yolo", help="Auto-approve CAUTION actions."),
+) -> None:
+    """Replay safe non-secret actions from a recorded run (never replays secrets)."""
+    from spark_cli.agent.runlog import replay_run
+
+    print_banner()
+    try:
+        summary = _run_async(
+            replay_run(
+                run_id,
+                dry_run=dry_run,
+                headless=headless,
+                yolo=yolo,
+                console=console,
+            )
+        )
+    except FileNotFoundError as err:
+        console.print(f"[bold red]✘ Not Found:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    if dry_run:
+        table = Table(
+            title=f"[bold {YELLOW}]⚡ Dry-Run Replay Plan ({run_id})[/]",
+            box=box.ROUNDED,
+            border_style=PURPLE,
+            header_style=f"bold {YELLOW}",
+        )
+        table.add_column("Step", justify="right", style=CYAN, width=6)
+        table.add_column("Action")
+        table.add_column("Risk", width=11)
+        table.add_column("Status")
+        for st in summary["steps"]:
+            act = st["action"]
+            act_txt = f"{act.get('action')} " + (str(act.get("url") or act.get("id") or ""))
+            status_txt = f"[{YELLOW}]SKIP: {st['skip_reason']}[/]" if st.get("skip_reason") else f"[{GREEN}]REPLAY[/]"
+            table.add_row(str(st["step"]), act_txt.strip(), st["risk"]["level"], status_txt)
+        console.print(table)
+    else:
+        console.print(
+            f"[{CYAN}]Replay finished:[/] executed={summary['executed']} skipped={summary['skipped']} failed={summary['failed']}"
+        )
+        if summary["failed"] > 0:
+            raise typer.Exit(code=1)
+
+
+@app.command(name="report")
+def report_cmd(
+    run_id: Optional[str] = typer.Argument(None, help="Run ID to generate an HTML report for."),
+    batch: Optional[str] = typer.Option(None, "--batch", help="Generate HTML batch report for a queue ID."),
+    open_browser: bool = typer.Option(False, "--open", help="Open the generated HTML report in default browser."),
+    out: Optional[str] = typer.Option(None, "--out", help="Custom output HTML file path."),
+) -> None:
+    """Generate a self-contained single-file HTML report for a run or batch queue."""
+    from spark_cli.reports.html import generate_batch_report, generate_run_report
+
+    print_banner()
+    if not run_id and not batch:
+        console.print("[bold red]✘ Usage:[/bold red] spark report <run_id> OR spark report --batch <queue_id>")
+        raise typer.Exit(code=1)
+
+    try:
+        out_path = Path(out).expanduser() if out else None
+        if batch:
+            report_path = generate_batch_report(batch, out_path=out_path)
+        else:
+            assert run_id is not None
+            report_path = generate_run_report(run_id, out_path=out_path)
+    except FileNotFoundError as err:
+        console.print(f"[bold red]✘ Not Found:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    console.print(f"[{GREEN}]✔ HTML report saved:[/] {report_path}")
+    if open_browser:
+        import webbrowser
+
+        webbrowser.open(report_path.resolve().as_uri())
 
 
 if __name__ == "__main__":

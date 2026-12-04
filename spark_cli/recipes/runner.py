@@ -270,6 +270,14 @@ async def run_recipe(
         except Exception:
             pass
 
+    if cfg.auto_report and result.run_id:
+        try:
+            from spark_cli.reports.html import generate_run_report
+
+            generate_run_report(result.run_id)
+        except Exception:
+            pass
+
     out_console.print(
         dashboard.render_final_panel(
             success=result.success,

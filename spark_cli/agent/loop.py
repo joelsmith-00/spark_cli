@@ -1205,6 +1205,14 @@ async def run_task(
             config=cfg,
         )
 
+    if cfg.auto_report and logger.run_id:
+        try:
+            from spark_cli.reports.html import generate_run_report
+
+            generate_run_report(logger.run_id)
+        except Exception:
+            pass
+
     result_obj = RunResult(
         success=final_success,
         result_text=final_text,
