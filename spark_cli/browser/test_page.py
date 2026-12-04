@@ -588,6 +588,10 @@ def _render_mock_studio_html(server: ThreadingHTTPServer, mode: str = "normal") 
 <body>
   <header>
     <h1>Channel dashboard</h1>
+    <nav>
+      <a role="menuitem" href="/studio?hl=en">Dashboard</a>
+      <a role="menuitem" href="/studio/content?hl=en">Content</a>
+    </nav>
     <button type="button" id="create-btn" aria-label="Create" onclick="toggleCreateMenu()">Create</button>
     <div id="create-menu" role="menu" hidden>
       <button type="button" role="menuitem" onclick="openUploadDialog()">Upload videos</button>
@@ -622,7 +626,8 @@ def _render_mock_studio_html(server: ThreadingHTTPServer, mode: str = "normal") 
       <label><input type="radio" name="PRIVATE" value="private" role="radio" aria-label="Private" /> Private</label>
       <label><input type="radio" name="UNLISTED" value="unlisted" role="radio" aria-label="Unlisted" /> Unlisted</label>
       <label><input type="radio" name="PUBLIC" value="public" role="radio" aria-label="Public" /> Public</label>
-      <div>Video link: <a id="yt-share-link" href="https://youtu.be/mockVid001">https://youtu.be/mockVid001</a></div>
+      <div id="yt-shadow-link-host"></div>
+      <div>Video link: <a id="yt-share-link" href="https://youtu.be/mockVid001" hidden>https://youtu.be/mockVid001</a></div>
     </div>
 
     <footer>
@@ -687,10 +692,15 @@ def _render_mock_studio_html(server: ThreadingHTTPServer, mode: str = "normal") 
       const url = 'https://youtu.be/' + vidId;
       document.getElementById('yt-share-link').href = url;
       document.getElementById('yt-share-link').textContent = url;
+      const host = document.getElementById('yt-shadow-link-host');
+      if (host) {{
+        const sr = host.shadowRoot || host.attachShadow({{ mode: 'open' }});
+        sr.innerHTML = `<a href="${{url}}">${{url}}</a>`;
+      }}
       await fetch('/studio/api/upload', {{
         method: 'POST',
         headers: {{'Content-Type': 'application/json'}},
-        body: JSON.stringify({{ title, description: desc, visibility, made_for_kids, url }})
+        body: JSON.stringify({{ title, description: desc, visibility, made_for_kids, url, video_id: vidId }})
       }});
       document.getElementById('close-dlg-btn').hidden = false;
     }}
@@ -701,16 +711,16 @@ def _render_mock_studio_html(server: ThreadingHTTPServer, mode: str = "normal") 
 
 
 def _render_mock_studio_content_html(server: ThreadingHTTPServer) -> str:
-    """Render YouTube Studio Content list reflecting uploaded mock videos."""
+    """Render YouTube Studio Content list matching real /video/<id>/edit links and capitalized visibility."""
     videos = list(getattr(server, "_mock_studio_videos", []))
     rows = []
     for v in videos:
         title = html.escape(str(v.get("title") or ""))
-        vis = html.escape(str(v.get("visibility") or "private"))
-        url = html.escape(str(v.get("url") or ""))
+        vis = html.escape(str(v.get("visibility") or "private").capitalize())
+        vid_id = html.escape(str(v.get("video_id") or "mockVid001"))
         mfk = html.escape(str(v.get("made_for_kids") or ""))
         rows.append(
-            f'<tr role="row"><td><a href="{url}">{title}</a></td><td>{vis}</td><td>{mfk}</td></tr>'
+            f'<tr role="row"><td><a href="/video/{vid_id}/edit?hl=en">{title}</a></td><td>{vis}</td><td>{mfk}</td></tr>'
         )
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8" /><title>Channel content - YouTube Studio</title></head>
@@ -1043,6 +1053,10 @@ def _render_mock_studio_html(server: ThreadingHTTPServer, mode: str = "normal") 
 <body>
   <header>
     <h1>Channel dashboard</h1>
+    <nav>
+      <a role="menuitem" href="/studio?hl=en">Dashboard</a>
+      <a role="menuitem" href="/studio/content?hl=en">Content</a>
+    </nav>
     <button type="button" id="create-btn" aria-label="Create" onclick="toggleCreateMenu()">Create</button>
     <div id="create-menu" role="menu" hidden>
       <button type="button" role="menuitem" onclick="openUploadDialog()">Upload videos</button>
@@ -1077,7 +1091,8 @@ def _render_mock_studio_html(server: ThreadingHTTPServer, mode: str = "normal") 
       <label><input type="radio" name="PRIVATE" value="private" role="radio" aria-label="Private" /> Private</label>
       <label><input type="radio" name="UNLISTED" value="unlisted" role="radio" aria-label="Unlisted" /> Unlisted</label>
       <label><input type="radio" name="PUBLIC" value="public" role="radio" aria-label="Public" /> Public</label>
-      <div>Video link: <a id="yt-share-link" href="https://youtu.be/mockVid001">https://youtu.be/mockVid001</a></div>
+      <div id="yt-shadow-link-host"></div>
+      <div>Video link: <a id="yt-share-link" href="https://youtu.be/mockVid001" hidden>https://youtu.be/mockVid001</a></div>
     </div>
 
     <footer>
@@ -1142,10 +1157,15 @@ def _render_mock_studio_html(server: ThreadingHTTPServer, mode: str = "normal") 
       const url = 'https://youtu.be/' + vidId;
       document.getElementById('yt-share-link').href = url;
       document.getElementById('yt-share-link').textContent = url;
+      const host = document.getElementById('yt-shadow-link-host');
+      if (host) {{
+        const sr = host.shadowRoot || host.attachShadow({{ mode: 'open' }});
+        sr.innerHTML = `<a href="${{url}}">${{url}}</a>`;
+      }}
       await fetch('/studio/api/upload', {{
         method: 'POST',
         headers: {{'Content-Type': 'application/json'}},
-        body: JSON.stringify({{ title, description: desc, visibility, made_for_kids, url }})
+        body: JSON.stringify({{ title, description: desc, visibility, made_for_kids, url, video_id: vidId }})
       }});
       document.getElementById('close-dlg-btn').hidden = false;
     }}
@@ -1156,16 +1176,16 @@ def _render_mock_studio_html(server: ThreadingHTTPServer, mode: str = "normal") 
 
 
 def _render_mock_studio_content_html(server: ThreadingHTTPServer) -> str:
-    """Render YouTube Studio Content list reflecting uploaded mock videos."""
+    """Render YouTube Studio Content list matching real /video/<id>/edit links and capitalized visibility."""
     videos = list(getattr(server, "_mock_studio_videos", []))
     rows = []
     for v in videos:
         title = html.escape(str(v.get("title") or ""))
-        vis = html.escape(str(v.get("visibility") or "private"))
-        url = html.escape(str(v.get("url") or ""))
+        vis = html.escape(str(v.get("visibility") or "private").capitalize())
+        vid_id = html.escape(str(v.get("video_id") or "mockVid001"))
         mfk = html.escape(str(v.get("made_for_kids") or ""))
         rows.append(
-            f'<tr role="row"><td><a href="{url}">{title}</a></td><td>{vis}</td><td>{mfk}</td></tr>'
+            f'<tr role="row"><td><a href="/video/{vid_id}/edit?hl=en">{title}</a></td><td>{vis}</td><td>{mfk}</td></tr>'
         )
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8" /><title>Channel content - YouTube Studio</title></head>
@@ -1191,7 +1211,7 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self._send_html(LOGIN_HTML)
         elif self.path == "/2fa":
             self._send_html(TWO_FA_HTML)
-        elif self.path == "/captcha":
+        elif self.path.startswith("/captcha"):
             self._send_html(CAPTCHA_HTML)
         elif self.path == "/consent":
             self._send_html(CONSENT_HTML)

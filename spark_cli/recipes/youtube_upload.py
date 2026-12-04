@@ -21,6 +21,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from spark_cli.agent.actions import ClickAction
+from spark_cli.agent.snapshot import take_snapshot
 from spark_cli.browser import BrowserSession, SparkBrowserError, detect_blocker, wait_for_human
 from spark_cli.config import SparkConfig, ensure_spark_home, get_spark_home, load_config
 from spark_cli.files.tools import file_info, find, format_duration, format_size
@@ -147,12 +148,15 @@ def normalize_made_for_kids(val: Any) -> str:
     raise ValueError(f"Invalid --made-for-kids value '{val}': expected 'yes' or 'no'.")
 
 
-def _studio_content_url(studio_url: str) -> str:
-    """Build the YouTube Studio Content list URL preserving mock/local host roots."""
+def _studio_content_url(studio_url: str, current_url: str = "") -> str:
+    """Build the YouTube Studio Content list URL preserving channel ID or mock host roots."""
     parsed = urlparse(studio_url)
     base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "https://studio.youtube.com"
     if "youtube.com" in parsed.netloc.lower():
-        return f"{base}/?hl=en"
+        m = re.search(r"/channel/([^/?#]+)", current_url or "")
+        if m:
+            return force_english_url(f"{base}/channel/{m.group(1)}/videos/upload")
+        return force_english_url(f"{base}/videos/upload")
     return force_english_url(f"{base}/studio/content")
 
 
@@ -251,13 +255,26 @@ def render_youtube_results_panel(rows: Sequence[dict[str, Any]], csv_path: Path,
 
 
 async def _capture_studio_debug(page: Page, slug: str) -> Optional[Path]:
-    """Save failure screenshot in ~/.spark/debug/7.5c/ (never committed to repo)."""
+    """Save failure screenshot and snapshot in ~/.spark/debug/7.5e/ (never committed to repo)."""
     try:
-        dbg_dir = get_spark_home() / "debug" / "7.5c"
+        dbg_dir = get_spark_home() / "debug" / "7.5e"
         dbg_dir.mkdir(parents=True, exist_ok=True)
         safe = re.sub(r"[^a-z0-9_-]+", "_", slug.lower()).strip("_") or "studio"
         path = dbg_dir / f"{safe}.png"
         await page.screenshot(path=str(path))
+        try:
+            import json
+
+            snap = await take_snapshot(page, include_screenshot=False)
+            (dbg_dir / f"{safe}.json").write_text(
+                json.dumps(
+                    {"url": page.url, "title": snap.title, "prompt": snap.to_prompt()},
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
         return path
     except Exception:
         return None
@@ -304,6 +321,16 @@ async def _ensure_studio_ready(
     target = force_english_url(studio_url)
     await session.goto(target)
     await asyncio.sleep(0.5)
+
+    # Wait briefly for Studio SPA hydration (Create button or known blocker/stop text)
+    for _ in range(12):
+        cond = await _detect_studio_stop_condition(session.page)
+        if cond is not None:
+            break
+        create_btn = session.page.get_by_role("button", name=re.compile(r"^\s*Create\s*$", re.I)).first
+        if await create_btn.count() > 0 and await create_btn.is_visible():
+            return
+        await asyncio.sleep(0.35)
 
     for _ in range(3):
         cond = await _detect_studio_stop_condition(session.page)
@@ -421,16 +448,31 @@ async def _fill_studio_textbox(loc: Any, text: str) -> None:
 
 
 async def _extract_video_url_from_page(page: Page) -> str:
-    """Extract youtu.be or youtube.com/watch URL displayed in the Studio upload dialog."""
+    """Extract youtu.be or youtube.com/watch URL displayed in the Studio upload dialog (piercing Shadow DOM)."""
     hrefs = await page.evaluate(
-        """() => Array.from(document.querySelectorAll('a[href], [aria-label*="Video link" i], input[readonly]'))
-            .map(el => el.getAttribute('href') || el.value || el.innerText || '')
-            .filter(Boolean)"""
+        """() => {
+            const results = [];
+            const visit = (root) => {
+                if (!root) return;
+                root.querySelectorAll('a[href], [aria-label*="Video link" i], input[readonly]').forEach(el => {
+                    const val = el.getAttribute('href') || el.value || el.innerText || '';
+                    if (val) results.push(val);
+                });
+                root.querySelectorAll('*').forEach(el => {
+                    if (el.shadowRoot) visit(el.shadowRoot);
+                });
+            };
+            visit(document);
+            return results;
+        }"""
     )
     for item in hrefs:
         m = _VIDEO_URL_RE.search(str(item))
         if m:
             return m.group(0)
+        m_edit = re.search(r"/video/([A-Za-z0-9_-]{6,})/edit", str(item))
+        if m_edit:
+            return f"https://youtu.be/{m_edit.group(1)}"
     try:
         body = await page.inner_text("body")
         m = _VIDEO_URL_RE.search(body or "")
@@ -447,41 +489,75 @@ async def _verify_video_in_studio_content(
     expected_title: str,
     expected_visibility: str,
 ) -> tuple[bool, str]:
-    """Verify the uploaded video appears in Studio Content with matching title and visibility."""
-    content_url = _studio_content_url(studio_url)
-    parsed_cur = urlparse(page.url or "")
-    parsed_target = urlparse(content_url)
-    # Navigate cleanly if not already showing a Studio content table containing the title
-    if parsed_cur.path != parsed_target.path or expected_title.lower() not in ((await page.inner_text("body")) or "").lower():
-        await page.goto(content_url, wait_until="domcontentloaded", timeout=15000)
-        await asyncio.sleep(0.5)
+    """Navigate to Studio Content (via Content menuitem or direct URL) and verify title + visibility."""
+    cur_url = (page.url or "").lower()
+    if "/videos/upload" not in cur_url and "/studio/content" not in cur_url:
+        navigated = False
+        for loc_fn in (
+            lambda: page.get_by_role("menuitem", name=re.compile(r"^\s*Content\s*$", re.I)).first,
+            lambda: page.get_by_role("link", name=re.compile(r"^\s*Content\s*$", re.I)).first,
+        ):
+            try:
+                loc = loc_fn()
+                if await loc.count() > 0 and await loc.is_visible():
+                    await loc.click()
+                    await asyncio.sleep(1.2)
+                    navigated = True
+                    break
+            except Exception:
+                continue
+        if not navigated:
+            content_url = _studio_content_url(studio_url, page.url or "")
+            await page.goto(content_url, wait_until="domcontentloaded", timeout=15000)
+            await asyncio.sleep(0.8)
 
     cond = await _detect_studio_stop_condition(page)
     if cond is not None:
         return False, cond[1]
 
-    found = await page.evaluate(
-        """({title, vis}) => {
-            const rows = Array.from(document.querySelectorAll('[role="row"], tr, ytcp-video-row'));
-            const tLow = title.toLowerCase();
-            const vLow = vis.toLowerCase();
-            for (const row of rows) {
-                const txt = (row.innerText || '').toLowerCase();
-                if (txt.includes(tLow) && txt.includes(vLow)) {
-                    const link = row.querySelector('a[href]');
-                    return { ok: true, href: link ? link.href : '' };
+    for _ in range(16):
+        found = await page.evaluate(
+            """({title, vis}) => {
+                const tLow = title.toLowerCase();
+                const vLow = vis.toLowerCase();
+                const rows = [];
+                const collectRows = (root) => {
+                    if (!root) return;
+                    root.querySelectorAll('[role="row"], tr, ytcp-video-row').forEach(r => rows.push(r));
+                    root.querySelectorAll('*').forEach(el => {
+                        if (el.shadowRoot) collectRows(el.shadowRoot);
+                    });
+                };
+                collectRows(document);
+                for (const row of rows) {
+                    const txt = (row.innerText || '').toLowerCase();
+                    if (txt.includes(tLow) && txt.includes(vLow)) {
+                        const anchors = Array.from(row.querySelectorAll('a[href]'));
+                        for (const a of anchors) {
+                            const href = a.getAttribute('href') || a.href || '';
+                            if (href.includes('youtu.be/') || href.includes('/watch?v=')) {
+                                return { ok: true, href: a.href || href };
+                            }
+                            const m = href.match(/\\/video\\/([A-Za-z0-9_-]{6,})\\/edit/);
+                            if (m) {
+                                return { ok: true, href: 'https://youtu.be/' + m[1] };
+                            }
+                        }
+                        return { ok: true, href: '' };
+                    }
                 }
-            }
-            const full = (document.body.innerText || '').toLowerCase();
-            if (full.includes(tLow) && full.includes(vLow)) {
-                return { ok: true, href: '' };
-            }
-            return { ok: false, href: '' };
-        }""",
-        {"title": expected_title, "vis": expected_visibility},
-    )
-    if found and found.get("ok"):
-        return True, str(found.get("href") or "")
+                const full = (document.body.innerText || '').toLowerCase();
+                if (full.includes(tLow) && full.includes(vLow)) {
+                    return { ok: true, href: '' };
+                }
+                return { ok: false, href: '' };
+            }""",
+            {"title": expected_title, "vis": expected_visibility},
+        )
+        if found and found.get("ok"):
+            return True, str(found.get("href") or "")
+        await asyncio.sleep(0.5)
+
     return False, f"Video '{expected_title}' with visibility '{expected_visibility}' not found in Studio Content."
 
 

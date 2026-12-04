@@ -209,6 +209,7 @@ def test_public_visibility_requires_dangerous_confirmation(
         ("/studio/verify", "verification"),
         ("/studio/policy", "policy or copyright"),
         ("/studio/fail", "upload failed"),
+        ("/captcha", "captcha"),
     ],
 )
 def test_stop_conditions_halt_queue_cleanly(
