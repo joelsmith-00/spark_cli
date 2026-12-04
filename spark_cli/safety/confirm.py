@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import contextvars
 import os
 import select
 import sys
@@ -24,6 +25,29 @@ ConfirmChoice = Literal["y", "a", "n", "s"]
 
 _ORIG_INPUT = builtins.input
 _ORIG_TYPER_CONFIRM = typer.confirm
+
+
+class UnattendedApprovalRequired(RuntimeError):
+    """Raised in unattended strict mode when an action exceeds pre-approved low-risk scope."""
+
+
+_UNATTENDED_APPROVED_KINDS: contextvars.ContextVar[Optional[frozenset[str]]] = (
+    contextvars.ContextVar("spark_unattended_approved_kinds", default=None)
+)
+
+
+def set_unattended_guard(
+    approved_low_risk: Optional[list[str] | set[str] | frozenset[str]],
+) -> contextvars.Token[Optional[frozenset[str]]]:
+    """Activate strict unattended confirmation guard for the current context."""
+    if approved_low_risk is None:
+        return _UNATTENDED_APPROVED_KINDS.set(None)
+    return _UNATTENDED_APPROVED_KINDS.set(frozenset(str(x) for x in approved_low_risk))
+
+
+def reset_unattended_guard(token: contextvars.Token[Optional[frozenset[str]]]) -> None:
+    """Restore previous unattended confirmation guard state."""
+    _UNATTENDED_APPROVED_KINDS.reset(token)
 
 
 def _describe_plain_action(action: SparkAction, snapshot: Optional[Snapshot]) -> str:
@@ -182,6 +206,14 @@ def ask_action_confirmation(
     input_fn: Optional[Callable[[str], str]] = None,
 ) -> ConfirmChoice:
     """Display a colored Risk panel and prompt [y/a/n/s/e], defaulting to 'n'."""
+    approved_kinds = _UNATTENDED_APPROVED_KINDS.get()
+    if approved_kinds is not None:
+        if risk.level == RiskLevel.CAUTION and risk.kind in approved_kinds:
+            return "y"
+        raise UnattendedApprovalRequired(
+            f"Needs human confirmation in unattended strict mode ({risk.level.value}: {risk.reason})."
+        )
+
     out_console = console or create_console()
     page_url = url or (snapshot.url if snapshot is not None else "") or "(unknown)"
     action_desc = _describe_plain_action(action, snapshot)

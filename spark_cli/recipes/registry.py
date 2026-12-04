@@ -37,12 +37,18 @@ def get_builtin_recipes() -> list[Recipe]:
 
 
 def list_all_recipes() -> list[Recipe]:
-    """Return built-in recipes plus valid user YAML recipes (~/.spark/recipes)."""
+    """Return built-in, user YAML, and enabled hash-verified plugin recipes."""
     builtin = get_builtin_recipes()
     user = discover_user_recipes()
+    try:
+        from spark_cli.plugins.manager import discover_plugin_recipes
+
+        plugin_recipes = discover_plugin_recipes()
+    except Exception:
+        plugin_recipes = []
     seen = {r.name for r in builtin}
     combined = list(builtin)
-    for ur in user:
+    for ur in [*user, *plugin_recipes]:
         if ur.name not in seen:
             combined.append(ur)
             seen.add(ur.name)

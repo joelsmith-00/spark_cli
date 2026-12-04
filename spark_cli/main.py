@@ -338,6 +338,29 @@ apps_app = typer.Typer(
 )
 app.add_typer(apps_app, name="apps")
 
+schedule_app = typer.Typer(
+    name="schedule",
+    help="Schedule recurring unattended Spark tasks (~/.spark/schedule.toml).",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(schedule_app, name="schedule")
+
+notify_app = typer.Typer(
+    name="notify",
+    help="Configure and test desktop and Telegram notifications.",
+    add_completion=False,
+)
+app.add_typer(notify_app, name="notify")
+
+plugins_app = typer.Typer(
+    name="plugins",
+    help="Manage SHA-256 hash-approved Spark plugins (~/.spark/plugins/).",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(plugins_app, name="plugins")
+
 SITE_LOGIN_URLS: dict[str, str] = {
     "google": "https://accounts.google.com",
     "github": "https://github.com/login",
@@ -3955,6 +3978,398 @@ def report_cmd(
         import webbrowser
 
         webbrowser.open(report_path.resolve().as_uri())
+
+
+# ============================================================================
+# Stage 8C Commands: Scheduler, Notifications, and Hash-Approved Plugins
+# ============================================================================
+
+
+@schedule_app.callback(invoke_without_command=True)
+def schedule_callback(ctx: typer.Context) -> None:
+    """Show scheduled tasks when invoked without subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    schedule_list_cmd()
+
+
+@schedule_app.command(name="list")
+def schedule_list_cmd() -> None:
+    """List scheduled Spark tasks (~/.spark/schedule.toml)."""
+    from spark_cli.schedule.scheduler import load_schedules, next_run_after
+
+    print_banner()
+    entries = load_schedules()
+    if not entries:
+        console.print(
+            f"[{YELLOW}]No scheduled tasks yet.[/] Add one with: "
+            '[cyan]spark schedule add "0 9 * * *" https://example.com "summarize"[/cyan]'
+        )
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Spark Scheduled Tasks (~/.spark/schedule.toml)[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("ID", style=f"bold {CYAN}", no_wrap=True)
+    table.add_column("Cron", style=YELLOW, no_wrap=True)
+    table.add_column("Next Run", no_wrap=True)
+    table.add_column("State", width=10)
+    table.add_column("Last Status", width=14)
+    table.add_column("Task")
+
+    for e in entries:
+        try:
+            nxt = next_run_after(e.cron).strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            nxt = "-"
+        state_str = f"[{YELLOW}]paused[/]" if e.paused else f"[{GREEN}]active[/]"
+        lst = e.last_status or "-"
+        table.add_row(
+            e.id,
+            e.cron,
+            nxt,
+            state_str,
+            lst,
+            e.task[:50],
+        )
+    console.print(table)
+
+
+@schedule_app.command(name="add")
+def schedule_add_cmd(
+    cron_expr: str = typer.Argument(..., help="5-field cron expression (e.g. '0 9 * * *' or '@daily')."),
+    task_args: list[str] = typer.Argument(..., help="Optional URL followed by task description."),
+    url: Optional[str] = typer.Option(None, "--url", help="Explicit target URL."),
+    recipe: Optional[str] = typer.Option(None, "--recipe", help="Explicit recipe name."),
+    profile: str = typer.Option("default", "--profile", help="Browser profile name."),
+    approve_low_risk: Optional[str] = typer.Option(
+        None,
+        "--approve-low-risk",
+        help="Comma-separated low-risk CAUTION kinds explicitly approved (e.g. extract,form_submit).",
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm schedule without prompt."),
+) -> None:
+    """Register a new recurring task in ~/.spark/schedule.toml (strict unattended mode)."""
+    from spark_cli.schedule.scheduler import add_schedule, next_run_after, validate_cron
+
+    print_banner()
+    if url is None and len(task_args) >= 2 and task_args[0].startswith(("http://", "https://")):
+        resolved_url = task_args[0]
+        resolved_task = " ".join(task_args[1:])
+    else:
+        resolved_url = url
+        resolved_task = " ".join(task_args)
+
+    try:
+        canonical = validate_cron(cron_expr)
+        nxt = next_run_after(canonical).strftime("%Y-%m-%d %H:%M")
+    except ValueError as err:
+        console.print(f"[bold red]✘ Invalid cron:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    low_risk = [x.strip() for x in (approve_low_risk or "").split(",") if x.strip()]
+    console.print(
+        Panel(
+            f"[bold]Cron:[/bold] {canonical}  (next: {nxt})\n"
+            f"[bold]Task:[/bold] {resolved_task}\n"
+            f"[bold]URL:[/bold] {resolved_url or '-'}\n"
+            f"[bold]Safety:[/bold] strict unattended (login/2FA/DANGEROUS -> pause & notify)\n"
+            f"[bold]Low-risk pre-approvals:[/bold] {', '.join(low_risk) if low_risk else 'none (SAFE actions only)'}",
+            title=f"[bold {YELLOW}]⚡ New Schedule Preview[/]",
+            border_style=PURPLE,
+        )
+    )
+    if not yes:
+        if not typer.confirm("Save this recurring schedule?", default=False):
+            console.print(f"[{YELLOW}]Schedule cancelled.[/]")
+            return
+
+    try:
+        entry = add_schedule(
+            canonical,
+            resolved_task,
+            url=resolved_url,
+            recipe=recipe,
+            profile=profile,
+            approved_low_risk=low_risk,
+        )
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    console.print(f"[{GREEN}]✔ Added schedule:[/] [bold {CYAN}]{entry.id}[/]")
+
+
+@schedule_app.command(name="show")
+def schedule_show_cmd(
+    schedule_id: str = typer.Argument(..., help="Schedule ID (or unique prefix)."),
+) -> None:
+    """Show full configuration and last execution status for a schedule."""
+    from spark_cli.schedule.scheduler import get_schedule, next_run_after
+
+    print_banner()
+    try:
+        e = get_schedule(schedule_id)
+    except FileNotFoundError as err:
+        console.print(f"[bold red]✘ Not Found:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    nxt = next_run_after(e.cron).strftime("%Y-%m-%d %H:%M")
+    console.print(
+        Panel(
+            f"[bold]ID:[/bold] {e.id}\n"
+            f"[bold]Cron:[/bold] {e.cron} (next: {nxt})\n"
+            f"[bold]Task:[/bold] {e.task}\n"
+            f"[bold]URL:[/bold] {e.url or '-'}\n"
+            f"[bold]Recipe:[/bold] {e.recipe or 'auto'}\n"
+            f"[bold]Profile:[/bold] {e.profile}\n"
+            f"[bold]Paused:[/bold] {e.paused}\n"
+            f"[bold]Pre-approved low-risk:[/bold] {', '.join(e.approved_low_risk) or 'none'}\n"
+            f"[bold]Last Run:[/bold] {e.last_run_at or '-'} | status={e.last_status or '-'} | run_id={e.last_run_id or '-'}\n"
+            f"[bold]Last Error:[/bold] {e.last_error or '-'}",
+            title=f"[bold {YELLOW}]⚡ Schedule Details[/]",
+            border_style=PURPLE,
+        )
+    )
+
+
+@schedule_app.command(name="pause")
+def schedule_pause_cmd(
+    schedule_id: str = typer.Argument(..., help="Schedule ID to pause."),
+) -> None:
+    """Pause an active schedule without deleting it."""
+    from spark_cli.schedule.scheduler import pause_schedule
+
+    print_banner()
+    try:
+        e = pause_schedule(schedule_id)
+        console.print(f"[{YELLOW}]⏸ Paused schedule:[/] {e.id}")
+    except FileNotFoundError as err:
+        console.print(f"[bold red]✘ Not Found:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@schedule_app.command(name="resume")
+def schedule_resume_cmd(
+    schedule_id: str = typer.Argument(..., help="Schedule ID to resume."),
+) -> None:
+    """Resume a paused schedule."""
+    from spark_cli.schedule.scheduler import resume_schedule
+
+    print_banner()
+    try:
+        e = resume_schedule(schedule_id)
+        console.print(f"[{GREEN}]▶ Resumed schedule:[/] {e.id}")
+    except FileNotFoundError as err:
+        console.print(f"[bold red]✘ Not Found:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@schedule_app.command(name="remove")
+def schedule_remove_cmd(
+    schedule_id: str = typer.Argument(..., help="Schedule ID to remove."),
+) -> None:
+    """Remove a schedule from ~/.spark/schedule.toml."""
+    from spark_cli.schedule.scheduler import remove_schedule
+
+    print_banner()
+    try:
+        e = remove_schedule(schedule_id)
+        console.print(f"[{GREEN}]✔ Removed schedule:[/] {e.id}")
+    except FileNotFoundError as err:
+        console.print(f"[bold red]✘ Not Found:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@schedule_app.command(name="run-now")
+def schedule_run_now_cmd(
+    schedule_id: str = typer.Argument(..., help="Schedule ID to execute immediately."),
+) -> None:
+    """Run a scheduled task immediately using strict unattended safety rules."""
+    from spark_cli.schedule.scheduler import run_schedule_now
+
+    print_banner()
+    try:
+        updated = _run_async(run_schedule_now(schedule_id, console=console))
+    except FileNotFoundError as err:
+        console.print(f"[bold red]✘ Not Found:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[{CYAN}]Schedule {updated.id}:[/] status=[bold]{updated.last_status}[/] "
+        f"run_id={updated.last_run_id or '-'}"
+    )
+    if updated.last_error:
+        console.print(f"[{YELLOW}]Detail:[/] {updated.last_error}")
+
+
+@schedule_app.command(name="tick")
+def schedule_tick_cmd() -> None:
+    """Check due schedules once and run any active jobs whose cron time arrived."""
+    from spark_cli.schedule.scheduler import tick_schedules
+
+    ran = _run_async(tick_schedules(console=console))
+    console.print(f"[{CYAN}]Schedule tick complete:[/] ran {len(ran)} due job(s).")
+
+
+@schedule_app.command(name="install")
+def schedule_install_cmd() -> None:
+    """Install Spark's cron tick line into the user's crontab."""
+    from spark_cli.schedule.scheduler import install_cron_tick
+
+    print_banner()
+    try:
+        line = install_cron_tick()
+        console.print(f"[{GREEN}]✔ Installed cron schedule runner:[/] {line}")
+    except Exception as err:
+        console.print(f"[bold red]✘ Install failed:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@schedule_app.command(name="uninstall")
+def schedule_uninstall_cmd() -> None:
+    """Remove Spark's managed cron tick block from the user's crontab."""
+    from spark_cli.schedule.scheduler import uninstall_cron_tick
+
+    print_banner()
+    try:
+        removed = uninstall_cron_tick()
+        if removed:
+            console.print(f"[{GREEN}]✔ Removed Spark schedule entry from crontab.[/]")
+        else:
+            console.print(f"[{YELLOW}]No Spark cron entry found to remove.[/]")
+    except Exception as err:
+        console.print(f"[bold red]✘ Uninstall failed:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@notify_app.command(name="test")
+def notify_test_cmd() -> None:
+    """Send a test desktop/Telegram notification (degrades gracefully if unavailable)."""
+    from spark_cli.notify import dispatch_notification
+
+    print_banner()
+    res = dispatch_notification(
+        "Spark CLI Test Notification",
+        "Notification channel test succeeded cleanly.",
+    )
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Notification Test Results[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+    )
+    table.add_column("Channel", style=f"bold {CYAN}")
+    table.add_column("Sent", width=8)
+    table.add_column("Details")
+    for ch, info in res.items():
+        mark = f"[{GREEN}]yes[/]" if info["ok"] else f"[{YELLOW}]skip[/]"
+        table.add_row(ch, mark, str(info["message"]))
+    console.print(table)
+
+
+@plugins_app.callback(invoke_without_command=True)
+def plugins_callback(ctx: typer.Context) -> None:
+    """List plugins when invoked without subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    plugins_list_cmd()
+
+
+@plugins_app.command(name="list")
+def plugins_list_cmd() -> None:
+    """List local plugins in ~/.spark/plugins/ with SHA-256 verification status."""
+    from spark_cli.plugins.manager import list_plugins
+
+    print_banner()
+    items = list_plugins()
+    if not items:
+        console.print(
+            f"[{YELLOW}]No plugins installed in ~/.spark/plugins/.[/] "
+            "Create one with: [cyan]spark plugins new my-plugin[/cyan]"
+        )
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Spark Plugins (~/.spark/plugins)[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+    )
+    table.add_column("Name", style=f"bold {CYAN}")
+    table.add_column("Status")
+    table.add_column("SHA-256", style="dim")
+    table.add_column("Description / Path")
+
+    for p in items:
+        st = p["status"]
+        st_fmt = f"[{GREEN}]{st}[/]" if st == "enabled" else (f"[{RED}]{st}[/]" if "tampered" in st else f"[{YELLOW}]{st}[/]")
+        table.add_row(
+            p["name"],
+            st_fmt,
+            str(p["sha256"])[:12],
+            p.get("description") or p["path"],
+        )
+    console.print(table)
+
+
+@plugins_app.command(name="new")
+def plugins_new_cmd(
+    name: str = typer.Argument(..., help="Plugin identifier (creates ~/.spark/plugins/<name>.py)."),
+    description: str = typer.Option("", "--description", "-d", help="Short plugin description."),
+) -> None:
+    """Scaffold a starter disabled plugin in ~/.spark/plugins/."""
+    from spark_cli.plugins.manager import scaffold_plugin
+
+    print_banner()
+    try:
+        out_path = scaffold_plugin(name, description=description)
+        console.print(
+            f"[{GREEN}]✔ Created plugin (disabled by default):[/] {out_path}\n"
+            f"[dim]Inspect the file, then run: spark plugins enable {Path(out_path).stem}[/dim]"
+        )
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@plugins_app.command(name="enable")
+def plugins_enable_cmd(
+    name: str = typer.Argument(..., help="Plugin name to inspect, hash-approve, and enable."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Approve plugin SHA-256 hash without prompting."),
+) -> None:
+    """Approve SHA-256 hash and enable a plugin in ~/.spark/plugins/."""
+    from spark_cli.plugins.manager import enable_plugin
+
+    print_banner()
+    try:
+        entry = enable_plugin(name, yes=yes)
+        console.print(
+            f"[{GREEN}]✔ Enabled plugin:[/] {entry.name} (sha256={entry.sha256[:16]}...)"
+        )
+    except Exception as err:
+        console.print(f"[bold red]✘ Cannot enable plugin:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@plugins_app.command(name="disable")
+def plugins_disable_cmd(
+    name: str = typer.Argument(..., help="Plugin name to disable."),
+) -> None:
+    """Disable an enabled plugin cleanly."""
+    from spark_cli.plugins.manager import disable_plugin
+
+    print_banner()
+    try:
+        entry = disable_plugin(name)
+        console.print(f"[{YELLOW}]Disabled plugin:[/] {entry.name}")
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

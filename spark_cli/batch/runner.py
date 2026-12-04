@@ -337,6 +337,19 @@ async def _execute_batch_queue(
             generate_batch_report(final_q.queue_id)
         except Exception:
             pass
+    try:
+        from spark_cli.notify import maybe_notify_completion
+
+        counts = final_q.counts()
+        maybe_notify_completion(
+            f"Batch {final_q.name or final_q.queue_id}",
+            success=(final_q.status == "completed" and counts["failed"] == 0),
+            duration_s=sum(float(j.duration_s or 0.0) for j in final_q.jobs),
+            message=f"done={counts['done']}, failed={counts['failed']}, skipped={counts['skipped']}",
+            force=True,
+        )
+    except Exception:
+        pass
     return final_q
 
 

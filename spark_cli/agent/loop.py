@@ -1213,6 +1213,18 @@ async def run_task(
         except Exception:
             pass
 
+    try:
+        from spark_cli.notify import maybe_notify_completion
+
+        maybe_notify_completion(
+            task,
+            success=final_success,
+            duration_s=total_duration,
+            message=final_text,
+        )
+    except Exception:
+        pass
+
     result_obj = RunResult(
         success=final_success,
         result_text=final_text,

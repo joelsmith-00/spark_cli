@@ -447,9 +447,38 @@ def classify(
             element_label=el_label,
         )
 
+    safe_builtins = {
+        "scroll",
+        "wait",
+        "go_back",
+        "switch_tab",
+        "extract",
+        "screenshot",
+        "finish",
+        "ask_user",
+    }
+    act_name = str(getattr(action, "action", "") or "")
+    if act_name in safe_builtins and not getattr(action, "is_plugin_action", False):
+        return Risk(
+            level=RiskLevel.SAFE,
+            kind=act_name,
+            reason=f"Action '{act_name}' classified SAFE.",
+            element_label=el_label,
+        )
+
+    norm_custom = f"{act_name} {el_label}".replace("_", " ").replace("-", " ")
+    danger_custom = _keyword_match(norm_custom, dangerous_kws)
+    if danger_custom:
+        return Risk(
+            level=RiskLevel.DANGEROUS,
+            kind=f"dangerous:{danger_custom}",
+            reason=f"Custom/plugin action '{act_name}' matched dangerous keyword '{danger_custom}'.",
+            element_label=el_label,
+        )
+
     return Risk(
-        level=RiskLevel.SAFE,
-        kind=action.action,
-        reason=f"Action '{action.action}' classified SAFE.",
+        level=RiskLevel.CAUTION,
+        kind=f"plugin:{act_name}" if getattr(action, "is_plugin_action", False) else f"custom:{act_name}",
+        reason=f"Custom/plugin action '{act_name}' defaults to CAUTION.",
         element_label=el_label,
     )

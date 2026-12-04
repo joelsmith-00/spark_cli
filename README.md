@@ -304,7 +304,86 @@ spark apps open file_manager
 spark apps open-path ~/Downloads
 ```
 
-### 18. Troubleshooting
+### 18. Persistent Multi-Turn Chat (`spark chat`, Stage 8A)
+Keep one browser session open across follow-up instructions without losing page or form state:
+
+```bash
+spark chat https://example.com --show
+spark chats
+spark chat --resume <chat_id>
+```
+
+- Maintains a bounded redacted summary (`<= 600` tokens) plus the last 6 turns under `~/.spark/chats/<chat_id>/` (secrets are never stored).
+- Built-in chat slash commands: `/snap`, `/url`, `/tabs`, `/back`, `/undo-note`, `/plan`, `/save <name>` (exports a YAML recipe to `~/.spark/recipes/`), `/new-tab <url>`, `/close`, `/exit`. Press `Ctrl+C` during a turn to cancel only that turn while keeping the browser open.
+
+### 19. Batch Mode (`spark batch`, Stage 8B)
+Run a `.txt` list of tasks or `.csv` rows sequentially on top of the resumable job queue:
+
+```bash
+spark batch tasks.txt --yes --stop-on-error
+spark batch tasks.csv --map task=prompt,url=website --yes
+spark batch resume <queue_id>
+```
+
+- Shows a preview table and asks confirmation before starting unless `--yes` is passed; resumes pending tasks after failures or `Ctrl+C`.
+
+### 20. History Filters, Safe Replay, and HTML Reports (Stage 8B)
+Filter run logs, export Markdown/JSON transcripts, dry-run/replay safe actions, and generate single-file offline HTML reports:
+
+```bash
+spark runs --failed --since 7d --search form
+spark runs export <run_id> --format md --out run.md
+spark replay <run_id> --dry-run
+spark report <run_id> --open
+spark report --batch <queue_id>
+```
+
+- `spark replay` passes every action through the Stage 6 safety gate and never replays redacted/secret inputs.
+- HTML reports (`~/.spark/reports/`) are completely self-contained (inline CSS/JS, downscaled base64 step thumbnails, audit log table, zero external CDNs). Enable automatic report generation via `auto_report = true` in `~/.spark/config.toml`.
+
+### 21. Unattended Scheduler (`spark schedule`, Stage 8C)
+Run recurring tasks cleanly on cron expressions stored in `~/.spark/schedule.toml`:
+
+```bash
+spark schedule add "0 9 * * *" https://example.com "summarize page"
+spark schedule list
+spark schedule show <id>
+spark schedule pause <id>
+spark schedule resume <id>
+spark schedule run-now <id>
+spark schedule install      # adds cron tick entry cleanly
+spark schedule uninstall
+```
+
+- Always runs in unattended `strict` safety mode (never prompts blindly): unapproved `CAUTION` actions, all `DANGEROUS`/`BLOCKED` actions, and login/2FA/CAPTCHA screens halt cleanly with status `needs_human` and trigger a notification.
+- Enforces `~/.spark/STOP` and per-schedule lockfiles to prevent overlapping runs.
+
+### 22. Notifications (`spark notify`, Stage 8C)
+Desktop alerts (`notify-send`, degrading gracefully on headless hosts) and optional Telegram webhook notifications:
+
+```bash
+spark notify test
+# Optional Telegram (token stays strictly in env var, never saved to config or logs):
+export SPARK_TELEGRAM_BOT_TOKEN="..."
+export SPARK_TELEGRAM_CHAT_ID="..."
+```
+
+- Automatically notifies when a run exceeds 60 seconds, completes a batch, or triggers an unattended `needs_human` halt.
+
+### 23. Hash-Approved Plugins (`spark plugins`, Stage 8C)
+Extend Spark with custom recipes and actions stored in `~/.spark/plugins/`:
+
+```bash
+spark plugins new demo
+spark plugins list
+spark plugins enable demo
+spark plugins disable demo
+```
+
+- All plugins are **disabled by default**. Enabling records the SHA-256 hash of the plugin file; any later modification auto-disables the plugin cleanly on load.
+- Plugins cannot override Stage 6 safety policies or register shell/command execution tools; custom plugin actions go through the risk classifier defaulting to `CAUTION`.
+
+### 24. Troubleshooting
 - **Google Forms / YouTube Studio opens a sign-in screen**: Run `spark login google` in a visible window (`--show` is default for login) so Google cookies are saved in `~/.spark/profiles/default`, then retry.
 - **File or upload folder denied (`outside allowed roots`)**: Add the folder with `spark access add <folder>`.
 - **`--test` reports missing `ffmpeg`**: Install with `sudo apt update && sudo apt install ffmpeg -y`.
