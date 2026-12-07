@@ -510,6 +510,21 @@ def run_task(
         }
     )
 
+    if url is None and not dry_run:
+        from spark_cli.files.router import classify_local_route, execute_local_route
+
+        local_route = classify_local_route(task)
+        if local_route is not None:
+            try:
+                if _run_async(execute_local_route(local_route, console=console)):
+                    return
+            except PermissionError as err:
+                _handle_files_permission_error(err, str(local_route.get("path") or local_route.get("target") or ""))
+                raise typer.Exit(code=1)
+            except Exception as exc:
+                console.print(f"[bold red]✘ Local task error:[/bold red] {exc}")
+                raise typer.Exit(code=1)
+
     if not no_recipe and not dry_run:
         try:
             from spark_cli.recipes.registry import match_recipe
@@ -3498,6 +3513,239 @@ def index_exclude_list_cmd() -> None:
     table.add_row("built-in files", ", ".join(BUILTIN_EXCLUDE_PATTERNS))
     table.add_row("config", ", ".join(cfg.index_exclude) if cfg.index_exclude else "(none)")
     console.print(table)
+
+
+# ============================================================================
+# Stage 8I-2 Commands: File Search, Questions, Recent, Duplicates & Folder Summary
+# ============================================================================
+
+
+@app.command(name="where")
+def where_cmd(
+    description: str = typer.Argument(..., help="Filename, keyword, or description of the file to locate."),
+    ext: Optional[str] = typer.Option(None, "--ext", help="Filter by extension(s), e.g. pdf or pdf,docx."),
+    kind: Optional[str] = typer.Option(None, "--kind", help="Filter by kind (document, video, spreadsheet, code, etc.)."),
+    folder: Optional[str] = typer.Option(None, "--folder", help="Restrict search to an allowlisted folder."),
+    limit: int = typer.Option(15, "--limit", help="Maximum number of results to show."),
+) -> None:
+    """Locate files matching a description in the local index and show full absolute paths."""
+    from spark_cli.index.query import (
+        SearchFilters,
+        check_index_health,
+        render_file_results,
+        search,
+    )
+    from spark_cli.index.store import IndexStore
+
+    print_banner()
+    try:
+        with IndexStore() as store:
+            health = check_index_health(store)
+            hits = search(
+                description,
+                SearchFilters(ext=ext, kind=kind, folder=folder, limit=limit),
+                store=store,
+                provider=None,
+                rerank=False,
+            )
+    except PermissionError as err:
+        _handle_files_permission_error(err, folder or "")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Search error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    render_file_results(
+        hits,
+        title=f"⚡ Where: {description}",
+        console=console,
+        health_warning=health,
+        show_snippet=True,
+    )
+
+
+@app.command(name="ask-files")
+def ask_files_cmd(
+    question: str = typer.Argument(..., help="Natural-language question about your indexed local files."),
+    limit: int = typer.Option(10, "--limit", help="Maximum candidate files to inspect."),
+) -> None:
+    """Answer a question across locally indexed files with citations and full absolute paths."""
+    from spark_cli.index.query import answer_file_question, render_file_results
+    from spark_cli.providers.factory import get_provider
+
+    print_banner()
+    cfg = load_config()
+    try:
+        provider_inst = get_provider(cfg, warn_on_fallback=False)
+    except Exception:
+        provider_inst = None
+
+    res = answer_file_question(question, provider=provider_inst, limit=limit)
+    console.print(
+        Panel(
+            res["answer"],
+            title=f"[bold {CYAN}]⚡ Ask Files[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+    render_file_results(
+        res["hits"],
+        title=f"⚡ Cited Files ({len(res['hits'])})",
+        console=console,
+        health_warning=res.get("health_warning"),
+        show_snippet=True,
+    )
+
+
+@app.command(name="recent")
+def recent_cmd(
+    days: int = typer.Option(7, "--days", "-d", help="Look back N days (default 7)."),
+    ext: Optional[str] = typer.Option(None, "--ext", help="Filter by extension(s), e.g. pdf."),
+    kind: Optional[str] = typer.Option(None, "--kind", help="Filter by file kind."),
+    folder: Optional[str] = typer.Option(None, "--folder", help="Restrict to an allowlisted folder."),
+    limit: int = typer.Option(30, "--limit", help="Maximum files to show."),
+) -> None:
+    """List recently modified files from the local index."""
+    from spark_cli.index.query import check_index_health, recent_files, render_file_results
+    from spark_cli.index.store import IndexStore
+
+    print_banner()
+    try:
+        with IndexStore() as store:
+            health = check_index_health(store)
+            rows = recent_files(days=days, ext=ext, kind=kind, folder=folder, limit=limit, store=store)
+    except PermissionError as err:
+        _handle_files_permission_error(err, folder or "")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    render_file_results(
+        rows,
+        title=f"⚡ Recent Files (last {days} day(s))",
+        console=console,
+        health_warning=health,
+    )
+
+
+@app.command(name="duplicates")
+def duplicates_cmd(
+    path: Optional[str] = typer.Argument(None, help="Optional allowlisted folder to restrict duplicate check."),
+) -> None:
+    """Find duplicate files in the local index grouped by SHA-256."""
+    from spark_cli.files.tools import format_size
+    from spark_cli.index.query import check_index_health, find_duplicates, maybe_prompt_open_folder
+    from spark_cli.index.store import IndexStore
+
+    print_banner()
+    try:
+        with IndexStore() as store:
+            health = check_index_health(store)
+            groups = find_duplicates(path, store=store)
+    except PermissionError as err:
+        _handle_files_permission_error(err, path or "")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    if health:
+        console.print(f"[{YELLOW}]⚠ {health}[/]")
+    if not groups:
+        console.print(f"[{CYAN}]No duplicate files found in the local index.[/]")
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Duplicate Files ({len(groups)} group(s))[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Group", justify="right", width=6)
+    table.add_column("Name", style=f"bold {CYAN}")
+    table.add_column("Folder", style="dim")
+    table.add_column("Size", justify="right", width=10)
+    table.add_column("Modified", style="dim", width=19)
+
+    flat_paths: list[str] = []
+    for g_idx, grp in enumerate(groups, 1):
+        for f in grp["files"]:
+            mod_str = datetime.fromtimestamp(float(f["modified"])).isoformat(timespec="seconds")
+            table.add_row(str(g_idx), str(f["name"]), str(f["folder"]), format_size(int(f["size"])), mod_str)
+            flat_paths.append(str(f["path"]))
+    console.print(table)
+    console.print(f"[bold {YELLOW}]Full paths:[/]")
+    for i, p in enumerate(flat_paths, 1):
+        console.print(f"  {i}. {p}", soft_wrap=True, highlight=False)
+    if flat_paths:
+        maybe_prompt_open_folder(flat_paths[0], console=console)
+
+
+@app.command(name="folder-summary")
+def folder_summary_cmd(
+    path: str = typer.Argument(..., help="Allowlisted directory to summarize."),
+) -> None:
+    """Summarize file counts, sizes, newest files, and local LLM description for a folder."""
+    from spark_cli.files.tools import format_size
+    from spark_cli.index.query import folder_summary, maybe_prompt_open_folder
+    from spark_cli.providers.factory import get_provider
+
+    print_banner()
+    cfg = load_config()
+    try:
+        provider_inst = get_provider(cfg, warn_on_fallback=False)
+    except Exception:
+        provider_inst = None
+
+    try:
+        summary = folder_summary(path, provider=provider_inst)
+    except PermissionError as err:
+        _handle_files_permission_error(err, path)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    lines = [
+        f"[bold {YELLOW}]Folder:[/] {summary['folder']}",
+        f"[bold {YELLOW}]Total Files:[/] {summary['total_files']}  "
+        f"[bold {YELLOW}]Total Size:[/] {format_size(summary['total_bytes'])}",
+        f"[bold {YELLOW}]Summary:[/] {summary['description']}",
+    ]
+    if summary["counts_by_kind"]:
+        counts_txt = ", ".join(f"{k}: {v}" for k, v in sorted(summary["counts_by_kind"].items()))
+        lines.append(f"[bold {YELLOW}]By Type:[/] {counts_txt}")
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"[bold {CYAN}]⚡ Folder Summary[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+    if summary["newest_files"]:
+        table = Table(
+            title=f"[bold {YELLOW}]Newest Files[/]",
+            box=box.ROUNDED,
+            border_style=PURPLE,
+            header_style=f"bold {YELLOW}",
+            padding=(0, 1),
+        )
+        table.add_column("Name", style=f"bold {CYAN}")
+        table.add_column("Folder", style="dim")
+        table.add_column("Size", justify="right", width=10)
+        table.add_column("Modified", style="dim", width=19)
+        for f in summary["newest_files"]:
+            mod_str = datetime.fromtimestamp(float(f["modified"])).isoformat(timespec="seconds")
+            table.add_row(str(f["name"]), str(f["folder"]), format_size(int(f["size"])), mod_str)
+        console.print(table)
+        console.print(f"[bold {YELLOW}]Full paths:[/]")
+        for i, f in enumerate(summary["newest_files"], 1):
+            console.print(f"  {i}. {f['path']}", soft_wrap=True, highlight=False)
+    maybe_prompt_open_folder(summary["folder"], console=console)
 
 
 @queue_app.callback(invoke_without_command=True)

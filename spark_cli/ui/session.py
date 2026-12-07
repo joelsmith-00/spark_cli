@@ -69,6 +69,11 @@ SLASH_COMMANDS: dict[str, str] = {
     "/letter": "Write a formal letter (/letter <request> [--local] [--format both|docx|pdf] [--yes])",
     "/files": "Inspect and manage allowlisted files (ls | find | info | trash | restore | trash-list)",
     "/index": "Manage local SQLite FTS5 file index (build | status | clear | exclude)",
+    "/where": "Locate files in local index (/where <description>)",
+    "/ask-files": "Ask a question about indexed local files (/ask-files <question>)",
+    "/recent": "Show recently modified indexed files (/recent [--days 7] [--ext pdf])",
+    "/duplicates": "Find duplicate indexed files by SHA-256 (/duplicates [path])",
+    "/folder-summary": "Summarize folder counts, newest files & size (/folder-summary <path>)",
     "/outputs": "List saved outputs in ~/.spark/outputs",
     "/clear": "Clear the terminal screen",
     "/exit": "Exit Spark interactive session",
@@ -689,6 +694,86 @@ class InteractiveSession:
                     self.console.print(
                         "[yellow]Usage:[/yellow] /index build [--path P] | status | clear [--yes] | exclude add <pattern> | exclude list"
                     )
+                return True
+
+            if cmd == "/where":
+                from spark_cli.main import where_cmd
+
+                if not args:
+                    self.console.print('[yellow]Usage:[/yellow] /where "<description>" [--ext pdf]')
+                    return True
+                w_pos: list[str] = []
+                w_ext: Optional[str] = None
+                w_kind: Optional[str] = None
+                w_folder: Optional[str] = None
+                wi = 0
+                while wi < len(args):
+                    if args[wi] == "--ext" and wi + 1 < len(args):
+                        w_ext = args[wi + 1]
+                        wi += 2
+                    elif args[wi] == "--kind" and wi + 1 < len(args):
+                        w_kind = args[wi + 1]
+                        wi += 2
+                    elif args[wi] == "--folder" and wi + 1 < len(args):
+                        w_folder = args[wi + 1]
+                        wi += 2
+                    else:
+                        w_pos.append(args[wi])
+                        wi += 1
+                where_cmd(description=" ".join(w_pos), ext=w_ext, kind=w_kind, folder=w_folder, limit=15)
+                return True
+
+            if cmd == "/ask-files":
+                from spark_cli.main import ask_files_cmd
+
+                if not args:
+                    self.console.print('[yellow]Usage:[/yellow] /ask-files "<question>"')
+                else:
+                    ask_files_cmd(question=" ".join(args), limit=10)
+                return True
+
+            if cmd == "/recent":
+                from spark_cli.main import recent_cmd
+
+                r_days = 7
+                r_ext: Optional[str] = None
+                r_kind: Optional[str] = None
+                r_folder: Optional[str] = None
+                ri = 0
+                while ri < len(args):
+                    if args[ri] in ("--days", "-d") and ri + 1 < len(args):
+                        try:
+                            r_days = int(args[ri + 1])
+                        except ValueError:
+                            pass
+                        ri += 2
+                    elif args[ri] == "--ext" and ri + 1 < len(args):
+                        r_ext = args[ri + 1]
+                        ri += 2
+                    elif args[ri] == "--kind" and ri + 1 < len(args):
+                        r_kind = args[ri + 1]
+                        ri += 2
+                    elif args[ri] == "--folder" and ri + 1 < len(args):
+                        r_folder = args[ri + 1]
+                        ri += 2
+                    else:
+                        ri += 1
+                recent_cmd(days=r_days, ext=r_ext, kind=r_kind, folder=r_folder, limit=30)
+                return True
+
+            if cmd == "/duplicates":
+                from spark_cli.main import duplicates_cmd
+
+                duplicates_cmd(path=args[0] if args else None)
+                return True
+
+            if cmd == "/folder-summary":
+                from spark_cli.main import folder_summary_cmd
+
+                if not args:
+                    self.console.print("[yellow]Usage:[/yellow] /folder-summary <path>")
+                else:
+                    folder_summary_cmd(path=args[0])
                 return True
 
             self.console.print(

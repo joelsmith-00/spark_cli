@@ -80,6 +80,7 @@ CHAT_SLASH_COMMANDS: dict[str, str] = {
     "/plan": "Show last turn's plan (or /plan <task> to preview)",
     "/save": "Save session steps as a replayable YAML recipe (/save <name>)",
     "/letter": "Write a formal letter (/letter <request> [--local] [--yes])",
+    "/where": "Locate files in local index (/where <description>)",
     "/new-tab": "Open a new browser tab (/new-tab [url])",
     "/close": "Close the current browser tab",
     "/help": "Show chat slash commands",
@@ -461,6 +462,27 @@ class ChatRunner:
             )
             icon = f"[{GREEN}]✔[/]" if res.success else f"[{RED}]✘[/]"
             self.console.print(f"{icon} {res.message}")
+            return True
+
+        if cmd == "/where":
+            from spark_cli.index.query import check_index_health, render_file_results, search
+            from spark_cli.index.store import IndexStore
+
+            query_str = " ".join(args).strip()
+            if not query_str:
+                self.console.print(f"[{YELLOW}]Usage:[/] /where <description>")
+                return True
+            with IndexStore() as store:
+                health = check_index_health(store)
+                hits = search(query_str, store=store, provider=self.provider, rerank=False)
+            render_file_results(
+                hits,
+                title=f"⚡ Where: {query_str}",
+                console=self.console,
+                health_warning=health,
+                show_snippet=True,
+                prompt_open=False,
+            )
             return True
 
         self.console.print(
