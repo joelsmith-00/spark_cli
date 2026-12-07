@@ -385,6 +385,22 @@ index_exclude_app = typer.Typer(
 )
 index_app.add_typer(index_exclude_app, name="exclude")
 
+office_app = typer.Typer(
+    name="office",
+    help="Local allowlisted Word, Excel, PowerPoint, and PDF tools (non-destructive).",
+    add_completion=False,
+)
+app.add_typer(office_app, name="office")
+
+office_word_app = typer.Typer(name="word", help="Word (.docx) tools.", add_completion=False)
+office_excel_app = typer.Typer(name="excel", help="Excel (.xlsx / .csv) tools.", add_completion=False)
+office_pptx_app = typer.Typer(name="pptx", help="PowerPoint (.pptx) tools.", add_completion=False)
+office_pdf_app = typer.Typer(name="pdf", help="PDF tools.", add_completion=False)
+office_app.add_typer(office_word_app, name="word")
+office_app.add_typer(office_excel_app, name="excel")
+office_app.add_typer(office_pptx_app, name="pptx")
+office_app.add_typer(office_pdf_app, name="pdf")
+
 SITE_LOGIN_URLS: dict[str, str] = {
     "google": "https://accounts.google.com",
     "github": "https://github.com/login",
@@ -3746,6 +3762,368 @@ def folder_summary_cmd(
         for i, f in enumerate(summary["newest_files"], 1):
             console.print(f"  {i}. {f['path']}", soft_wrap=True, highlight=False)
     maybe_prompt_open_folder(summary["folder"], console=console)
+
+
+# ============================================================================
+# Stage 8E-1 Commands: Local Office and PDF Tools
+# ============================================================================
+
+
+def _print_office_result(title: str, res: dict[str, Any]) -> None:
+    """Render an Office/PDF operation summary or --dry-run preview cleanly."""
+    lines: list[str] = []
+    if res.get("dry_run"):
+        lines.append(f"[bold {YELLOW}]DRY RUN — no files written[/]")
+    for k, v in res.items():
+        if k in ("dry_run", "sheets"):
+            continue
+        if isinstance(v, list):
+            lines.append(f"[bold {CYAN}]{k}:[/] {', '.join(str(x) for x in v)}")
+        elif isinstance(v, dict):
+            lines.append(f"[bold {CYAN}]{k}:[/] {json.dumps(v)}")
+        elif v is not None:
+            lines.append(f"[bold {CYAN}]{k}:[/] {v}")
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"[bold {YELLOW}]{title}[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+
+
+@office_word_app.command(name="replace")
+def office_word_replace_cmd(
+    file: str = typer.Argument(..., help="Input .docx file path."),
+    find: str = typer.Option(..., "--find", help="Text to search for."),
+    replace: str = typer.Option(..., "--replace", help="Replacement text."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output .docx file path (default: <name>-edited.docx)."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview changes without writing."),
+) -> None:
+    """Replace text in a .docx copy while keeping formatting where possible."""
+    from spark_cli.office.word import replace_docx_text
+
+    print_banner()
+    try:
+        res = replace_docx_text(file, find, replace, out=out, dry_run=dry_run)
+        _print_office_result("⚡ Word Replace", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Word replace error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_word_app.command(name="fill")
+def office_word_fill_cmd(
+    file: str = typer.Argument(..., help="Template .docx file containing {{placeholders}}."),
+    data: str = typer.Option(..., "--data", help="JSON file with placeholder key-value pairs."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output .docx path (default: <name>-filled.docx)."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview changes without writing."),
+) -> None:
+    """Fill {{placeholders}} in a .docx template into a NEW file."""
+    from spark_cli.office.common import resolve_office_input
+    from spark_cli.office.word import fill_docx_placeholders
+
+    print_banner()
+    try:
+        data_path = resolve_office_input(data, action="word_fill_data")
+        payload = json.loads(data_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("JSON data file must contain an object of key/value pairs.")
+        res = fill_docx_placeholders(file, payload, out=out, dry_run=dry_run)
+        _print_office_result("⚡ Word Fill", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Word fill error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_word_app.command(name="merge")
+def office_word_merge_cmd(
+    files: list[str] = typer.Argument(..., help="Two or more .docx files to merge in order."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output merged .docx path."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview merge without writing."),
+) -> None:
+    """Merge several .docx files in order into a NEW .docx file."""
+    from spark_cli.office.word import merge_docx
+
+    print_banner()
+    try:
+        res = merge_docx(files, out=out, dry_run=dry_run)
+        _print_office_result("⚡ Word Merge", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, files[0] if files else "")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Word merge error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_excel_app.command(name="from-csv")
+def office_excel_from_csv_cmd(
+    csv_file: str = typer.Argument(..., help="Input CSV (or JSON list) file."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output .xlsx path."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview conversion without writing."),
+) -> None:
+    """Convert a CSV/JSON file into a formatted .xlsx workbook."""
+    from spark_cli.office.excel import csv_to_xlsx
+
+    print_banner()
+    try:
+        res = csv_to_xlsx(csv_file, out=out, dry_run=dry_run)
+        _print_office_result("⚡ Excel From CSV", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, csv_file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Excel conversion error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_excel_app.command(name="summarize")
+def office_excel_summarize_cmd(
+    file: str = typer.Argument(..., help="Input .xlsx file path."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output .xlsx path with SUM/AVERAGE/COUNT formulas."),
+    no_write: bool = typer.Option(False, "--no-write", help="Print stats only without creating a formula copy."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview summary without writing."),
+) -> None:
+    """Summarize an .xlsx workbook and add SUM/AVERAGE/COUNT formulas into a NEW copy."""
+    from spark_cli.office.excel import summarize_workbook
+
+    print_banner()
+    try:
+        res = summarize_workbook(file, out=out, write_formulas=not no_write, dry_run=dry_run)
+        _print_office_result("⚡ Excel Summarize", res)
+        for sh in res.get("sheets", []):
+            table = Table(
+                title=f"[bold {YELLOW}]Sheet: {sh['sheet']} ({sh['rows']} rows, {sh['columns']} cols)[/]",
+                box=box.ROUNDED,
+                border_style=PURPLE,
+                header_style=f"bold {YELLOW}",
+            )
+            table.add_column("Column", style=f"bold {CYAN}")
+            table.add_column("Count", justify="right")
+            table.add_column("Sum", justify="right")
+            table.add_column("Average", justify="right")
+            table.add_column("Min", justify="right")
+            table.add_column("Max", justify="right")
+            for col in sh.get("numeric_columns", []):
+                table.add_row(
+                    str(col["column"]),
+                    str(col["count"]),
+                    str(col["sum"]),
+                    str(col["average"]),
+                    str(col["min"]),
+                    str(col["max"]),
+                )
+            if sh.get("numeric_columns"):
+                console.print(table)
+    except PermissionError as err:
+        _handle_files_permission_error(err, file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Excel summarize error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_excel_app.command(name="clean")
+def office_excel_clean_cmd(
+    file: str = typer.Argument(..., help="Input .xlsx file path."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output cleaned .xlsx path."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview cleaning counts without writing."),
+) -> None:
+    """Trim spaces, drop empty rows, dedupe rows, and preserve formulas into a NEW .xlsx copy."""
+    from spark_cli.office.excel import clean_workbook
+
+    print_banner()
+    try:
+        res = clean_workbook(file, out=out, dry_run=dry_run)
+        _print_office_result("⚡ Excel Clean", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Excel clean error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_pptx_app.command(name="build")
+def office_pptx_build_cmd(
+    outline: str = typer.Argument(..., help="JSON outline file path."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output .pptx path."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview slide count without writing."),
+) -> None:
+    """Build a themed PowerPoint (.pptx) deck from a JSON outline."""
+    from spark_cli.office.pptx import build_deck
+
+    print_banner()
+    try:
+        res = build_deck(outline, out=out, dry_run=dry_run)
+        _print_office_result("⚡ PowerPoint Build", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, outline)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ PowerPoint build error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_pdf_app.command(name="merge")
+def office_pdf_merge_cmd(
+    files: list[str] = typer.Argument(..., help="Two or more PDF files to merge in order."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output merged PDF path."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview merge without writing."),
+) -> None:
+    """Merge multiple PDF files in order into a NEW PDF."""
+    from spark_cli.office.pdf import merge_pdfs
+
+    print_banner()
+    try:
+        res = merge_pdfs(files, out=out, dry_run=dry_run)
+        _print_office_result("⚡ PDF Merge", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, files[0] if files else "")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ PDF merge error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_pdf_app.command(name="split")
+def office_pdf_split_cmd(
+    file: str = typer.Argument(..., help="Input PDF path."),
+    ranges: Optional[str] = typer.Option(None, "--ranges", help="Comma-separated page ranges (e.g. '1-2,3-4')."),
+    out_dir: Optional[str] = typer.Option(None, "--out-dir", help="Output folder for split PDFs."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview split outputs without writing."),
+) -> None:
+    """Split a PDF by page ranges or into individual pages."""
+    from spark_cli.office.pdf import split_pdf
+
+    print_banner()
+    try:
+        res = split_pdf(file, ranges=ranges, out_dir=out_dir, dry_run=dry_run)
+        _print_office_result("⚡ PDF Split", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ PDF split error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_pdf_app.command(name="extract")
+def office_pdf_extract_cmd(
+    file: str = typer.Argument(..., help="Input PDF path."),
+    pages: str = typer.Option(..., "--pages", help="1-based page selection (e.g. '1,3-5')."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output PDF path."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview extraction without writing."),
+) -> None:
+    """Extract selected pages from a PDF into a NEW PDF."""
+    from spark_cli.office.pdf import extract_pages
+
+    print_banner()
+    try:
+        res = extract_pages(file, pages=pages, out=out, dry_run=dry_run)
+        _print_office_result("⚡ PDF Extract", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ PDF extract error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_pdf_app.command(name="rotate")
+def office_pdf_rotate_cmd(
+    file: str = typer.Argument(..., help="Input PDF path."),
+    degrees: int = typer.Option(90, "--degrees", help="Clockwise rotation in degrees (90, 180, 270)."),
+    pages: Optional[str] = typer.Option(None, "--pages", help="Optional 1-based pages to rotate (default all)."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output rotated PDF path."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview rotation without writing."),
+) -> None:
+    """Rotate PDF pages into a NEW PDF copy."""
+    from spark_cli.office.pdf import rotate_pdf
+
+    print_banner()
+    try:
+        res = rotate_pdf(file, degrees=degrees, pages=pages, out=out, dry_run=dry_run)
+        _print_office_result("⚡ PDF Rotate", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ PDF rotate error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_pdf_app.command(name="watermark")
+def office_pdf_watermark_cmd(
+    file: str = typer.Argument(..., help="Input PDF path."),
+    text: str = typer.Option(..., "--text", help="Watermark text to stamp on each page."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output watermarked PDF path."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview watermark without writing."),
+) -> None:
+    """Add a simple text watermark to a PDF into a NEW copy."""
+    from spark_cli.office.pdf import watermark_pdf
+
+    print_banner()
+    try:
+        res = watermark_pdf(file, text=text, out=out, dry_run=dry_run)
+        _print_office_result("⚡ PDF Watermark", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ PDF watermark error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_pdf_app.command(name="to-text")
+def office_pdf_to_text_cmd(
+    file: str = typer.Argument(..., help="Input PDF path."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output .txt path."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview extraction without writing."),
+) -> None:
+    """Extract text from a PDF into a NEW .txt file."""
+    from spark_cli.office.pdf import pdf_to_text
+
+    print_banner()
+    try:
+        res = pdf_to_text(file, out=out, dry_run=dry_run)
+        _print_office_result("⚡ PDF To Text", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ PDF to-text error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@office_app.command(name="convert")
+def office_convert_cmd(
+    file: str = typer.Argument(..., help="Input file path (.docx, .xlsx, .csv, .pptx, .pdf, .txt)."),
+    to: str = typer.Option(..., "--to", help="Target format: pdf | docx | xlsx | csv | txt."),
+    out: Optional[str] = typer.Option(None, "--out", help="Output file path."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview conversion without writing."),
+) -> None:
+    """Convert an office/PDF/CSV file into another format as a NEW file."""
+    from spark_cli.office.common import convert_office_file
+
+    print_banner()
+    try:
+        res = convert_office_file(file, to, out=out, dry_run=dry_run)
+        _print_office_result("⚡ Office Convert", res)
+    except PermissionError as err:
+        _handle_files_permission_error(err, file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Convert error:[/bold red] {err}")
+        raise typer.Exit(code=1)
 
 
 @queue_app.callback(invoke_without_command=True)
