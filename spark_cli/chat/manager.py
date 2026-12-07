@@ -79,6 +79,7 @@ CHAT_SLASH_COMMANDS: dict[str, str] = {
     "/undo-note": "Mark the last turn as undone in chat context",
     "/plan": "Show last turn's plan (or /plan <task> to preview)",
     "/save": "Save session steps as a replayable YAML recipe (/save <name>)",
+    "/letter": "Write a formal letter (/letter <request> [--local] [--yes])",
     "/new-tab": "Open a new browser tab (/new-tab [url])",
     "/close": "Close the current browser tab",
     "/help": "Show chat slash commands",
@@ -432,6 +433,34 @@ class ChatRunner:
             self.state.last_url = cur or self.state.last_url
             save_chat(self.state)
             self.console.print(f"[{CYAN}]Closed tab. Active URL: {cur or 'about:blank'}[/]")
+            return True
+
+        if cmd == "/letter":
+            from spark_cli.docs.letters.google_docs import GoogleDocLetterRecipe
+            from spark_cli.recipes.runner import run_recipe
+
+            use_local = "--local" in args
+            use_yes = "--yes" in args or "-y" in args
+            req_tokens = [a for a in args if a not in ("--local", "--yes", "-y")]
+            req_text = " ".join(req_tokens).strip()
+            if not req_text:
+                self.console.print(f"[{YELLOW}]Usage:[/] /letter \"<request>\" [--local] [--yes]")
+                return True
+            recipe = GoogleDocLetterRecipe()
+            res = await run_recipe(
+                recipe,
+                {"request": req_text, "local": use_local, "yes": use_yes},
+                session=None if use_local else self.session,
+                provider=self.provider,
+                config=self.config,
+                ui=self.console,
+                headless=self.session.headless,
+                yolo=self.yolo,
+                profile=self.state.profile,
+                no_dashboard=self.no_dashboard,
+            )
+            icon = f"[{GREEN}]✔[/]" if res.success else f"[{RED}]✘[/]"
+            self.console.print(f"{icon} {res.message}")
             return True
 
         self.console.print(

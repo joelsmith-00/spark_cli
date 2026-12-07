@@ -197,6 +197,7 @@ async def run_recipe(
         dashboard.start()
 
     owns_session = session is None
+    skip_browser_launch = bool(spec.get("local")) and owns_session
     active_session = session or BrowserSession(
         profile=active_profile,
         headless=effective_headless,
@@ -206,7 +207,7 @@ async def run_recipe(
 
     result: RecipeResult
     try:
-        if owns_session:
+        if owns_session and not skip_browser_launch:
             await active_session.start()
 
         result = await recipe.execute(
@@ -246,7 +247,7 @@ async def run_recipe(
         )
     finally:
         dashboard.stop()
-        if owns_session:
+        if owns_session and not skip_browser_launch:
             await active_session.close()
 
     total_dur = round(time.monotonic() - t0, 3)
@@ -319,6 +320,32 @@ async def try_route_and_run_recipe(
     except ValueError as err:
         console.print(f"[{YELLOW}]Recipe '{recipe.name}' skipped ({err}); using generic agent loop.[/]")
         return None
+
+    if recipe.name in ("google-doc-letter", "meeting-minutes", "notice", "report-outline"):
+        extracted["yes"] = yes
+        try:
+            return await run_recipe(
+                recipe,
+                extracted,
+                session=session,
+                provider=provider,
+                config=config,
+                ui=console,
+                headless=headless,
+                yolo=yolo,
+                profile=profile,
+                out_dir=out_dir,
+                no_dashboard=no_dashboard,
+            )
+        except ValueError as err:
+            if "cancelled" in str(err).lower():
+                return RecipeResult(
+                    success=True,
+                    recipe_name=recipe.name,
+                    message="Cancelled by user.",
+                    outputs={"cancelled": True},
+                )
+            raise
 
     confirm_status: dict[str, str] = {}
     approved, final_inputs = confirm_recipe_inputs(

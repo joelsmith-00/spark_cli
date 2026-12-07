@@ -235,11 +235,419 @@ def is_forbidden_share_action(action_label: str) -> bool:
     return any(tok in low for tok in ("share", "collaborator", "invite", "anyone with the link"))
 
 
+async def execute_google_docs_build(
+    *,
+    recipe_name: str,
+    doc_title: str,
+    full_text: str,
+    bold_target: str,
+    target_url: str,
+    fmt: str,
+    download_dir: Optional[str],
+    yes: bool,
+    copy: bool,
+    open_folder: bool,
+    session: BrowserSession,
+    ui: Console,
+    provider: Optional[BaseProvider] = None,
+    config: Optional[SparkConfig] = None,
+    context: Optional[dict[str, Any]] = None,
+) -> RecipeResult:
+    """Shared deterministic 9-step Google Docs creator, exporter, and verifier."""
+    from spark_cli.docs.local_builder import (
+        record_docs_failure,
+        reset_docs_failures,
+        save_output_mirror,
+        should_suggest_local_fallback,
+    )
+
+    ctx = context or {}
+    dashboard = ctx.get("dashboard")
+    logger = ctx.get("logger")
+    yolo = bool(ctx.get("yolo", False))
+    cfg = config or load_config()
+    run_id = logger.run_id if logger else datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    dl_dir = resolve_letters_download_dir(
+        download_dir or None,
+        yes=yes,
+        console=ui,
+    )
+
+    docs_risk = Risk(
+        level=RiskLevel.CAUTION,
+        kind="create_edit",
+        reason=f"Create and type '{doc_title}' in Google Docs (no sharing/collaborators).",
+        element_label=doc_title,
+    )
+
+    async def _step_open(sess: BrowserSession, state: dict[str, Any]) -> str:
+        if is_forbidden_share_action(target_url):
+            raise NonRetryableStepError("Refused: Docs sharing URLs are blocked.")
+        landed = await sess.goto(target_url)
+        if "docs.new" in target_url and "/document/" not in landed:
+            landed = await sess.goto("https://docs.google.com/document/create?hl=en")
+        blocker = await detect_blocker(sess.page)
+        if blocker is not None:
+            ui.print(
+                f"[{YELLOW}]Sign-in/verification required ({blocker}). "
+                "Run `spark login google` or sign in now.[/]"
+            )
+            await wait_for_human(sess, blocker, console=ui)
+            landed = sess.page.url
+        state["doc_url"] = landed
+        return f"Opened {landed}"
+
+    async def _check_open(sess: BrowserSession, _state: dict[str, Any], _res: Any) -> bool:
+        return await detect_blocker(sess.page) is None
+
+    async def _step_wait_editor(sess: BrowserSession, _state: dict[str, Any]) -> str:
+        for _ in range(20):
+            title_loc = await _find_title_input(sess.page)
+            focused_ok = await _focus_docs_editor(sess.page)
+            if title_loc is not None or focused_ok:
+                return "Google Docs editor ready."
+            await asyncio.sleep(0.35)
+        raise RuntimeError("Google Docs editor surface or title box did not appear.")
+
+    async def _step_set_title(sess: BrowserSession, state: dict[str, Any]) -> str:
+        title_loc = await _find_title_input(sess.page)
+        if title_loc is None:
+            raise RuntimeError("Could not locate Document title ('Rename') input via ARIA label.")
+        await title_loc.click(timeout=3000)
+        await title_loc.fill(doc_title, timeout=3000)
+        await title_loc.press("Enter", timeout=3000)
+        await asyncio.sleep(0.2)
+        state["title"] = doc_title
+        return f"Set title '{doc_title}'."
+
+    async def _check_title(sess: BrowserSession, _state: dict[str, Any], _res: Any) -> bool:
+        title_loc = await _find_title_input(sess.page)
+        if title_loc is None:
+            return False
+        try:
+            val = await title_loc.input_value(timeout=2000)
+            return doc_title[:12] in val or val.strip() == doc_title
+        except Exception:
+            return True
+
+    async def _step_type_content(sess: BrowserSession, state: dict[str, Any]) -> str:
+        focused = await _focus_docs_editor(sess.page)
+        if not focused:
+            raise RuntimeError("Could not focus Google Docs editor surface via ARIA role/label.")
+
+        lines = full_text.splitlines()
+        typed_chars = 0
+        for idx, ln in enumerate(lines):
+            if ln:
+                for offset in range(0, len(ln), 120):
+                    chunk = ln[offset : offset + 120]
+                    await sess.page.keyboard.type(chunk, delay=4)
+                    typed_chars += len(chunk)
+            if idx < len(lines) - 1:
+                await sess.page.keyboard.press("Enter")
+
+        await asyncio.sleep(0.25)
+        state["typed_chars"] = typed_chars
+        return f"Typed {len(lines)} lines ({typed_chars} chars) into editor."
+
+    async def _check_type(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+        try:
+            snap = await take_snapshot(sess.page, include_screenshot=False)
+            vis = (snap.visible_text or "").lower()
+            if bold_target.lower()[:20] in vis:
+                return True
+            txt_len = await sess.page.evaluate(
+                "() => { const ed = document.querySelector('[role=\"textbox\"][aria-label*=\"Document\" i],[contenteditable=\"true\"]:not([role=\"combobox\"])'); return ed ? (ed.innerText || '').trim().length : 0; }"
+            )
+            if int(txt_len) >= max(20, len(bold_target)):
+                return True
+            if await _is_editor_focused(sess.page) and int(state.get("typed_chars") or 0) >= max(20, len(bold_target)):
+                return True
+            return False
+        except Exception:
+            return False
+
+    async def _step_format(sess: BrowserSession, _state: dict[str, Any]) -> str:
+        focused = await _is_editor_focused(sess.page) or await _focus_docs_editor(sess.page)
+        if not focused:
+            raise RuntimeError("Cannot apply formatting: editor unfocused.")
+        await sess.page.keyboard.press("Control+Home")
+        lines = full_text.splitlines()
+        subj_idx = next((i for i, l in enumerate(lines) if bold_target and bold_target in l), 0)
+        for _ in range(subj_idx):
+            await sess.page.keyboard.press("ArrowDown")
+        await sess.page.keyboard.press("Home")
+        await sess.page.keyboard.press("Shift+End")
+        await sess.page.keyboard.press("Control+b")
+        await sess.page.keyboard.press("Control+Shift+l")
+        await asyncio.sleep(0.15)
+        return "Applied minimal keyboard-only formatting (bold line, left-align)."
+
+    async def _step_wait_autosave(sess: BrowserSession, _state: dict[str, Any]) -> str:
+        for _ in range(25):
+            for txt in ("Saved to Drive", "All changes saved in Drive", "Document status: Saved"):
+                loc = sess.page.get_by_text(txt, exact=False).first
+                try:
+                    if await loc.count() > 0 and await loc.is_visible():
+                        return f"Autosave confirmed: '{txt}'."
+                except Exception:
+                    pass
+                aria_loc = sess.page.locator(f'[aria-label*="{txt}" i]').first
+                try:
+                    if await aria_loc.count() > 0:
+                        return f"Autosave confirmed: '{txt}'."
+                except Exception:
+                    pass
+            await asyncio.sleep(0.35)
+        saving_loc = sess.page.get_by_text("Saving...", exact=False).first
+        if await saving_loc.count() > 0 and await saving_loc.is_visible():
+            raise RuntimeError("Google Docs autosave stayed stuck in 'Saving...'.")
+        return "Autosave check completed."
+
+    async def _step_capture_url(sess: BrowserSession, state: dict[str, Any]) -> str:
+        cur_url = sess.page.url
+        state["doc_url"] = cur_url
+        return f"Docs URL: {cur_url}"
+
+    async def _step_download(sess: BrowserSession, state: dict[str, Any]) -> str:
+        downloaded: list[str] = []
+        want_docx = fmt in ("docx", "both")
+        want_pdf = fmt in ("pdf", "both")
+
+        async def _trigger_menu_download(item_regex: str, ext: str) -> Path:
+            opt = sess.page.get_by_role("menuitem", name=re.compile(item_regex, re.I)).first
+            if await opt.count() == 0:
+                opt = sess.page.get_by_text(re.compile(item_regex, re.I)).first
+
+            already_open = False
+            try:
+                already_open = await opt.count() > 0 and await opt.is_visible()
+            except Exception:
+                already_open = False
+
+            if not already_open:
+                dl_menu = sess.page.get_by_role("menuitem", name=re.compile(r"Download", re.I)).first
+                dl_open = False
+                try:
+                    dl_open = await dl_menu.count() > 0 and await dl_menu.is_visible()
+                except Exception:
+                    dl_open = False
+
+                if not dl_open:
+                    file_btn = sess.page.get_by_role("menuitem", name=re.compile(r"^File$", re.I)).first
+                    if await file_btn.count() == 0:
+                        file_btn = sess.page.get_by_role("button", name=re.compile(r"^File$", re.I)).first
+                    await file_btn.click(timeout=4000)
+
+                await dl_menu.hover(timeout=3000)
+                try:
+                    if not (await opt.count() > 0 and await opt.is_visible()):
+                        await dl_menu.click(timeout=2000)
+                except Exception:
+                    pass
+
+                opt = sess.page.get_by_role("menuitem", name=re.compile(item_regex, re.I)).first
+                if await opt.count() == 0:
+                    opt = sess.page.get_by_text(re.compile(item_regex, re.I)).first
+
+            async with sess.page.expect_download(timeout=15_000) as dl_info:
+                await opt.click(timeout=4000)
+            download = await dl_info.value
+            clean_name = sanitize_doc_filename(doc_title, ext)
+            out_path = check_path(dl_dir / clean_name, mode="write")
+            await download.save_as(str(out_path))
+            try:
+                save_output_mirror(out_path, category="documents")
+            except Exception:
+                pass
+            return out_path
+
+        if want_docx:
+            p_docx = await _trigger_menu_download(r"Microsoft Word|\.docx", "docx")
+            state["docx_path"] = str(p_docx)
+            downloaded.append(str(p_docx))
+
+        if want_pdf:
+            p_pdf = await _trigger_menu_download(r"PDF Document|\.pdf", "pdf")
+            state["pdf_path"] = str(p_pdf)
+            downloaded.append(str(p_pdf))
+
+        state["downloaded_files"] = downloaded
+        log_audit_event(
+            run_id,
+            f"docs_download {fmt}",
+            RiskLevel.CAUTION.value,
+            "executed",
+            f"Downloaded {', '.join(downloaded)}",
+            url=state.get("doc_url", target_url),
+        )
+        return f"Downloaded: {', '.join(downloaded)}"
+
+    async def _step_verify_docx(_sess: BrowserSession, state: dict[str, Any]) -> str:
+        docx_raw = state.get("docx_path")
+        if not docx_raw:
+            return "Skipped .docx check (PDF-only mode)."
+        ok, msg = verify_docx_matches_text(Path(docx_raw), full_text)
+        state["verification"] = msg
+        if not ok:
+            raise NonRetryableStepError(
+                f"{msg}. Suggest retrying 'Type document content' or run with --local fallback."
+            )
+        return msg
+
+    steps = [
+        Step(
+            name="Open Google Docs",
+            action_fn=_step_open,
+            check_fn=_check_open,
+            max_retries=2,
+            fallback_goal=f"Open {target_url} and resolve any prompt safely (do NOT click Share)",
+        ),
+        Step(
+            name="Wait for editor ready",
+            action_fn=_step_wait_editor,
+            max_retries=2,
+            fallback_goal="Wait until the Google Docs document editor and title box are visible",
+        ),
+        Step(
+            name="Set document title",
+            action_fn=_step_set_title,
+            check_fn=_check_title,
+            max_retries=2,
+            fallback_goal=f"Set the document title input ('Rename') to '{doc_title}'",
+            risk_hint=docs_risk,
+        ),
+        Step(
+            name="Type document content",
+            action_fn=_step_type_content,
+            check_fn=_check_type,
+            max_retries=2,
+            fallback_goal="Focus the document editor textbox and type the approved document content",
+        ),
+        Step(
+            name="Apply minimal formatting",
+            action_fn=_step_format,
+            max_retries=2,
+            fallback_goal="Ensure left alignment and bold formatting on the Subject/Heading line",
+        ),
+        Step(
+            name="Wait for autosave",
+            action_fn=_step_wait_autosave,
+            max_retries=2,
+            fallback_goal="Wait until 'Saved to Drive' appears in the Docs header",
+        ),
+        Step(
+            name="Capture Google Docs URL",
+            action_fn=_step_capture_url,
+            max_retries=2,
+            fallback_goal="Read the active browser URL (do not open Share dialog)",
+        ),
+        Step(
+            name="Download Word (.docx) & PDF",
+            action_fn=_step_download,
+            max_retries=2,
+            fallback_goal="Open File > Download and download Microsoft Word (.docx) / PDF",
+        ),
+        Step(
+            name="Verify downloaded .docx",
+            action_fn=_step_verify_docx,
+            max_retries=0,
+        ),
+    ]
+
+    state: dict[str, Any] = {}
+    all_ok, progress, final_state, step_results = await execute_recipe_steps(
+        recipe_name,
+        steps,
+        {"url": target_url, "doc_title": doc_title, "format": fmt},
+        session,
+        provider=provider,
+        config=cfg,
+        ui=ui,
+        dashboard=dashboard,
+        logger=logger,
+        state=state,
+        yolo=yolo,
+    )
+
+    failed_shot: Optional[str] = None
+    success = bool(all_ok and progress.status == "completed")
+    if success:
+        reset_docs_failures()
+    else:
+        record_docs_failure()
+        shot_path = _save_debug_screenshot(session.page, "failed_step")
+        if shot_path:
+            try:
+                raw_png = await session.screenshot(full_page=False)
+                Path(shot_path).write_bytes(raw_png)
+                failed_shot = shot_path
+            except Exception:
+                failed_shot = None
+
+    doc_url = str(final_state.get("doc_url") or "")
+    dl_files = list(final_state.get("downloaded_files") or [])
+    copied = copy and bool(doc_url) and copy_to_clipboard(doc_url)
+
+    if open_folder and dl_dir.exists():
+        try:
+            open_path(str(dl_dir))
+        except Exception:
+            pass
+
+    failed_step_msg = next((s.message for s in reversed(step_results) if not s.ok), "")
+    summary_lines = [
+        f"[bold {CYAN}]Title:[/] {doc_title}",
+        f"[bold {CYAN}]Docs URL:[/] {doc_url or '-'}"
+        + (" [dim](copied)[/dim]" if copied else ""),
+        f"[bold {CYAN}]Downloads:[/] {', '.join(dl_files) if dl_files else str(dl_dir)}",
+        f"[bold {CYAN}]Verification:[/] {final_state.get('verification', 'not run')}",
+    ]
+    if failed_shot:
+        summary_lines.append(f"[bold {RED}]Debug Screenshot:[/] {failed_shot}")
+    if not success and should_suggest_local_fallback():
+        summary_lines.append(
+            f"[{YELLOW}]Suggestion: Google Docs failed repeatedly — re-run with --local to build A4 .docx and PDF locally.[/]"
+        )
+    ui.print(
+        Panel(
+            "\n".join(summary_lines),
+            title=f"[bold {YELLOW}]⚡ Google Docs Result[/]",
+            box=box.ROUNDED,
+            border_style=GREEN if success else RED,
+        )
+    )
+
+    return RecipeResult(
+        success=success,
+        recipe_name=recipe_name,
+        message=(
+            f"Created & verified '{doc_title}' in Google Docs."
+            if success
+            else f"Google Docs step failed: {failed_step_msg}"
+        ),
+        files=dl_files,
+        steps_run=len(step_results),
+        outputs={
+            "title": doc_title,
+            "doc_url": doc_url,
+            "downloaded_files": dl_files,
+            "docx_path": final_state.get("docx_path"),
+            "pdf_path": final_state.get("pdf_path"),
+            "verification": final_state.get("verification"),
+            "copied_to_clipboard": copied,
+            "failed_screenshot": failed_shot,
+            "suggest_local": (not success and should_suggest_local_fallback()),
+        },
+    )
+
+
 class GoogleDocLetterRecipe(Recipe):
     """Built-in deterministic Google Docs letter builder with download and .docx verification."""
 
     name = "google-doc-letter"
-    description = "Write a formal letter in Google Docs, download Word/PDF, and verify content"
+    description = "Write a formal letter in Google Docs (or --local .docx/PDF) and verify content"
     keywords = [
         "google doc letter",
         "google docs letter",
@@ -247,8 +655,13 @@ class GoogleDocLetterRecipe(Recipe):
         "write leave letter",
         "write a permission letter",
         "write a resignation letter",
+        "permission letter",
+        "resignation letter",
+        "complaint letter",
         "bonafide letter",
+        "bonafide certificate",
         "recommendation letter",
+        "write a letter",
         "formal letter",
         "leave letter",
     ]
@@ -259,6 +672,7 @@ class GoogleDocLetterRecipe(Recipe):
         RecipeInput(name="tone", type="str", description="formal | respectful | firm", default="formal", required=False),
         RecipeInput(name="language", type="str", description="Letter language", default="English", required=False),
         RecipeInput(name="format", type="str", description="docx | pdf | both", default="both", required=False),
+        RecipeInput(name="local", type="bool", description="Build locally as A4 .docx/.pdf without Google Docs", default=False, required=False),
         RecipeInput(name="download_dir", type="str", description="Allowlisted download directory", default="", required=False),
         RecipeInput(name="copy", type="bool", description="Copy Google Docs URL to clipboard", default=False, required=False),
         RecipeInput(name="open_folder", type="bool", description="Open download folder afterwards", default=False, required=False),
@@ -266,6 +680,8 @@ class GoogleDocLetterRecipe(Recipe):
     ]
 
     def step_names(self, spec: Optional[dict[str, Any]] = None) -> list[str]:
+        if spec and spec.get("local"):
+            return ["Build A4 .docx locally", "Convert to PDF", "Verify .docx"]
         return [
             "Open Google Docs",
             "Wait for editor ready",
@@ -329,6 +745,7 @@ class GoogleDocLetterRecipe(Recipe):
             "letter_spec": letter_spec.model_dump(),
             "letter_text": render_letter_text(letter_spec),
             "format": fmt,
+            "local": bool(inputs.get("local")),
             "download_dir": str(inputs.get("download_dir") or ""),
             "copy": bool(inputs.get("copy")),
             "open_folder": bool(inputs.get("open_folder")),
@@ -345,383 +762,61 @@ class GoogleDocLetterRecipe(Recipe):
         config: Optional[SparkConfig] = None,
         context: Optional[dict[str, Any]] = None,
     ) -> RecipeResult:
-        ctx = context or {}
-        dashboard = ctx.get("dashboard")
-        logger = ctx.get("logger")
-        yolo = bool(ctx.get("yolo", False))
-        cfg = config or load_config()
-        run_id = logger.run_id if logger else datetime.now().strftime("%Y%m%d_%H%M%S")
-
         letter_spec = LetterSpec(**spec["letter_spec"])
         full_text = str(spec["letter_text"])
         doc_title = str(spec["doc_title"])
-        target_url = str(spec["url"])
         fmt = str(spec.get("format") or "both")
         yes = bool(spec.get("yes", False))
 
-        dl_dir = resolve_letters_download_dir(
-            spec.get("download_dir") or None,
-            yes=yes,
-            console=ui,
-        )
+        if spec.get("local"):
+            from spark_cli.docs.local_builder import build_letter_locally
 
-        # Explicitly record and enforce that Docs create_edit uses trusted CAUTION, never Share
-        docs_risk = Risk(
-            level=RiskLevel.CAUTION,
-            kind="create_edit",
-            reason=f"Create and type '{doc_title}' in Google Docs (no sharing/collaborators).",
-            element_label=doc_title,
-        )
-
-        async def _step_open(sess: BrowserSession, state: dict[str, Any]) -> str:
-            if is_forbidden_share_action(target_url):
-                raise NonRetryableStepError("Refused: Docs sharing URLs are blocked.")
-            landed = await sess.goto(target_url)
-            if "docs.new" in target_url and "/document/" not in landed:
-                landed = await sess.goto("https://docs.google.com/document/create?hl=en")
-            blocker = await detect_blocker(sess.page)
-            if blocker is not None:
-                ui.print(
-                    f"[{YELLOW}]Sign-in/verification required ({blocker}). "
-                    "Run `spark login google` or sign in now.[/]"
-                )
-                await wait_for_human(sess, blocker, console=ui)
-                landed = sess.page.url
-            state["doc_url"] = landed
-            return f"Opened {landed}"
-
-        async def _check_open(sess: BrowserSession, _state: dict[str, Any], _res: Any) -> bool:
-            return await detect_blocker(sess.page) is None
-
-        async def _step_wait_editor(sess: BrowserSession, _state: dict[str, Any]) -> str:
-            for _ in range(20):
-                title_loc = await _find_title_input(sess.page)
-                focused_ok = await _focus_docs_editor(sess.page)
-                if title_loc is not None or focused_ok:
-                    return "Google Docs editor ready."
-                await asyncio.sleep(0.35)
-            raise RuntimeError("Google Docs editor surface or title box did not appear.")
-
-        async def _step_set_title(sess: BrowserSession, state: dict[str, Any]) -> str:
-            title_loc = await _find_title_input(sess.page)
-            if title_loc is None:
-                raise RuntimeError("Could not locate Document title ('Rename') input via ARIA label.")
-            await title_loc.click(timeout=3000)
-            await title_loc.fill(doc_title, timeout=3000)
-            await title_loc.press("Enter", timeout=3000)
-            await asyncio.sleep(0.2)
-            state["title"] = doc_title
-            return f"Set title '{doc_title}'."
-
-        async def _check_title(sess: BrowserSession, _state: dict[str, Any], _res: Any) -> bool:
-            title_loc = await _find_title_input(sess.page)
-            if title_loc is None:
-                return False
-            try:
-                val = await title_loc.input_value(timeout=2000)
-                return doc_title[:12] in val or val.strip() == doc_title
-            except Exception:
-                return True
-
-        async def _step_type_content(sess: BrowserSession, state: dict[str, Any]) -> str:
-            focused = await _focus_docs_editor(sess.page)
-            if not focused:
-                raise RuntimeError("Could not focus Google Docs editor surface via ARIA role/label.")
-
-            lines = full_text.splitlines()
-            typed_chars = 0
-            # Type line by line in moderate chunks with real keyboard input (no HTML pasting)
-            for idx, ln in enumerate(lines):
-                if ln:
-                    for offset in range(0, len(ln), 120):
-                        chunk = ln[offset : offset + 120]
-                        await sess.page.keyboard.type(chunk, delay=4)
-                        typed_chars += len(chunk)
-                if idx < len(lines) - 1:
-                    await sess.page.keyboard.press("Enter")
-
-            await asyncio.sleep(0.25)
-            state["typed_chars"] = typed_chars
-            return f"Typed {len(lines)} lines ({typed_chars} chars) into editor."
-
-        async def _check_type(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
-            try:
-                snap = await take_snapshot(sess.page, include_screenshot=False)
-                vis = (snap.visible_text or "").lower()
-                if letter_spec.subject.lower()[:20] in vis:
-                    return True
-                txt_len = await sess.page.evaluate(
-                    "() => { const ed = document.querySelector('[role=\"textbox\"][aria-label*=\"Document\" i],[contenteditable=\"true\"]:not([role=\"combobox\"])'); return ed ? (ed.innerText || '').trim().length : 0; }"
-                )
-                if int(txt_len) >= max(20, len(letter_spec.subject)):
-                    return True
-                # Real Google Docs canvas mode routes typing via docs-texteventtarget-iframe
-                if await _is_editor_focused(sess.page) and int(state.get("typed_chars") or 0) >= max(20, len(letter_spec.subject)):
-                    return True
-                return False
-            except Exception:
-                return False
-
-        async def _step_format(sess: BrowserSession, _state: dict[str, Any]) -> str:
-            focused = await _is_editor_focused(sess.page) or await _focus_docs_editor(sess.page)
-            if not focused:
-                raise RuntimeError("Cannot apply formatting: editor unfocused.")
-            # Apply left alignment + bold on Subject line via keyboard shortcuts only
-            await sess.page.keyboard.press("Control+Home")
-            lines = full_text.splitlines()
-            subj_idx = next((i for i, l in enumerate(lines) if l.startswith("Subject:")), 0)
-            for _ in range(subj_idx):
-                await sess.page.keyboard.press("ArrowDown")
-            await sess.page.keyboard.press("Home")
-            await sess.page.keyboard.press("Shift+End")
-            await sess.page.keyboard.press("Control+b")
-            await sess.page.keyboard.press("Control+Shift+l")
-            await asyncio.sleep(0.15)
-            return "Applied minimal keyboard-only formatting (bold Subject, left-align)."
-
-        async def _step_wait_autosave(sess: BrowserSession, _state: dict[str, Any]) -> str:
-            for _ in range(25):
-                for txt in ("Saved to Drive", "All changes saved in Drive", "Document status: Saved"):
-                    loc = sess.page.get_by_text(txt, exact=False).first
-                    try:
-                        if await loc.count() > 0 and await loc.is_visible():
-                            return f"Autosave confirmed: '{txt}'."
-                    except Exception:
-                        pass
-                    aria_loc = sess.page.locator(f'[aria-label*="{txt}" i]').first
-                    try:
-                        if await aria_loc.count() > 0:
-                            return f"Autosave confirmed: '{txt}'."
-                    except Exception:
-                        pass
-                await asyncio.sleep(0.35)
-            # Fail if explicit 'Saving...' stays stuck
-            saving_loc = sess.page.get_by_text("Saving...", exact=False).first
-            if await saving_loc.count() > 0 and await saving_loc.is_visible():
-                raise RuntimeError("Google Docs autosave stayed stuck in 'Saving...'.")
-            return "Autosave check completed."
-
-        async def _step_capture_url(sess: BrowserSession, state: dict[str, Any]) -> str:
-            cur_url = sess.page.url
-            state["doc_url"] = cur_url
-            return f"Docs URL: {cur_url}"
-
-        async def _step_download(sess: BrowserSession, state: dict[str, Any]) -> str:
-            downloaded: list[str] = []
-            want_docx = fmt in ("docx", "both")
-            want_pdf = fmt in ("pdf", "both")
-
-            async def _trigger_menu_download(item_regex: str, ext: str) -> Path:
-                opt = sess.page.get_by_role("menuitem", name=re.compile(item_regex, re.I)).first
-                if await opt.count() == 0:
-                    opt = sess.page.get_by_text(re.compile(item_regex, re.I)).first
-
-                already_open = False
-                try:
-                    already_open = await opt.count() > 0 and await opt.is_visible()
-                except Exception:
-                    already_open = False
-
-                if not already_open:
-                    dl_menu = sess.page.get_by_role("menuitem", name=re.compile(r"Download", re.I)).first
-                    dl_open = False
-                    try:
-                        dl_open = await dl_menu.count() > 0 and await dl_menu.is_visible()
-                    except Exception:
-                        dl_open = False
-
-                    if not dl_open:
-                        file_btn = sess.page.get_by_role("menuitem", name=re.compile(r"^File$", re.I)).first
-                        if await file_btn.count() == 0:
-                            file_btn = sess.page.get_by_role("button", name=re.compile(r"^File$", re.I)).first
-                        await file_btn.click(timeout=4000)
-
-                    await dl_menu.hover(timeout=3000)
-                    try:
-                        if not (await opt.count() > 0 and await opt.is_visible()):
-                            await dl_menu.click(timeout=2000)
-                    except Exception:
-                        pass
-
-                    opt = sess.page.get_by_role("menuitem", name=re.compile(item_regex, re.I)).first
-                    if await opt.count() == 0:
-                        opt = sess.page.get_by_text(re.compile(item_regex, re.I)).first
-
-                async with sess.page.expect_download(timeout=15_000) as dl_info:
-                    await opt.click(timeout=4000)
-                download = await dl_info.value
-                clean_name = sanitize_doc_filename(doc_title, ext)
-                out_path = check_path(dl_dir / clean_name, mode="write")
-                await download.save_as(str(out_path))
-                return out_path
-
-            if want_docx:
-                p_docx = await _trigger_menu_download(r"Microsoft Word|\.docx", "docx")
-                state["docx_path"] = str(p_docx)
-                downloaded.append(str(p_docx))
-
-            if want_pdf:
-                p_pdf = await _trigger_menu_download(r"PDF Document|\.pdf", "pdf")
-                state["pdf_path"] = str(p_pdf)
-                downloaded.append(str(p_pdf))
-
-            state["downloaded_files"] = downloaded
-            log_audit_event(
-                run_id,
-                f"docs_download {fmt}",
-                RiskLevel.CAUTION.value,
-                "executed",
-                f"Downloaded {', '.join(downloaded)}",
-                url=state.get("doc_url", target_url),
+            out = build_letter_locally(
+                letter_spec,
+                fmt=fmt,
+                download_dir=spec.get("download_dir") or None,
+                yes=yes,
+                console=ui,
             )
-            return f"Downloaded: {', '.join(downloaded)}"
-
-        async def _step_verify_docx(_sess: BrowserSession, state: dict[str, Any]) -> str:
-            docx_raw = state.get("docx_path")
-            if not docx_raw:
-                return "Skipped .docx check (PDF-only mode)."
-            ok, msg = verify_docx_matches_text(Path(docx_raw), full_text)
-            state["verification"] = msg
-            if not ok:
-                raise NonRetryableStepError(
-                    f"{msg}. Suggest retrying 'Type letter content' or run with --local fallback."
-                )
-            return msg
-
-        steps = [
-            Step(
-                name="Open Google Docs",
-                action_fn=_step_open,
-                check_fn=_check_open,
-                max_retries=2,
-                fallback_goal=f"Open {target_url} and resolve any prompt safely (do NOT click Share)",
-            ),
-            Step(
-                name="Wait for editor ready",
-                action_fn=_step_wait_editor,
-                max_retries=2,
-                fallback_goal="Wait until the Google Docs document editor and title box are visible",
-            ),
-            Step(
-                name="Set document title",
-                action_fn=_step_set_title,
-                check_fn=_check_title,
-                max_retries=2,
-                fallback_goal=f"Set the document title input ('Rename') to '{doc_title}'",
-                risk_hint=docs_risk,
-            ),
-            Step(
-                name="Type letter content",
-                action_fn=_step_type_content,
-                check_fn=_check_type,
-                max_retries=2,
-                fallback_goal="Focus the document editor textbox and type the approved letter content",
-            ),
-            Step(
-                name="Apply minimal formatting",
-                action_fn=_step_format,
-                max_retries=2,
-                fallback_goal="Ensure left alignment and bold formatting on the Subject line",
-            ),
-            Step(
-                name="Wait for autosave",
-                action_fn=_step_wait_autosave,
-                max_retries=2,
-                fallback_goal="Wait until 'Saved to Drive' appears in the Docs header",
-            ),
-            Step(
-                name="Capture Google Docs URL",
-                action_fn=_step_capture_url,
-                max_retries=2,
-                fallback_goal="Read the active browser URL (do not open Share dialog)",
-            ),
-            Step(
-                name="Download Word (.docx) & PDF",
-                action_fn=_step_download,
-                max_retries=2,
-                fallback_goal="Open File > Download and download Microsoft Word (.docx) / PDF",
-            ),
-            Step(
-                name="Verify downloaded .docx",
-                action_fn=_step_verify_docx,
-                max_retries=0,
-            ),
-        ]
-
-        state: dict[str, Any] = {}
-        all_ok, progress, final_state, step_results = await execute_recipe_steps(
-            self.name,
-            steps,
-            {"url": target_url, "doc_title": doc_title, "format": fmt},
-            session,
-            provider=provider,
-            config=cfg,
-            ui=ui,
-            dashboard=dashboard,
-            logger=logger,
-            state=state,
-            yolo=yolo,
-        )
-
-        failed_shot: Optional[str] = None
-        if not all_ok or progress.status != "completed":
-            shot_path = _save_debug_screenshot(session.page, "failed_step")
-            if shot_path:
+            files_list = list(out.get("files") or [])
+            if spec.get("open_folder") and files_list:
                 try:
-                    raw_png = await session.screenshot(full_page=False)
-                    Path(shot_path).write_bytes(raw_png)
-                    failed_shot = shot_path
+                    open_path(str(Path(files_list[0]).parent))
                 except Exception:
-                    failed_shot = None
-
-        doc_url = str(final_state.get("doc_url") or "")
-        dl_files = list(final_state.get("downloaded_files") or [])
-        copied = bool(spec.get("copy")) and bool(doc_url) and copy_to_clipboard(doc_url)
-
-        if spec.get("open_folder") and dl_dir.exists():
-            try:
-                open_path(str(dl_dir))
-            except Exception:
-                pass
-
-        success = bool(all_ok and progress.status == "completed")
-        failed_step_msg = next((s.message for s in reversed(step_results) if not s.ok), "")
-        summary_lines = [
-            f"[bold {CYAN}]Title:[/] {doc_title}",
-            f"[bold {CYAN}]Docs URL:[/] {doc_url or '-'}"
-            + (" [dim](copied)[/dim]" if copied else ""),
-            f"[bold {CYAN}]Downloads:[/] {', '.join(dl_files) if dl_files else str(dl_dir)}",
-            f"[bold {CYAN}]Verification:[/] {final_state.get('verification', 'not run')}",
-        ]
-        if failed_shot:
-            summary_lines.append(f"[bold {RED}]Debug Screenshot:[/] {failed_shot}")
-        ui.print(
-            Panel(
-                "\n".join(summary_lines),
-                title=f"[bold {YELLOW}]⚡ Google Docs Letter Result[/]",
-                box=box.ROUNDED,
-                border_style=GREEN if success else RED,
+                    pass
+            ui.print(
+                Panel(
+                    f"[bold {CYAN}]Title:[/] {doc_title}\n"
+                    f"[bold {CYAN}]Local Files:[/] {', '.join(files_list)}"
+                    + (f"\n[dim]{out.get('note')}[/dim]" if out.get("note") else ""),
+                    title=f"[bold {YELLOW}]⚡ Local Letter Result[/]",
+                    box=box.ROUNDED,
+                    border_style=GREEN,
+                )
             )
-        )
+            return RecipeResult(
+                success=True,
+                recipe_name=self.name,
+                message=f"Built local letter '{doc_title}' cleanly.",
+                files=files_list,
+                steps_run=len(files_list),
+                outputs=out,
+            )
 
-        return RecipeResult(
-            success=success,
+        return await execute_google_docs_build(
             recipe_name=self.name,
-            message=(
-                f"Created & verified '{doc_title}' in Google Docs."
-                if success
-                else f"Google Docs step failed: {failed_step_msg}"
-            ),
-            files=dl_files,
-            steps_run=len(step_results),
-            outputs={
-                "title": doc_title,
-                "doc_url": doc_url,
-                "downloaded_files": dl_files,
-                "docx_path": final_state.get("docx_path"),
-                "pdf_path": final_state.get("pdf_path"),
-                "verification": final_state.get("verification"),
-                "copied_to_clipboard": copied,
-                "failed_screenshot": failed_shot,
-            },
+            doc_title=doc_title,
+            full_text=full_text,
+            bold_target=f"Subject: {letter_spec.subject}",
+            target_url=str(spec["url"]),
+            fmt=fmt,
+            download_dir=spec.get("download_dir") or None,
+            yes=yes,
+            copy=bool(spec.get("copy")),
+            open_folder=bool(spec.get("open_folder")),
+            session=session,
+            ui=ui,
+            provider=provider,
+            config=config,
+            context=context,
         )

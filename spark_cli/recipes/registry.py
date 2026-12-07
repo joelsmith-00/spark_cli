@@ -26,6 +26,11 @@ _URL_IN_TASK_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 
 def get_builtin_recipes() -> list[Recipe]:
     """Return built-in Spark recipes."""
+    from spark_cli.docs.documents import (
+        MeetingMinutesRecipe,
+        NoticeRecipe,
+        ReportOutlineRecipe,
+    )
     from spark_cli.docs.letters.google_docs import GoogleDocLetterRecipe
 
     return [
@@ -36,6 +41,9 @@ def get_builtin_recipes() -> list[Recipe]:
         DataScraperRecipe(),
         YouTubeUploadRecipe(),
         GoogleDocLetterRecipe(),
+        MeetingMinutesRecipe(),
+        NoticeRecipe(),
+        ReportOutlineRecipe(),
     ]
 
 
@@ -214,6 +222,18 @@ async def extract_recipe_inputs(
     """Extract typed inputs for ``recipe`` from task + URL with ONE forced-JSON LLM call."""
     if not recipe.inputs:
         return {}
+
+    if recipe.name in ("google-doc-letter", "meeting-minutes", "notice", "report-outline"):
+        doc_inputs: dict[str, Any] = {"request": (task or "").strip()}
+        if url:
+            doc_inputs["url"] = url
+        else:
+            m = _URL_IN_TASK_RE.search(task or "")
+            if m:
+                doc_inputs["url"] = m.group(0).rstrip(".,;)")
+        if " --local" in f" {(task or '').lower()}":
+            doc_inputs["local"] = True
+        return recipe.resolve_inputs(doc_inputs)
 
     schema = build_input_extraction_schema(recipe)
     inputs_desc = "\n".join(

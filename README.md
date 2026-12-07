@@ -383,8 +383,37 @@ spark plugins disable demo
 - All plugins are **disabled by default**. Enabling records the SHA-256 hash of the plugin file; any later modification auto-disables the plugin cleanly on load.
 - Plugins cannot override Stage 6 safety policies or register shell/command execution tools; custom plugin actions go through the risk classifier defaulting to `CAUTION`.
 
-### 24. Troubleshooting
-- **Google Forms / YouTube Studio opens a sign-in screen**: Run `spark login google` in a visible window (`--show` is default for login) so Google cookies are saved in `~/.spark/profiles/default`, then retry.
+### 24. Documents and Letters (Stage 8D)
+Generate formal letters and structured documents using local sender templates + strict JSON body fill-ins, interactive approval (`[y]` approve, `[e]` `$EDITOR`, `[r]` rewrite, `[n]` cancel), and Google Docs creation or local A4 `.docx`/PDF export.
+
+#### Profile setup (local-only, never logged/indexed)
+```bash
+spark profile setup
+spark profile show
+spark profile edit
+```
+Sender details live strictly inside `~/.spark/user_profile.yaml` and are masked out of run logs and RAG memory. Never invented when missing — Spark asks only for missing fields.
+
+#### Examples: letters, notices, minutes, outlines
+```bash
+# Formal leave, permission, and resignation letters (Google Docs default + .docx/.pdf download):
+spark letter "write a leave letter to my manager for 12 December because of a family event"
+spark letter "write a permission letter to my director to attend a conference tomorrow" --local
+spark letter-draft "write a resignation letter to my manager leaving on 31 December"
+
+# Natural-language routing also covers letters and document recipes:
+spark "write a notice about the annual sports day"
+spark "meeting minutes for Q4 planning review"
+spark "write a report outline for our migration project"
+```
+
+- **Google Docs vs `--local`:** By default, documents open `https://docs.new/?hl=en`, type via real keyboard events, apply minimal formatting, wait for `"Saved to Drive"`, download `.docx`/`.pdf` into an allowlisted folder (default `~/Documents/SparkLetters`), and verify `.docx` text against your approved draft with `python-docx`. Use `--local` (suggested automatically if Docs fails twice) to render A4 1-inch margin single-spaced `.docx` and PDF (via LibreOffice headless / reportlab) directly on disk without opening a browser.
+- **Safety & Privacy:** Spark **never** opens the Share dialog, adds collaborators, or emails documents. Downloads go only to allowlisted paths, and `spark outputs` lists saved drafts and exported files. Slash command `/letter` is also available in both interactive mode (`spark`) and persistent chat (`spark chat`).
+
+### 25. Troubleshooting
+- **Google Docs / Forms / YouTube Studio opens a sign-in screen**: Run `spark login google` in a visible window (`--show` is default for login) so Google cookies are saved in `~/.spark/profiles/default`, then retry.
+- **Google Docs typing/download fails repeatedly**: Re-run with `--local` to generate crisp A4 `.docx` and PDF offline without Google Docs, or inspect `~/.spark/debug/8d2/`.
+- **Local `--local` creates `.docx` without `.pdf`**: Install LibreOffice (`sudo apt install libreoffice -y`) or `reportlab` for PDF conversion.
 - **File or upload folder denied (`outside allowed roots`)**: Add the folder with `spark access add <folder>`.
 - **`--test` reports missing `ffmpeg`**: Install with `sudo apt update && sudo apt install ffmpeg -y`.
 - **Queue stopped mid-batch**: Check `spark queue show <queue_id>` for errors or check whether `~/.spark/STOP` exists (`spark stop --clear`), then run `spark queue resume <queue_id>` or `spark queue retry-failed <queue_id>`.

@@ -66,6 +66,7 @@ SLASH_COMMANDS: dict[str, str] = {
     "/runs": "List recent agent runs or show details (show <id>)",
     "/recipes": "List built-in and user recipes",
     "/form": "Create a Google Form from a topic (/form <topic> --questions N)",
+    "/letter": "Write a formal letter (/letter <request> [--local] [--format both|docx|pdf] [--yes])",
     "/files": "Inspect and manage allowlisted files (ls | find | info | trash | restore | trash-list)",
     "/outputs": "List saved outputs in ~/.spark/outputs",
     "/clear": "Clear the terminal screen",
@@ -516,6 +517,72 @@ class InteractiveSession:
                     profile=f_profile,
                     no_dashboard=f_no_dashboard,
                     yolo=f_yolo,
+                )
+                return True
+
+            if cmd == "/letter":
+                from spark_cli.main import doc_letter_cmd
+
+                rest = tokens[1:]
+                l_local = "--local" in rest
+                l_yes = "--yes" in rest or "-y" in rest
+                l_yolo = "--yolo" in rest
+                l_copy = "--copy" in rest
+                l_open = "--open" in rest
+                l_no_dash = "--no-dashboard" in rest
+                l_headless: Optional[bool] = None
+                l_fmt = "both"
+                l_length = "normal"
+                l_tone = "formal"
+                l_dl: Optional[str] = None
+                req_parts: list[str] = []
+                i = 0
+                while i < len(rest):
+                    tok = rest[i]
+                    if tok in ("--local", "--yes", "-y", "--yolo", "--copy", "--open", "--no-dashboard"):
+                        i += 1
+                    elif tok == "--show":
+                        l_headless = False
+                        i += 1
+                    elif tok == "--headless":
+                        l_headless = True
+                        i += 1
+                    elif tok == "--format" and i + 1 < len(rest):
+                        l_fmt = rest[i + 1]
+                        i += 2
+                    elif tok == "--length" and i + 1 < len(rest):
+                        l_length = rest[i + 1]
+                        i += 2
+                    elif tok == "--tone" and i + 1 < len(rest):
+                        l_tone = rest[i + 1]
+                        i += 2
+                    elif tok == "--download-dir" and i + 1 < len(rest):
+                        l_dl = rest[i + 1]
+                        i += 2
+                    else:
+                        req_parts.append(tok)
+                        i += 1
+                req_str = " ".join(req_parts).strip()
+                if not req_str:
+                    self.console.print('[yellow]Usage:[/yellow] /letter "<request>" [--local] [--format both|docx|pdf] [--yes]')
+                    return True
+                doc_letter_cmd(
+                    request=req_str,
+                    length=l_length,
+                    tone=l_tone,
+                    language="English",
+                    fmt=l_fmt,
+                    local=l_local,
+                    download_dir=l_dl,
+                    url="https://docs.new",
+                    copy=l_copy,
+                    open_folder=l_open,
+                    headless=l_headless,
+                    profile=None,
+                    no_dashboard=l_no_dash,
+                    yes=l_yes,
+                    yolo=l_yolo,
+                    test_live=False,
                 )
                 return True
 

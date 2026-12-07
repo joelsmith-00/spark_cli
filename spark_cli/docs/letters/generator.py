@@ -73,18 +73,23 @@ _SUSPECT_HALLUCINATED_NAMES = {
 }
 
 _AMBIGUOUS_DATE_CUES = (
-    "maybe",
-    "possibly",
-    "or ",
-    "sometime",
-    "later",
-    "soon",
-    "tbd",
-    "not sure",
-    "next week",
-    "next month",
-    "few days",
+    r"\bmaybe\b",
+    r"\bpossibly\b",
+    r"\bor\b",
+    r"\bsometime\b",
+    r"\blater\b",
+    r"\bsoon\b",
+    r"\btbd\b",
+    r"\bnot sure\b",
+    r"\bnext week\b",
+    r"\bnext month\b",
+    r"\bfew days\b",
 )
+
+
+def _has_ambiguous_date_cue(text: str) -> bool:
+    low = (text or "").lower()
+    return any(re.search(pat, low) for pat in _AMBIGUOUS_DATE_CUES)
 
 
 class LetterSpec(BaseModel):
@@ -208,7 +213,7 @@ def parse_natural_dates(
         return [], False
 
     low = text.lower()
-    if any(cue in low for cue in _AMBIGUOUS_DATE_CUES):
+    if _has_ambiguous_date_cue(low):
         return [], True
 
     # ISO YYYY-MM-DD dates
@@ -367,6 +372,14 @@ async def _generate_subject_and_paragraphs(
 ) -> tuple[str, list[str]]:
     min_w, max_w = LENGTH_WORD_TARGETS.get(length, (150, 250))
     safe_facts = {k: v for k, v in fields.items() if v}
+    has_missing_marker = any(
+        isinstance(v, str) and v.startswith("[MISSING:") for v in safe_facts.values()
+    )
+    missing_rule = (
+        " Keep any [MISSING: ...] markers verbatim if present."
+        if has_missing_marker
+        else " Write clean natural prose with NO bracketed placeholders."
+    )
     extra = f"\nRewrite feedback from user: {rewrite_instruction}" if rewrite_instruction else ""
     messages = [
         {
@@ -375,8 +388,8 @@ async def _generate_subject_and_paragraphs(
                 "Return ONLY JSON with `subject` and `paragraphs` (array of strings). "
                 "Write ONLY body paragraphs and subject line. Do NOT include date, To address, "
                 "salutation, closing, or signature inside `paragraphs`. Do NOT invent any personal "
-                "names, dates, IDs, venues, or reasons beyond the facts provided. Keep any "
-                "[MISSING: ...] markers verbatim if present."
+                "names, dates, IDs, venues, or reasons beyond the facts provided."
+                + missing_rule
             ),
         },
         {
@@ -577,6 +590,33 @@ async def generate_letter_spec(
             fields[primary_date_key] = parsed_dates[0]
             if len(parsed_dates) > 1 and end_date_key:
                 fields[end_date_key] = parsed_dates[-1]
+    elif primary_date_key in template.required_fields:
+        # Deterministic fallback: 3B models occasionally omit raw_dates present verbatim in request
+        req_dates, req_amb = parse_natural_dates(request, today=ref_date)
+        if not req_amb and req_dates:
+            fields[primary_date_key] = req_dates[0]
+            if len(req_dates) > 1 and end_date_key:
+                fields[end_date_key] = req_dates[-1]
+
+    if not fields.get("recipient_title"):
+        m_rec = re.search(
+            r"\bto\s+(?:my|the)?\s*([a-zA-Z][a-zA-Z .]{1,35}?)(?=\s+(?:for|on|about|regarding|because|due|that|since|to)\b|[.,]|$)",
+            request,
+            flags=re.IGNORECASE,
+        )
+        if m_rec:
+            cand_rec = m_rec.group(1).strip()
+            if cand_rec.lower() not in ("take", "request", "apply", "write", "attend"):
+                fields["recipient_title"] = cand_rec if cand_rec.isupper() else cand_rec.title()
+
+    if template.letter_type == "leave" and not fields.get("reason"):
+        m_why = re.search(
+            r"\b(?:because of|due to)\s+(?:a\s+|an\s+)?([^.,;]+)",
+            request,
+            flags=re.IGNORECASE,
+        )
+        if m_why:
+            fields["reason"] = m_why.group(1).strip()
 
     # Required fields to verify: template required fields + sender_name if absent
     required_to_check = list(template.required_fields)
@@ -597,7 +637,8 @@ async def generate_letter_spec(
                 try:
                     ans = prompt_call(f"  {q_label}: ").strip()
                 except (EOFError, KeyboardInterrupt):
-                    ans = ""
+                    fields[field_key] = f"[MISSING: {field_key}]"
+                    break
                 if not ans:
                     out_console.print(f"[{YELLOW}]  Please provide '{field_key}'.[/]")
                     continue
@@ -609,7 +650,7 @@ async def generate_letter_spec(
                             fields[end_date_key] = p_dates[-1]
                         break
                     # Allow explicit formatted dates entered directly by the user if unambiguous digits+month
-                    if re.search(r"\d", ans) and not any(c in ans.lower() for c in _AMBIGUOUS_DATE_CUES):
+                    if re.search(r"\d", ans) and not _has_ambiguous_date_cue(ans):
                         fields[field_key] = ans
                         break
                     out_console.print(f"[{YELLOW}]  Date seems ambiguous; please give an exact date (e.g. 12 December 2026).[/]")

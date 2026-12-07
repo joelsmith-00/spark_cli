@@ -2844,14 +2844,14 @@ def list_outputs_cmd() -> None:
         return
 
     table = Table(
-        title=f"Saved Recipe Outputs ({out_root})",
+        title=f"Saved Outputs, Letters & Documents ({out_root})",
         box=box.ROUNDED,
         border_style=PURPLE,
         header_style=f"bold {YELLOW}",
         padding=(0, 1),
     )
-    table.add_column("File", style=f"bold {CYAN}")
-    table.add_column("Size", justify="right", style="white", width=10)
+    table.add_column("File", style=f"bold {CYAN}", no_wrap=True)
+    table.add_column("Size", justify="right", style="white", width=9)
     table.add_column("Modified", style="dim", width=19)
 
     for path in files:
@@ -4487,6 +4487,11 @@ def doc_letter_cmd(
     tone: str = typer.Option("formal", "--tone", help="Tone: formal | respectful | firm."),
     language: str = typer.Option("English", "--language", help="Letter language (default English)."),
     fmt: str = typer.Option("both", "--format", help="Download format: docx | pdf | both."),
+    local: bool = typer.Option(
+        False,
+        "--local",
+        help="Build A4 .docx and PDF locally without opening Google Docs.",
+    ),
     download_dir: Optional[str] = typer.Option(
         None, "--download-dir", help="Download folder override (must be allowlisted)."
     ),
@@ -4560,6 +4565,7 @@ def doc_letter_cmd(
                     "request": "Spark Test - Leave Letter",
                     "url": url,
                     "format": fmt,
+                    "local": local,
                     "download_dir": download_dir or "",
                     "copy": copy,
                     "open_folder": open_folder,
@@ -4615,6 +4621,7 @@ def doc_letter_cmd(
                 "request": request,
                 "url": url,
                 "format": fmt,
+                "local": local,
                 "download_dir": download_dir or "",
                 "copy": copy,
                 "open_folder": open_folder,
@@ -4632,6 +4639,60 @@ def doc_letter_cmd(
     )
     if not res.success:
         raise typer.Exit(code=1)
+
+
+@app.command(name="letter")
+def letter_cmd(
+    request: str = typer.Argument(
+        ...,
+        help="Natural-language request describing the letter to generate.",
+    ),
+    local: bool = typer.Option(
+        False,
+        "--local",
+        help="Build crisp A4 .docx and PDF locally without opening Google Docs.",
+    ),
+    fmt: str = typer.Option("both", "--format", help="Output format: docx | pdf | both."),
+    length: str = typer.Option("normal", "--length", help="Body length: short | normal | long."),
+    tone: str = typer.Option("formal", "--tone", help="Tone: formal | respectful | firm."),
+    language: str = typer.Option("English", "--language", help="Letter language (default English)."),
+    download_dir: Optional[str] = typer.Option(
+        None, "--download-dir", help="Download folder override (must be allowlisted)."
+    ),
+    url: str = typer.Option("https://docs.new", "--url", help="Google Docs URL override."),
+    copy: bool = typer.Option(False, "--copy", help="Copy resulting Google Docs URL to clipboard."),
+    open_folder: bool = typer.Option(
+        False, "--open", help="Open output folder via allowlisted desktop app."
+    ),
+    headless: Optional[bool] = typer.Option(
+        None, "--headless/--show", help="Run browser headless or visible."
+    ),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile override."),
+    no_dashboard: bool = typer.Option(False, "--no-dashboard", help="Disable live dashboard."),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Skip approval only when no fields were missing."
+    ),
+    yolo: bool = typer.Option(False, "--yolo", help="Skip CAUTION prompts (never BLOCKED)."),
+) -> None:
+    """Create a formal letter in Google Docs (or --local A4 .docx/PDF) — alias of `doc-letter`."""
+    doc_letter_cmd(
+        request=request,
+        length=length,
+        tone=tone,
+        language=language,
+        fmt=fmt,
+        local=local,
+        download_dir=download_dir,
+        url=url,
+        copy=copy,
+        open_folder=open_folder,
+        headless=headless,
+        profile=profile,
+        no_dashboard=no_dashboard,
+        yes=yes,
+        yolo=yolo,
+        test_live=False,
+    )
 
 
 if __name__ == "__main__":

@@ -103,7 +103,7 @@ def run_profile_setup(
             try:
                 ans = prompt_call(f"{label}{suffix}: ").strip()
             except (EOFError, KeyboardInterrupt):
-                ans = ""
+                return current
             if not ans and current:
                 return current
             if not ans and required:
