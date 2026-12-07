@@ -410,7 +410,74 @@ spark "write a report outline for our migration project"
 - **Google Docs vs `--local`:** By default, documents open `https://docs.new/?hl=en`, type via real keyboard events, apply minimal formatting, wait for `"Saved to Drive"`, download `.docx`/`.pdf` into an allowlisted folder (default `~/Documents/SparkLetters`), and verify `.docx` text against your approved draft with `python-docx`. Use `--local` (suggested automatically if Docs fails twice) to render A4 1-inch margin single-spaced `.docx` and PDF (via LibreOffice headless / reportlab) directly on disk without opening a browser.
 - **Safety & Privacy:** Spark **never** opens the Share dialog, adds collaborators, or emails documents. Downloads go only to allowlisted paths, and `spark outputs` lists saved drafts and exported files. Slash command `/letter` is also available in both interactive mode (`spark`) and persistent chat (`spark chat`).
 
-### 25. Troubleshooting
+### 25. File index and finding files (Stage 8I)
+Search your local allowlisted folders using an incremental SQLite FTS5 index (`~/.spark/index/index.db`) with filename matching, `bm25` content ranking, and optional Stage 2 embedding rerank on the top 20 candidates.
+
+```bash
+# Build/update the local index incrementally over allowlisted roots (or a specific root):
+spark index build
+spark index build --path ./downloads
+spark index status
+spark index exclude add "*.secret"
+spark index exclude list
+spark index clear
+
+# Find files, answer questions, inspect recent changes, duplicates, and folders:
+spark where "resume"
+spark ask-files "which file mentions exam timetable"
+spark recent --days 7 --ext pdf
+spark duplicates
+spark folder-summary ./downloads
+
+# Natural-language routing also works directly:
+spark "where is my resume"
+spark "which file mentions exam timetable"
+spark "what did I download today"
+spark "biggest videos"
+spark "find duplicates"
+spark "what's in ./downloads"
+spark "explain ./downloads/report.pdf"
+```
+
+- **Privacy & Security:** Everything stays strictly local inside `~/.spark/index/index.db` — file contents and the index are never sent to cloud providers, never committed, and never written to audit logs or the fine-tuning dataset.
+- **Allowlist & Exclusions:** Scanning only walks allowlisted roots (`spark access list`) and always blocks protected folders (`~/.ssh`, `~/.gnupg`, `~/.config`, `~/.aws`, `~/.spark/profiles`, `/etc`, `/proc`, `/sys`, `/boot`). Hidden files/folders, `.env*`, `*.pem`, `*.key`, `id_rsa*`, `*.kdbx`, password/credential-looking names, `node_modules`, `.git`, `.venv`, `__pycache__`, and browser profiles never have their content indexed (non-hidden excluded files are indexed by name only).
+- Every answer prints full absolute file paths in a Rich table plus an `"Open folder? [y/n]"` prompt backed by `~/.spark/apps.toml`. Slash commands `/index`, `/where`, `/ask-files`, `/recent`, `/duplicates`, and `/folder-summary` are available in interactive mode (and `/where` in `spark chat`).
+
+### 26. Office and PDF tools (Stage 8E)
+Create, edit, clean, convert, merge, and summarize Word, Excel, PowerPoint, and PDF documents completely offline with Stage 6 allowlist enforcement and non-destructive outputs.
+
+```bash
+# Word (.docx)
+spark office word replace report.docx --find "2025" --replace "2026"
+spark office word fill template.docx --data fields.json
+spark office word merge part1.docx part2.docx --out combined.docx
+
+# Excel (.xlsx / .csv) — formulas are preserved on every edit
+spark office excel from-csv data.csv
+spark office excel summarize budget.xlsx
+spark office excel clean messy.xlsx
+
+# PowerPoint (.pptx) & PDF & Conversion
+spark office pptx build outline.json
+spark office pdf merge a.pdf b.pdf --out merged.pdf
+spark office pdf split combined.pdf --ranges 1-2,3-4
+spark office pdf extract combined.pdf --pages 1,3
+spark office pdf rotate doc.pdf --degrees 90
+spark office pdf watermark doc.pdf --text "DRAFT"
+spark office pdf to-text doc.pdf
+spark office convert report.docx --to pdf
+
+# AI-assisted local Office recipes (with approval screens & forced JSON):
+spark recipe run summarize-document --input file=./downloads/report.pdf
+spark recipe run make-slides --input topic="Local AI Architecture"
+spark recipe run excel-from-text --input text="Item,Qty\nPen,10"
+spark recipe run fix-document --input file=./downloads/draft.docx
+```
+
+- **Non-destructive by default:** Edits always write a NEW copy (e.g., `<name>-edited.docx`, `<name>-cleaned.xlsx`, `<name>-watermarked.pdf`) in the same folder or `--out`, leaving originals untouched. Pass `--dry-run` on any `spark office` command to preview changes before writing.
+- **Name Resolution Confirmation:** When you give a short name instead of a path (e.g. `"summarize my resume"`), Spark resolves it through the local index and confirms the full absolute path before acting.
+
+### 27. Troubleshooting
 - **Google Docs / Forms / YouTube Studio opens a sign-in screen**: Run `spark login google` in a visible window (`--show` is default for login) so Google cookies are saved in `~/.spark/profiles/default`, then retry.
 - **Google Docs typing/download fails repeatedly**: Re-run with `--local` to generate crisp A4 `.docx` and PDF offline without Google Docs, or inspect `~/.spark/debug/8d2/`.
 - **Local `--local` creates `.docx` without `.pdf`**: Install LibreOffice (`sudo apt install libreoffice -y`) or `reportlab` for PDF conversion.

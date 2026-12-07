@@ -321,8 +321,25 @@ async def try_route_and_run_recipe(
         console.print(f"[{YELLOW}]Recipe '{recipe.name}' skipped ({err}); using generic agent loop.[/]")
         return None
 
-    if recipe.name in ("google-doc-letter", "meeting-minutes", "notice", "report-outline"):
+    if recipe.name in (
+        "google-doc-letter",
+        "meeting-minutes",
+        "notice",
+        "report-outline",
+        "summarize-document",
+        "make-slides",
+        "excel-from-text",
+        "fix-document",
+    ):
         extracted["yes"] = yes
+        if input_fn is not None and recipe.name in (
+            "summarize-document",
+            "make-slides",
+            "excel-from-text",
+            "fix-document",
+        ):
+            extracted["_input_fn"] = input_fn
+            extracted["_console"] = console
         try:
             return await run_recipe(
                 recipe,

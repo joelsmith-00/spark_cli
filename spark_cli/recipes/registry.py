@@ -32,6 +32,12 @@ def get_builtin_recipes() -> list[Recipe]:
         ReportOutlineRecipe,
     )
     from spark_cli.docs.letters.google_docs import GoogleDocLetterRecipe
+    from spark_cli.office.recipes import (
+        ExcelFromTextRecipe,
+        FixDocumentRecipe,
+        MakeSlidesRecipe,
+        SummarizeDocumentRecipe,
+    )
 
     return [
         PageSummarizerRecipe(),
@@ -44,6 +50,10 @@ def get_builtin_recipes() -> list[Recipe]:
         MeetingMinutesRecipe(),
         NoticeRecipe(),
         ReportOutlineRecipe(),
+        SummarizeDocumentRecipe(),
+        MakeSlidesRecipe(),
+        ExcelFromTextRecipe(),
+        FixDocumentRecipe(),
     ]
 
 
@@ -140,8 +150,13 @@ def _keyword_match_score(task: str, recipe: Recipe) -> float:
         best = max(best, min(0.8, overlap * 0.65))
 
     # URL presence slightly reinforces recipes expecting a URL when keyword already matched
-    if best >= 0.4 and any(inp.name == "url" for inp in recipe.inputs) and _URL_IN_TASK_RE.search(task_low):
+    has_url = bool(_URL_IN_TASK_RE.search(task_low))
+    if best >= 0.4 and any(inp.name == "url" for inp in recipe.inputs) and has_url:
         best = min(1.0, best + 0.15)
+    # Disambiguate summarize-document vs page-summarizer when no URL/webpage cue is present
+    if best >= 0.4 and recipe.name == "summarize-document" and not has_url:
+        if not any(w in task_low for w in ("page", "website", "webpage", "url", "http")):
+            best = min(1.0, best + 0.20)
     return round(best, 4)
 
 
@@ -234,6 +249,47 @@ async def extract_recipe_inputs(
         if " --local" in f" {(task or '').lower()}":
             doc_inputs["local"] = True
         return recipe.resolve_inputs(doc_inputs)
+
+    if recipe.name in ("summarize-document", "fix-document"):
+        cleaned_task = (task or "").strip()
+        target = re.sub(
+            r"^(?:summarize|summary\s+of|proofread|fix|edit)\s+(?:the\s+|this\s+|document\s+|file\s+)*",
+            "",
+            cleaned_task,
+            flags=re.I,
+        ).strip().strip("'\"")
+        fmt_val = "md" if re.search(r"\bmarkdown\b|\.md\b", cleaned_task, re.I) else "docx"
+        out_inputs: dict[str, Any] = {"file": target or cleaned_task}
+        if recipe.name == "summarize-document":
+            out_inputs["format"] = fmt_val
+        return recipe.resolve_inputs(out_inputs)
+
+    if recipe.name == "make-slides":
+        cleaned_task = (task or "").strip()
+        topic = re.sub(
+            r"^(?:make|create|build|generate)\s+(?:a\s+)?(?:ppt|pptx|powerpoint|slides?|deck|presentation)\s*(?:on|about|for)?\s*",
+            "",
+            cleaned_task,
+            flags=re.I,
+        ).strip()
+        slides_inputs: dict[str, Any] = {"topic": topic or cleaned_task}
+        m_cnt = re.search(r"\b(\d{1,2})\s+slides?\b", cleaned_task, re.I)
+        if m_cnt:
+            slides_inputs["slides"] = int(m_cnt.group(1))
+        m_file = re.search(r"(?:from|using)\s+([~./][^\s'\"]+|/[^\s'\"]+)", cleaned_task, re.I)
+        if m_file:
+            slides_inputs["file"] = m_file.group(1).rstrip(".,;)")
+        return recipe.resolve_inputs(slides_inputs)
+
+    if recipe.name == "excel-from-text":
+        cleaned_task = (task or "").strip()
+        text_body = re.sub(
+            r"^(?:create|make|convert|turn)?\s*(?:an?\s+)?(?:excel|spreadsheet|table)\s*(?:from\s+text|from|to\s+excel)?[:\s]*",
+            "",
+            cleaned_task,
+            flags=re.I,
+        ).strip()
+        return recipe.resolve_inputs({"text": text_body or cleaned_task})
 
     schema = build_input_extraction_schema(recipe)
     inputs_desc = "\n".join(

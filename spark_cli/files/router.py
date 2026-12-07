@@ -88,6 +88,39 @@ def classify_local_route(task: str) -> Optional[dict[str, Any]]:
 
     path_tok = _extract_path_token(raw)
 
+    # 0. Office convert & PDF merge deterministic routes
+    m_conv = re.search(r"\bconvert\s+(.+?)\s+to\s+(pdf|docx|xlsx|csv|txt)\b", raw, flags=re.I)
+    if m_conv:
+        raw_target = m_conv.group(1).strip().strip("'\"")
+        to_fmt = m_conv.group(2).lower()
+        target_tok = path_tok or raw_target
+        ext_hint: Optional[str] = None
+        low_t = raw_target.lower()
+        if "word" in low_t or "docx" in low_t:
+            ext_hint = "docx"
+        elif "excel" in low_t or "xlsx" in low_t:
+            ext_hint = "xlsx"
+        elif "csv" in low_t:
+            ext_hint = "csv"
+        elif "pptx" in low_t or "powerpoint" in low_t:
+            ext_hint = "pptx"
+        elif "pdf" in low_t:
+            ext_hint = "pdf"
+        return {
+            "route": "office_convert",
+            "target": target_tok,
+            "is_path": bool(path_tok),
+            "ext_hint": ext_hint,
+            "to_fmt": to_fmt,
+        }
+
+    if re.search(r"\bmerge\b", low) and re.search(r"\bpdfs?\b", low):
+        all_paths = [m.rstrip(".,;)?!") for m in _TRAILING_PATH_RE.findall(raw)]
+        return {
+            "route": "office_pdf_merge",
+            "paths": all_paths,
+        }
+
     # 1. Duplicates: "find duplicates", "duplicate files in <folder>"
     if re.search(r"\bduplicates?\b", low):
         return {"route": "index_duplicates", "path": path_tok}
@@ -462,6 +495,94 @@ async def execute_local_route(
             )
         )
         maybe_prompt_open_folder(res["path"], console=out, input_fn=input_fn)
+        return True
+
+    if rtype == "office_convert":
+        from spark_cli.index.query import SearchFilters, search
+        from spark_cli.index.store import IndexStore
+        from spark_cli.office.common import convert_office_file
+        from spark_cli.office.recipes import _prompt_confirm_line, resolve_file_or_name
+
+        to_fmt = str(route_spec["to_fmt"])
+        target = str(route_spec.get("target") or "")
+        ext_hint = route_spec.get("ext_hint")
+
+        if route_spec.get("is_path"):
+            src_path = Path(target).expanduser()
+        elif any(phrase in target.lower() for phrase in ("this word file", "word file", "this file", "this document")):
+            with IndexStore() as store:
+                hits = search(
+                    "",
+                    SearchFilters(ext=ext_hint, sort_by="modified_desc", limit=5),
+                    store=store,
+                    rerank=False,
+                )
+            if not hits:
+                out.print(
+                    f"[{YELLOW}]No matching file found in the local index.[/] "
+                    "Provide a file path or run [cyan]spark index build[/cyan]."
+                )
+                return True
+            src_path = Path(hits[0]["path"])
+            out.print(f"[{CYAN}]Resolved '{target}' ->[/] {src_path}", highlight=False)
+            ans = _prompt_confirm_line(f"Convert '{src_path}' to .{to_fmt}? [y/n]: ", input_fn=input_fn)
+            if not ans or ans.strip().lower() not in ("y", "yes"):
+                out.print(f"[{YELLOW}]Conversion cancelled.[/]")
+                return True
+        else:
+            src_path = resolve_file_or_name(
+                target,
+                ext_hint=ext_hint,
+                console=out,
+                input_fn=input_fn,
+                confirm_resolved=True,
+            )
+
+        res = convert_office_file(src_path, to_fmt)
+        out.print(
+            Panel(
+                f"[bold {CYAN}]Input:[/] {res['input']}\n[bold {CYAN}]Output:[/] {res['output']}",
+                title=f"[bold {YELLOW}]⚡ Converted to .{to_fmt}[/]",
+                border_style=PURPLE,
+                padding=(0, 2),
+            )
+        )
+        return True
+
+    if rtype == "office_pdf_merge":
+        from spark_cli.index.query import SearchFilters, search
+        from spark_cli.index.store import IndexStore
+        from spark_cli.office.pdf import merge_pdfs
+        from spark_cli.office.recipes import _prompt_confirm_line
+
+        pdf_paths = [str(p) for p in (route_spec.get("paths") or [])]
+        if len(pdf_paths) < 2:
+            with IndexStore() as store:
+                hits = search("", SearchFilters(ext="pdf", sort_by="modified_desc", limit=10), store=store, rerank=False)
+            if len(hits) < 2:
+                out.print(
+                    f"[{YELLOW}]Need at least 2 PDF files to merge.[/] "
+                    "Pass explicit paths or index your PDFs with [cyan]spark index build[/cyan]."
+                )
+                return True
+            pdf_paths = [str(h["path"]) for h in hits]
+            out.print(f"[bold {YELLOW}]Resolved PDFs from index:[/]")
+            for idx, p in enumerate(pdf_paths, 1):
+                out.print(f"  {idx}. {p}", soft_wrap=True, highlight=False)
+            ans = _prompt_confirm_line(f"Merge these {len(pdf_paths)} PDFs? [y/n]: ", input_fn=input_fn)
+            if not ans or ans.strip().lower() not in ("y", "yes"):
+                out.print(f"[{YELLOW}]PDF merge cancelled.[/]")
+                return True
+
+        res = merge_pdfs(pdf_paths)
+        out.print(
+            Panel(
+                f"[bold {CYAN}]Merged {len(pdf_paths)} PDFs ({res['total_pages']} pages) ->[/] {res['output']}",
+                title=f"[bold {YELLOW}]⚡ PDF Merge Complete[/]",
+                border_style=PURPLE,
+                padding=(0, 2),
+            )
+        )
         return True
 
     return False

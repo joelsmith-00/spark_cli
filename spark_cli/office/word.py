@@ -40,20 +40,13 @@ def _replace_in_paragraph_runs(para: Any, find_text: str, replace_text: str) -> 
     if not find_text:
         return 0
     count = 0
-    # Pass 1: direct single-run replacements (preserves exact per-run styles)
-    for run in para.runs:
-        if find_text in run.text:
-            occ = run.text.count(find_text)
-            run.text = run.text.replace(find_text, replace_text)
-            count += occ
-
-    # Pass 2: handle matches split across multiple runs while preserving first run's style
-    while find_text in para.text:
+    search_from = 0
+    while True:
         runs = list(para.runs)
         if not runs:
             break
         full = "".join(r.text for r in runs)
-        idx = full.find(find_text)
+        idx = full.find(find_text, search_from)
         if idx == -1:
             break
         end_idx = idx + len(find_text)
@@ -75,9 +68,10 @@ def _replace_in_paragraph_runs(para: Any, find_text: str, replace_text: str) -> 
                 placed = True
             else:
                 r.text = prefix + suffix
-        count += 1
         if not placed:
             break
+        count += 1
+        search_from = idx + len(replace_text)
     return count
 
 
