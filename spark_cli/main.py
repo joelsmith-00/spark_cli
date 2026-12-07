@@ -369,6 +369,22 @@ profile_app = typer.Typer(
 )
 app.add_typer(profile_app, name="profile")
 
+index_app = typer.Typer(
+    name="index",
+    help="Local SQLite FTS5 file index (~/.spark/index/index.db) over allowlisted roots.",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(index_app, name="index")
+
+index_exclude_app = typer.Typer(
+    name="exclude",
+    help="Manage patterns excluded from file content indexing.",
+    invoke_without_command=True,
+    add_completion=False,
+)
+index_app.add_typer(index_exclude_app, name="exclude")
+
 SITE_LOGIN_URLS: dict[str, str] = {
     "google": "https://accounts.google.com",
     "github": "https://github.com/login",
@@ -3298,6 +3314,190 @@ def files_restore_cmd(
     except Exception as err:
         console.print(f"[bold red]✘ Error:[/bold red] {err}")
         raise typer.Exit(code=1)
+
+
+# ============================================================================
+# Stage 8I-1 Commands: Local File Index
+# ============================================================================
+
+
+@index_app.callback(invoke_without_command=True)
+def index_callback(ctx: typer.Context) -> None:
+    """Show index status when invoked without a subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    index_status_cmd()
+
+
+@index_app.command(name="build")
+def index_build_cmd(
+    paths: Optional[list[str]] = typer.Option(
+        None,
+        "--path",
+        "-p",
+        help="Specific allowlisted folder(s) to index (defaults to `spark access list`).",
+    ),
+    no_progress: bool = typer.Option(
+        False,
+        "--no-progress",
+        help="Disable progress bar during indexing.",
+    ),
+) -> None:
+    """Scan allowlisted folders incrementally and build ~/.spark/index/index.db."""
+    from spark_cli.index.scanner import build_index
+
+    print_banner()
+    try:
+        summary = build_index(
+            paths=paths or None,
+            show_progress=not no_progress,
+            console=console,
+        )
+    except PermissionError as err:
+        _handle_files_permission_error(err, (paths or [""])[0])
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Index build failed:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    roots_str = ", ".join(summary.roots) if summary.roots else "(none)"
+    body = (
+        f"[bold {YELLOW}]Roots:[/] {roots_str}\n"
+        f"[bold {YELLOW}]Scanned:[/] {summary.scanned}  "
+        f"[bold {GREEN}]New:[/] {summary.indexed_new}  "
+        f"[bold {CYAN}]Updated:[/] {summary.updated}  "
+        f"[dim]Unchanged:[/] {summary.skipped_unchanged}  "
+        f"[yellow]Removed:[/] {summary.removed_deleted}\n"
+        f"[bold {YELLOW}]Chunks Indexed:[/] {summary.total_chunks}  "
+        f"[bold {YELLOW}]Name-Only Excluded:[/] {summary.excluded_name_only}  "
+        f"[bold {YELLOW}]Duration:[/] {summary.duration_s:.2f}s"
+    )
+    console.print(
+        Panel(
+            body,
+            title=f"[bold {CYAN}]⚡ Local File Index Built[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+
+
+@index_app.command(name="status")
+def index_status_cmd() -> None:
+    """Show statistics and staleness status of the local file index."""
+    from spark_cli.files.tools import format_size
+    from spark_cli.index.store import IndexStore
+
+    print_banner()
+    with IndexStore() as store:
+        st = store.stats()
+
+    last_built = "never"
+    if st["last_built_at"]:
+        last_built = datetime.fromtimestamp(float(st["last_built_at"])).isoformat(timespec="seconds")
+
+    lines = [
+        f"[bold {YELLOW}]Database:[/] {st['db_path']} ({format_size(st['db_size_bytes'])})",
+        f"[bold {YELLOW}]Files Indexed:[/] {st['total_files']} ({st['content_files']} with text content)",
+        f"[bold {YELLOW}]Text Chunks:[/] {st['total_chunks']}",
+        f"[bold {YELLOW}]Total Content Size:[/] {format_size(st['total_bytes'])}",
+        f"[bold {YELLOW}]Last Built:[/] {last_built}",
+    ]
+    if st["is_empty"]:
+        lines.append(f"[{YELLOW}]Index is empty. Run:[/] [cyan]spark index build[/cyan]")
+    elif st["is_stale"]:
+        lines.append(f"[{YELLOW}]Index is older than 7 days. Refresh with:[/] [cyan]spark index build[/cyan]")
+
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"[bold {CYAN}]⚡ Local Index Status[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+    if st["by_kind"]:
+        table = Table(
+            title=f"[bold {YELLOW}]Indexed Files by Kind[/]",
+            box=box.ROUNDED,
+            border_style=PURPLE,
+            header_style=f"bold {YELLOW}",
+            padding=(0, 1),
+        )
+        table.add_column("Kind", style=f"bold {CYAN}")
+        table.add_column("Count", justify="right")
+        table.add_column("Total Size", justify="right")
+        for row in st["by_kind"]:
+            table.add_row(row["kind"], str(row["count"]), format_size(row["bytes"]))
+        console.print(table)
+
+
+@index_app.command(name="clear")
+def index_clear_cmd(
+    yes: bool = typer.Option(False, "--yes", "-y", help="Clear the index without prompting."),
+) -> None:
+    """Clear all entries from the local file index (~/.spark/index/index.db)."""
+    from spark_cli.index.store import IndexStore
+
+    print_banner()
+    if not yes:
+        if not typer.confirm("Clear the local file index?", default=False):
+            console.print(f"[{YELLOW}]Cancelled.[/]")
+            return
+    with IndexStore() as store:
+        store.clear()
+    console.print(f"[{GREEN}]✔ Local file index cleared.[/]")
+
+
+@index_exclude_app.callback(invoke_without_command=True)
+def index_exclude_callback(ctx: typer.Context) -> None:
+    """List exclusion patterns when invoked without a subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    index_exclude_list_cmd()
+
+
+@index_exclude_app.command(name="add")
+def index_exclude_add_cmd(
+    pattern: str = typer.Argument(..., help="Filename or glob pattern to exclude from content indexing (e.g. '*.secret')."),
+) -> None:
+    """Add an exclusion pattern to `index_exclude` in ~/.spark/config.toml."""
+    from spark_cli.config import save_config
+
+    print_banner()
+    cleaned = pattern.strip()
+    if not cleaned:
+        console.print("[bold red]✘ Pattern cannot be empty.[/bold red]")
+        raise typer.Exit(code=1)
+    cfg = load_config()
+    patterns = list(cfg.index_exclude or [])
+    if cleaned not in patterns:
+        patterns.append(cleaned)
+        updated = cfg.model_copy(update={"index_exclude": patterns})
+        save_config(updated)
+    console.print(f"[{GREEN}]✔ Added index exclusion pattern:[/] {cleaned}")
+
+
+@index_exclude_app.command(name="list")
+def index_exclude_list_cmd() -> None:
+    """List built-in and configured `index_exclude` patterns."""
+    from spark_cli.index.extract import BUILTIN_EXCLUDE_DIRS, BUILTIN_EXCLUDE_PATTERNS
+
+    print_banner()
+    cfg = load_config()
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Index Content Exclusions[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Source", style=f"bold {CYAN}", width=14)
+    table.add_column("Patterns")
+    table.add_row("built-in dirs", ", ".join(BUILTIN_EXCLUDE_DIRS))
+    table.add_row("built-in files", ", ".join(BUILTIN_EXCLUDE_PATTERNS))
+    table.add_row("config", ", ".join(cfg.index_exclude) if cfg.index_exclude else "(none)")
+    console.print(table)
 
 
 @queue_app.callback(invoke_without_command=True)

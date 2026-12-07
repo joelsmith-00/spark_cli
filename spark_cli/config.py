@@ -100,6 +100,10 @@ class SparkConfig(BaseModel):
         default=False,
         description="Automatically generate a self-contained HTML report after runs complete.",
     )
+    index_exclude: list[str] = Field(
+        default_factory=list,
+        description="Additional glob/filename patterns whose content is excluded from local file indexing.",
+    )
 
     REQUIRED_SUBDIRECTORIES: ClassVar[tuple[str, ...]] = (
         "runs",
@@ -115,6 +119,7 @@ class SparkConfig(BaseModel):
         "outputs",
         "reports",
         "chats",
+        "index",
     )
 
 
@@ -279,6 +284,19 @@ def parse_and_cast_value(key: str, raw_value: str) -> Any:
             raise ValueError(
                 f"Invalid integer value '{raw_value}' for key '{key}'."
             ) from err
+
+    if key == "index_exclude":
+        import json
+
+        cleaned_str = raw_value.strip()
+        if cleaned_str.startswith("["):
+            try:
+                parsed = json.loads(cleaned_str)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except Exception as err:
+                raise ValueError(f"Invalid list for 'index_exclude': {err}") from err
+        return [item.strip() for item in cleaned_str.split(",") if item.strip()]
 
     cleaned = raw_value.strip()
     if key == "browser_channel":

@@ -68,6 +68,7 @@ SLASH_COMMANDS: dict[str, str] = {
     "/form": "Create a Google Form from a topic (/form <topic> --questions N)",
     "/letter": "Write a formal letter (/letter <request> [--local] [--format both|docx|pdf] [--yes])",
     "/files": "Inspect and manage allowlisted files (ls | find | info | trash | restore | trash-list)",
+    "/index": "Manage local SQLite FTS5 file index (build | status | clear | exclude)",
     "/outputs": "List saved outputs in ~/.spark/outputs",
     "/clear": "Clear the terminal screen",
     "/exit": "Exit Spark interactive session",
@@ -100,6 +101,12 @@ SUBCOMMANDS: dict[str, dict[str, str]] = {
         "trash": "Move file to Spark Trash",
         "restore": "Restore trashed file by ID",
         "trash-list": "List Spark Trash contents",
+    },
+    "/index": {
+        "build": "Build or incrementally update local file index",
+        "status": "Show local file index statistics",
+        "clear": "Clear local file index",
+        "exclude": "Add or list index exclusion patterns",
     },
     "/login": {
         "google": "Sign in to Google",
@@ -636,6 +643,51 @@ class InteractiveSession:
                 else:
                     self.console.print(
                         "[yellow]Usage:[/yellow] /files ls <path> | find <path> [--ext ...] [--min-size ...] | info <path> | trash <path> | restore <id> | trash-list"
+                    )
+                return True
+
+            if cmd == "/index":
+                from spark_cli.main import (
+                    index_build_cmd,
+                    index_clear_cmd,
+                    index_exclude_add_cmd,
+                    index_exclude_list_cmd,
+                    index_status_cmd,
+                )
+
+                sub = tokens[1].lower() if len(tokens) > 1 else "status"
+                rest = tokens[2:] if len(tokens) > 2 else []
+                if sub == "status":
+                    index_status_cmd()
+                elif sub == "build":
+                    p_list: list[str] = []
+                    i = 0
+                    no_prog = "--no-progress" in rest
+                    while i < len(rest):
+                        if rest[i] in ("--path", "-p") and i + 1 < len(rest):
+                            p_list.append(rest[i + 1])
+                            i += 2
+                        elif rest[i] == "--no-progress":
+                            i += 1
+                        else:
+                            p_list.append(rest[i])
+                            i += 1
+                    index_build_cmd(paths=p_list or None, no_progress=no_prog)
+                elif sub == "clear":
+                    index_clear_cmd(yes="--yes" in rest or "-y" in rest)
+                elif sub == "exclude":
+                    esub = rest[0].lower() if rest else "list"
+                    if esub == "add" and len(rest) >= 2:
+                        index_exclude_add_cmd(pattern=rest[1])
+                    elif esub == "list":
+                        index_exclude_list_cmd()
+                    else:
+                        self.console.print(
+                            "[yellow]Usage:[/yellow] /index exclude add <pattern> | /index exclude list"
+                        )
+                else:
+                    self.console.print(
+                        "[yellow]Usage:[/yellow] /index build [--path P] | status | clear [--yes] | exclude add <pattern> | exclude list"
                     )
                 return True
 
