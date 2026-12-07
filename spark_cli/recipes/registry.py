@@ -26,6 +26,8 @@ _URL_IN_TASK_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 
 def get_builtin_recipes() -> list[Recipe]:
     """Return built-in Spark recipes."""
+    from spark_cli.docs.letters.google_docs import GoogleDocLetterRecipe
+
     return [
         PageSummarizerRecipe(),
         GoogleFormRecipe(),
@@ -33,6 +35,7 @@ def get_builtin_recipes() -> list[Recipe]:
         QuizFromPdfRecipe(),
         DataScraperRecipe(),
         YouTubeUploadRecipe(),
+        GoogleDocLetterRecipe(),
     ]
 
 

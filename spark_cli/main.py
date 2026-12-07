@@ -4477,5 +4477,162 @@ def letter_draft_cmd(
     )
 
 
+@app.command(name="doc-letter")
+def doc_letter_cmd(
+    request: Optional[str] = typer.Argument(
+        None,
+        help="Natural-language request describing the formal letter to write in Google Docs.",
+    ),
+    length: str = typer.Option("normal", "--length", help="Body length: short | normal | long."),
+    tone: str = typer.Option("formal", "--tone", help="Tone: formal | respectful | firm."),
+    language: str = typer.Option("English", "--language", help="Letter language (default English)."),
+    fmt: str = typer.Option("both", "--format", help="Download format: docx | pdf | both."),
+    download_dir: Optional[str] = typer.Option(
+        None, "--download-dir", help="Download folder override (must be allowlisted)."
+    ),
+    url: str = typer.Option("https://docs.new", "--url", help="Google Docs URL override."),
+    copy: bool = typer.Option(False, "--copy", help="Copy resulting Google Docs URL to clipboard."),
+    open_folder: bool = typer.Option(
+        False, "--open", help="Open download folder via allowlisted desktop app."
+    ),
+    headless: Optional[bool] = typer.Option(
+        None, "--headless/--show", help="Run browser headless or visible."
+    ),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile override."),
+    no_dashboard: bool = typer.Option(False, "--no-dashboard", help="Disable live dashboard."),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Skip approval only when no fields were missing."
+    ),
+    yolo: bool = typer.Option(False, "--yolo", help="Skip CAUTION prompts (never BLOCKED)."),
+    test_live: bool = typer.Option(
+        False,
+        "--test",
+        help="Run guarded live Docs smoke test with fake data (requires SPARK_LIVE_TEST=1).",
+    ),
+) -> None:
+    """Create a formal letter in Google Docs, download Word/PDF, and verify .docx content."""
+    from datetime import date as _date
+    import os as _os
+    from spark_cli.docs.letters.generator import (
+        LetterSpec,
+        approve_letter_spec,
+        generate_letter_spec,
+    )
+    from spark_cli.docs.letters.google_docs import GoogleDocLetterRecipe
+    from spark_cli.providers.factory import get_provider
+    from spark_cli.recipes.runner import run_recipe
+
+    print_banner()
+    cfg = load_config()
+    eff_profile = profile or cfg.profile
+
+    if test_live:
+        if _os.environ.get("SPARK_LIVE_TEST") != "1":
+            console.print(
+                f"[{YELLOW}]Live Google Docs test is guarded.[/] "
+                "Run with: [cyan]SPARK_LIVE_TEST=1 spark doc-letter --test --show[/cyan]"
+            )
+            raise typer.Exit(code=1)
+        today_str = _date.today().strftime("%d %B %Y")
+        fake_spec = LetterSpec(
+            letter_type="leave",
+            sender_name="Test Person",
+            sender_designation="Analyst",
+            sender_organization="Example Company",
+            recipient_title="Manager",
+            recipient_org="Example Company",
+            date=today_str,
+            subject="Spark Test - Leave Letter",
+            salutation="Dear Manager,",
+            paragraphs=[
+                "I am writing to formally request leave for one day on "
+                f"{today_str} to attend to a personal matter.",
+                "All ongoing responsibilities have been documented cleanly for the day.",
+            ],
+            closing="Yours sincerely,",
+            signature="Test Person\nAnalyst\nExample Company",
+        )
+        recipe = GoogleDocLetterRecipe()
+        res = _run_async(
+            run_recipe(
+                recipe,
+                {
+                    "request": "Spark Test - Leave Letter",
+                    "url": url,
+                    "format": fmt,
+                    "download_dir": download_dir or "",
+                    "copy": copy,
+                    "open_folder": open_folder,
+                    "yes": True,
+                    "_preapproved_spec": fake_spec,
+                },
+                config=cfg,
+                ui=console,
+                headless=False if headless is None else headless,
+                yolo=yolo,
+                profile=eff_profile,
+                no_dashboard=no_dashboard,
+            )
+        )
+        if not res.success:
+            raise typer.Exit(code=1)
+        return
+
+    if not request:
+        console.print("[bold red]✘ Usage:[/bold red] spark doc-letter \"<request>\" (or pass --test)")
+        raise typer.Exit(code=1)
+
+    provider = get_provider(cfg)
+    gen = _run_async(
+        generate_letter_spec(
+            request,
+            provider=provider,
+            length=length,  # type: ignore[arg-type]
+            tone=tone,  # type: ignore[arg-type]
+            language=language,
+            ask_missing=True,
+            console=console,
+        )
+    )
+    approved, final_spec = _run_async(
+        approve_letter_spec(
+            gen.spec,
+            provider=provider,
+            console=console,
+            yes=yes,
+            had_missing_fields=gen.had_missing_fields,
+        )
+    )
+    if not approved:
+        console.print(f"[{YELLOW}]Letter creation cancelled.[/]")
+        raise typer.Exit(code=0)
+
+    recipe = GoogleDocLetterRecipe()
+    res = _run_async(
+        run_recipe(
+            recipe,
+            {
+                "request": request,
+                "url": url,
+                "format": fmt,
+                "download_dir": download_dir or "",
+                "copy": copy,
+                "open_folder": open_folder,
+                "yes": yes and not gen.had_missing_fields,
+                "_preapproved_spec": final_spec,
+            },
+            provider=provider,
+            config=cfg,
+            ui=console,
+            headless=headless,
+            yolo=yolo,
+            profile=eff_profile,
+            no_dashboard=no_dashboard,
+        )
+    )
+    if not res.success:
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()

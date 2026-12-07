@@ -235,6 +235,151 @@ def _build_long_list_html(count: int = 200) -> str:
 """
 
 
+def _render_mock_docs_editor_html(server: ThreadingHTTPServer) -> str:
+    """Render an interactive Google Docs Editor mock for local testing."""
+    import json as _json
+
+    state = getattr(
+        server,
+        "_mock_doc_state",
+        {"title": "Untitled document", "text": "", "bold_lines": [], "aligned": "left", "share_opened": False},
+    )
+    initial_json = _json.dumps(state)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>{html.escape(str(state.get("title", "Untitled document")))} - Google Docs (Mock)</title>
+  <style>
+    body {{ font-family: Arial, sans-serif; margin: 0; background: #f8f9fa; color: #202124; }}
+    .docs-topbar {{ display: flex; align-items: center; gap: 12px; padding: 10px 18px; background: #fff; border-bottom: 1px solid #dadce0; }}
+    .docs-menubar {{ display: flex; gap: 10px; position: relative; }}
+    .menu-popup {{ position: absolute; top: 30px; left: 0; background: #fff; border: 1px solid #ccc; box-shadow: 0 2px 8px rgba(0,0,0,0.15); padding: 4px 0; min-width: 190px; z-index: 20; }}
+    .submenu-popup {{ position: relative; margin-left: 14px; border-left: 2px solid #8a5cff; padding-left: 6px; }}
+    .menu-item {{ display: block; width: 100%; text-align: left; background: transparent; border: none; padding: 7px 14px; cursor: pointer; font-size: 13px; }}
+    .menu-item:hover {{ background: #f1f3f4; }}
+    .editor-wrap {{ max-width: 760px; margin: 28px auto; background: #fff; min-height: 540px; padding: 56px 64px; box-shadow: 0 1px 4px rgba(0,0,0,0.15); }}
+    #mock-doc-editor {{ min-height: 460px; outline: none; font-size: 14px; line-height: 1.5; white-space: pre-wrap; }}
+    .status-pill {{ font-size: 12px; color: #5f6368; margin-left: 8px; }}
+  </style>
+</head>
+<body>
+  <div class="docs-topbar">
+    <input id="doc-title" type="text" aria-label="Rename" value="{html.escape(str(state.get("title", "Untitled document")))}" />
+    <span id="save-status" role="status" aria-live="polite" class="status-pill">Saved to Drive</span>
+    <div style="margin-left:auto;">
+      <button type="button" id="share-btn" aria-label="Share" onclick="markShareOpened()">Share</button>
+    </div>
+  </div>
+  <div class="docs-topbar docs-menubar" role="menubar">
+    <div style="position:relative;">
+      <button type="button" role="menuitem" id="menu-file" onclick="toggleFileMenu()">File</button>
+      <div id="file-menu" class="menu-popup" hidden>
+        <button type="button" role="menuitem" id="menu-download" class="menu-item" onclick="toggleDownloadSubmenu()">Download ▸</button>
+        <div id="download-submenu" class="submenu-popup" hidden>
+          <a id="dl-docx" role="menuitem" class="menu-item" href="/docs/download/docx" download="document.docx">Microsoft Word (.docx)</a>
+          <a id="dl-pdf" role="menuitem" class="menu-item" href="/docs/download/pdf" download="document.pdf">PDF Document (.pdf)</a>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="editor-wrap">
+    <div id="mock-doc-editor" role="textbox" aria-label="Document content" contenteditable="true" tabindex="0"></div>
+  </div>
+
+<script>
+const docState = {initial_json};
+const editor = document.getElementById('mock-doc-editor');
+const titleInput = document.getElementById('doc-title');
+const statusEl = document.getElementById('save-status');
+
+if (docState.text) {{
+  editor.innerText = docState.text;
+}}
+
+let syncTimer = null;
+function pushDocState() {{
+  statusEl.textContent = 'Saving...';
+  docState.title = titleInput.value;
+  docState.text = editor.innerText;
+  fetch('/docs/api/state', {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json' }},
+    body: JSON.stringify(docState)
+  }}).then(() => {{
+    statusEl.textContent = 'Saved to Drive';
+  }});
+}}
+
+titleInput.addEventListener('change', pushDocState);
+titleInput.addEventListener('keydown', (e) => {{
+  if (e.key === 'Enter') {{
+    e.preventDefault();
+    titleInput.blur();
+    pushDocState();
+  }}
+}});
+
+editor.addEventListener('input', () => {{
+  statusEl.textContent = 'Saving...';
+  if (syncTimer) clearTimeout(syncTimer);
+  syncTimer = setTimeout(pushDocState, 80);
+}});
+
+editor.addEventListener('keydown', (e) => {{
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {{
+    e.preventDefault();
+    docState.bold_lines = docState.bold_lines || [];
+    docState.bold_lines.push('toggled');
+    pushDocState();
+  }}
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') {{
+    e.preventDefault();
+    docState.aligned = 'left';
+    editor.style.textAlign = 'left';
+    pushDocState();
+  }}
+}});
+
+function toggleFileMenu() {{
+  const m = document.getElementById('file-menu');
+  m.hidden = !m.hidden;
+}}
+
+function toggleDownloadSubmenu() {{
+  const s = document.getElementById('download-submenu');
+  s.hidden = !s.hidden;
+}}
+
+function markShareOpened() {{
+  docState.share_opened = true;
+  pushDocState();
+}}
+</script>
+</body>
+</html>
+"""
+
+
+def _build_mock_docx_bytes(server: ThreadingHTTPServer) -> bytes:
+    """Build real .docx bytes from current _mock_doc_state on LocalTestServer."""
+    from io import BytesIO
+    from docx import Document
+
+    state = getattr(server, "_mock_doc_state", {})
+    mismatch = bool(getattr(server, "_mock_doc_mismatch", False))
+    doc = Document()
+    if mismatch:
+        doc.add_paragraph("COMPLETELY DIFFERENT MISMATCHED TEXT")
+    else:
+        raw_text = str(state.get("text") or "")
+        for line in raw_text.splitlines():
+            doc.add_paragraph(line)
+    buf = BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
 MOCK_FORMS_HOME_HTML = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8" /><title>Google Forms (Mock)</title></head>
 <body>
@@ -1241,6 +1386,32 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self._send_html(_render_mock_forms_editor_html(self.server))  # type: ignore[arg-type]
         elif self.path.startswith("/forms/d/e/mock-view-123/viewform"):
             self._send_html(_render_mock_forms_view_html(self.server))  # type: ignore[arg-type]
+        elif self.path.startswith("/docs/signin"):
+            self._send_html(LOGIN_HTML)
+        elif self.path.startswith("/docs/new"):
+            self.send_response(302)
+            self.send_header("Location", "/docs/document/d/mock-doc-123/edit?hl=en")
+            self.end_headers()
+        elif self.path.startswith("/docs/document/d/mock-doc-123/edit"):
+            self._send_html(_render_mock_docs_editor_html(self.server))  # type: ignore[arg-type]
+        elif self.path.startswith("/docs/download/docx"):
+            payload = _build_mock_docx_bytes(self.server)  # type: ignore[arg-type]
+            title = str(getattr(self.server, "_mock_doc_state", {}).get("title") or "document")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            self.send_header("Content-Disposition", f'attachment; filename="{title}.docx"')
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        elif self.path.startswith("/docs/download/pdf"):
+            payload = b"%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n"
+            title = str(getattr(self.server, "_mock_doc_state", {}).get("title") or "document")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", f'attachment; filename="{title}.pdf"')
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
         elif self.path == "/scrape-table":
             self._send_html(SCRAPE_TABLE_HTML)
         elif self.path == "/scrape-list":
@@ -1280,6 +1451,23 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
                 payload = json.loads(body)
                 if isinstance(payload, dict):
                     self.server._mock_form_state = payload  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            resp = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+        elif self.path == "/docs/api/state":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length).decode("utf-8", errors="ignore")
+            try:
+                import json
+
+                payload = json.loads(body)
+                if isinstance(payload, dict):
+                    self.server._mock_doc_state = payload  # type: ignore[attr-defined]
             except Exception:
                 pass
             resp = b'{"ok":true}'
@@ -1344,6 +1532,8 @@ class LocalTestServer:
         """Start the local HTTP server on a background daemon thread."""
         self._server = ThreadingHTTPServer((self.host, self.port), _TestRequestHandler)
         self._server._mock_form_state = {"title": "Untitled form", "description": "", "questions": []}  # type: ignore[attr-defined]
+        self._server._mock_doc_state = {"title": "Untitled document", "text": "", "bold_lines": [], "aligned": "left", "share_opened": False}  # type: ignore[attr-defined]
+        self._server._mock_doc_mismatch = False  # type: ignore[attr-defined]
         self._server._mock_studio_videos = []  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -1353,6 +1543,8 @@ class LocalTestServer:
         """Reset stored mock Google Form and mock YouTube Studio state on the test server."""
         if self._server is not None:
             self._server._mock_form_state = {"title": "Untitled form", "description": "", "questions": []}  # type: ignore[attr-defined]
+            self._server._mock_doc_state = {"title": "Untitled document", "text": "", "bold_lines": [], "aligned": "left", "share_opened": False}  # type: ignore[attr-defined]
+            self._server._mock_doc_mismatch = False  # type: ignore[attr-defined]
             self._server._mock_studio_videos = []  # type: ignore[attr-defined]
 
     def stop(self) -> None:
