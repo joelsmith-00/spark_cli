@@ -126,7 +126,7 @@ def record_successful_run_memory(
     steps_summary = " -> ".join(action_summaries[:12])
     safe_result = redact_prompt_secrets(result_text[:200])
 
-    past_run_doc = (
+    past_run_doc = redact_prompt_secrets(
         f"Task: {task} | Domain: {domain} | "
         f"Actions: {steps_summary} | Result: {safe_result}"
     )

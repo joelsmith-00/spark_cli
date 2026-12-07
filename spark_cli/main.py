@@ -361,6 +361,14 @@ plugins_app = typer.Typer(
 )
 app.add_typer(plugins_app, name="plugins")
 
+profile_app = typer.Typer(
+    name="profile",
+    help="Manage local sender details for letters/documents (~/.spark/user_profile.yaml).",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(profile_app, name="profile")
+
 SITE_LOGIN_URLS: dict[str, str] = {
     "google": "https://accounts.google.com",
     "github": "https://github.com/login",
@@ -4370,6 +4378,103 @@ def plugins_disable_cmd(
     except Exception as err:
         console.print(f"[bold red]✘ Error:[/bold red] {err}")
         raise typer.Exit(code=1)
+
+
+# ============================================================================
+# Stage 8D-1 Commands: Local User Profile & Letter Draft Engine
+# ============================================================================
+
+
+@profile_app.callback(invoke_without_command=True)
+def profile_callback(ctx: typer.Context) -> None:
+    """Display local user profile when invoked without subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    profile_show_cmd()
+
+
+@profile_app.command(name="setup")
+def profile_setup_cmd() -> None:
+    """Ask once for sender details and save strictly to ~/.spark/user_profile.yaml."""
+    from spark_cli.docs.profile import run_profile_setup
+
+    print_banner()
+    run_profile_setup(console=console)
+
+
+@profile_app.command(name="show")
+def profile_show_cmd() -> None:
+    """Display saved local user profile (~/.spark/user_profile.yaml)."""
+    from spark_cli.docs.profile import load_user_profile, render_profile_panel
+
+    print_banner()
+    render_profile_panel(load_user_profile(), console)
+
+
+@profile_app.command(name="edit")
+def profile_edit_cmd() -> None:
+    """Update saved local user profile (~/.spark/user_profile.yaml)."""
+    from spark_cli.docs.profile import run_profile_edit
+
+    print_banner()
+    run_profile_edit(console=console)
+
+
+@app.command(name="letter-draft")
+def letter_draft_cmd(
+    request: str = typer.Argument(..., help="Natural-language request describing the letter."),
+    length: str = typer.Option("normal", "--length", help="Body length: short | normal | long."),
+    tone: str = typer.Option("formal", "--tone", help="Tone: formal | respectful | firm."),
+    language: str = typer.Option("English", "--language", help="Letter language (default English)."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip approval only when no fields were missing."),
+) -> None:
+    """Generate and approve a formal letter draft without opening a browser."""
+    from spark_cli.docs.letters.generator import (
+        approve_letter_spec,
+        generate_letter_spec,
+        save_letter_draft,
+    )
+    from spark_cli.providers.factory import get_provider
+
+    print_banner()
+    cfg = load_config()
+    provider = get_provider(cfg)
+
+    try:
+        gen = _run_async(
+            generate_letter_spec(
+                request,
+                provider=provider,
+                length=length,  # type: ignore[arg-type]
+                tone=tone,  # type: ignore[arg-type]
+                language=language,
+                ask_missing=True,
+                console=console,
+            )
+        )
+    except Exception as exc:
+        console.print(f"[bold red]✘ Failed to generate letter draft:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    approved, final_spec = _run_async(
+        approve_letter_spec(
+            gen.spec,
+            provider=provider,
+            console=console,
+            yes=yes,
+            had_missing_fields=gen.had_missing_fields,
+        )
+    )
+    if not approved:
+        console.print(f"[{YELLOW}]Letter draft cancelled (not saved).[/]")
+        raise typer.Exit(code=0)
+
+    json_path, txt_path = save_letter_draft(final_spec)
+    console.print(
+        f"[{GREEN}]✔ Saved letter draft:[/]\n"
+        f"  JSON: [bold {CYAN}]{json_path}[/]\n"
+        f"  Text: [bold {CYAN}]{txt_path}[/]"
+    )
 
 
 if __name__ == "__main__":

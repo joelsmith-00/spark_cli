@@ -162,4 +162,13 @@ def redact_secrets(text: str) -> str:
         return "[REDACTED_CARD]" if _looks_like_card_number(val) else val
 
     out = _RE_CARD_DIGITS.sub(_mask_card, out)
+
+    try:
+        from spark_cli.docs.profile import profile_redaction_values
+
+        for val in profile_redaction_values():
+            if val in out:
+                out = out.replace(val, "[REDACTED_PROFILE]")
+    except Exception:
+        pass
     return out

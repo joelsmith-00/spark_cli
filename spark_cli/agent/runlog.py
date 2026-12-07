@@ -50,7 +50,7 @@ class RunLogger:
         self.dataset_file = self.dataset_dir / "steps.jsonl"
 
         self.started_at = datetime.now().isoformat(timespec="seconds")
-        safe_task = redact_secrets(task) if scan_text_for_secrets(task) else task
+        safe_task = redact_secrets(task)
         self._task_meta: dict[str, Any] = {
             "run_id": self.run_id,
             "task": safe_task,
