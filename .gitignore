@@ -26,6 +26,13 @@ htmlcov/
 downloads/
 *.log
 
+# Stage 9 fine-tuning datasets, weights, outputs, checkpoints (never commit)
+dataset/
+*.gguf
+*.safetensors
+outputs/
+checkpoints/
+
 # IDE & Editor files
 .vscode/
 .idea/

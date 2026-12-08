@@ -409,6 +409,14 @@ classroom_app = typer.Typer(
 )
 app.add_typer(classroom_app, name="classroom")
 
+dataset_app = typer.Typer(
+    name="dataset",
+    help="Privacy-audited opt-in training dataset builder (~/.spark/dataset/).",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(dataset_app, name="dataset")
+
 notes_app = typer.Typer(
     name="notes",
     help="Manage downloaded class notes in local RAG (`class_notes`), ask questions, summarize, and generate quizzes.",
@@ -6651,6 +6659,156 @@ def mail_send_files_cmd(
     )
     if res.get("failed", 0) > 0 or res.get("stop_reason"):
         raise typer.Exit(code=1)
+
+
+# ============================================================================
+# Stage 9A Commands: Privacy-Audited Dataset Builder (`spark dataset`)
+# ============================================================================
+
+
+@dataset_app.callback(invoke_without_command=True)
+def dataset_callback(ctx: typer.Context) -> None:
+    """Show dataset stats when invoked without a subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    dataset_stats_cmd()
+
+
+@dataset_app.command(name="stats")
+def dataset_stats_cmd(
+    path: Optional[str] = typer.Option(None, "--dir", help="Dataset directory override."),
+) -> None:
+    """Show counts of opted-in runs and exported training examples by source and action type."""
+    from spark_cli.train.dataset import get_dataset_stats
+
+    print_banner()
+    st = get_dataset_stats(path)
+    console.print(
+        Panel(
+            f"[bold]Dataset Directory:[/bold] {st['dataset_dir']}\n"
+            f"[bold]Opted-In Real Runs:[/bold] {st['included_runs_count']}\n"
+            f"[bold]Exported Examples:[/bold] {st['total_exported']}\n"
+            f"[bold]Files Present:[/bold] {', '.join(st['files']) or '(none yet — run spark dataset build)'}",
+            title=f"[bold {CYAN}]⚡ Dataset Stats[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+    if st["by_source"]:
+        src_tbl = Table(title="Counts by Source", box=box.ROUNDED, header_style=f"bold {CYAN}", border_style=PURPLE)
+        src_tbl.add_column("Source")
+        src_tbl.add_column("Count", justify="right")
+        for k, v in sorted(st["by_source"].items()):
+            src_tbl.add_row(k, str(v))
+        console.print(src_tbl)
+    if st["by_action"]:
+        act_tbl = Table(title="Counts by Action Type", box=box.ROUNDED, header_style=f"bold {CYAN}", border_style=PURPLE)
+        act_tbl.add_column("Action Type")
+        act_tbl.add_column("Count", justify="right")
+        for k, v in sorted(st["by_action"].items()):
+            act_tbl.add_row(k, str(v))
+        console.print(act_tbl)
+
+
+@dataset_app.command(name="include")
+def dataset_include_cmd(
+    run_id: str = typer.Argument(..., help="Successful allowlisted run ID to opt in to dataset export."),
+) -> None:
+    """Explicitly opt-in a completed run on the safe recipe whitelist."""
+    from spark_cli.train.dataset import include_run_in_dataset
+
+    print_banner()
+    cfg = load_config()
+    try:
+        runs = include_run_in_dataset(run_id, config=cfg)
+    except PermissionError as err:
+        console.print(f"[bold red]✘ Privacy / Whitelist Refusal:[/bold red] {err}")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Cannot include run:[/bold red] {err}")
+        raise typer.Exit(code=1)
+    console.print(f"[bold {GREEN}]✔ Run opted in:[/] {run_id} (total included={len(runs)})")
+
+
+@dataset_app.command(name="exclude")
+def dataset_exclude_cmd(
+    run_id: str = typer.Argument(..., help="Run ID to remove from the dataset opt-in manifest."),
+) -> None:
+    """Remove a run ID from dataset opt-in."""
+    from spark_cli.train.dataset import exclude_run_from_dataset
+
+    print_banner()
+    runs = exclude_run_from_dataset(run_id)
+    console.print(f"[bold {YELLOW}]✔ Run excluded:[/] {run_id} (remaining included={len(runs)})")
+
+
+@dataset_app.command(name="build")
+def dataset_build_cmd(
+    out: Optional[str] = typer.Option(None, "--out", help="Output folder (default ~/.spark/dataset/export)."),
+    max_examples: int = typer.Option(2000, "--max", help="Maximum action training examples (default 2000)."),
+    synth_count: int = typer.Option(2000, "--synth", help="Synthetic episodes count cap (default 2000)."),
+    val_split: float = typer.Option(0.05, "--val-split", help="Validation fraction (default 0.05)."),
+    seed: int = typer.Option(42, "--seed", help="Random seed for synthetic reproducibility."),
+) -> None:
+    """Build chat JSONL train/val splits, content-gen set, dataset_card.md, and run strict privacy audit."""
+    from spark_cli.train.dataset import build_dataset
+
+    print_banner()
+    cfg = load_config()
+    try:
+        res = build_dataset(
+            out_dir=out,
+            max_examples=max_examples,
+            synth_count=synth_count,
+            val_split=val_split,
+            seed=seed,
+            config=cfg,
+        )
+    except Exception as err:
+        console.print(f"[bold red]✘ Dataset build failed:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    console.print(
+        Panel(
+            f"[bold]Output Dir:[/bold] {res.out_dir}\n"
+            f"[bold]Train / Val:[/bold] {res.train_count} / {res.val_count} (total {res.total_examples})\n"
+            f"[bold]Content-Gen Set:[/bold] {res.content_count}\n"
+            f"[bold]Audit:[/bold] [{GREEN}]PASSED[/] (0 hits across {res.audit.records_scanned} records)\n"
+            f"[bold]Card:[/bold] {res.card_path}",
+            title=f"[bold {CYAN}]⚡ Dataset Built & Audited[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+
+
+@dataset_app.command(name="audit")
+def dataset_audit_cmd(
+    path: Optional[str] = typer.Argument(None, help="Dataset folder to audit (default ~/.spark/dataset/export)."),
+) -> None:
+    """Scan all dataset JSONL files for emails, phones, tokens, profile terms, and blocklist hits."""
+    from spark_cli.train.dataset import _default_export_dir, audit_dataset
+
+    print_banner()
+    target = Path(path).expanduser().resolve() if path else _default_export_dir()
+    try:
+        res = audit_dataset(target)
+    except Exception as err:
+        console.print(f"[bold red]✘ Audit error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    if res.passed:
+        console.print(
+            f"[bold {GREEN}]✔ Dataset audit PASSED:[/] 0 hits across {res.records_scanned} records in {res.files_scanned} file(s)."
+        )
+        return
+
+    console.print(
+        f"[bold red]✘ Dataset audit FAILED:[/] {len(res.hits)} hit(s) detected across {res.files_scanned} file(s):"
+    )
+    for h in res.hits[:20]:
+        console.print(f"  • {h.file}:{h.line_no} [{h.rule}] -> {h.sample}")
+    raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

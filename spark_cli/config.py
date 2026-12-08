@@ -104,6 +104,10 @@ class SparkConfig(BaseModel):
         default_factory=list,
         description="Additional glob/filename patterns whose content is excluded from local file indexing.",
     )
+    dataset_allow_recipes: list[str] = Field(
+        default_factory=lambda: ["page-summarizer", "data-scraper", "google-form"],
+        description="Whitelist of non-private recipes permitted for opt-in fine-tuning dataset export.",
+    )
 
     REQUIRED_SUBDIRECTORIES: ClassVar[tuple[str, ...]] = (
         "runs",
@@ -120,6 +124,8 @@ class SparkConfig(BaseModel):
         "reports",
         "chats",
         "index",
+        "train",
+        "eval",
     )
 
 
