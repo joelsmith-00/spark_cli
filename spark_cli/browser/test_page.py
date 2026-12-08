@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import threading
-from typing import Optional
+from typing import Any, Optional
 
 
 MAIN_TEST_HTML = """<!DOCTYPE html>
@@ -1614,8 +1615,8 @@ def _render_mock_gmail_home_html(query: str = "") -> str:
       <input type="text" name="q" aria-label="Search mail" value="{html.escape(query)}" placeholder="Search mail" />
       <button type="submit" aria-label="Search mail">Search</button>
     </form>
-    <button type="button" onclick="fetch('/mail/api/mutate?act=compose', {{method:'POST'}})">Compose</button>
     <button type="button" onclick="fetch('/mail/api/mutate?act=settings', {{method:'POST'}})">Settings</button>
+    <a role="button" href="/mail/compose">Compose</a>
   </header>
   <main>
     <table role="grid" aria-label="Messages">
@@ -1667,6 +1668,71 @@ def _render_mock_gmail_message_html(msg_id: str) -> str:
     {sig_html}
     <div data-attachments>{atts_html}</div>
   </article>
+</body>
+</html>"""
+
+
+def _render_mock_gmail_compose_html(mode: str = "normal") -> str:
+    captcha_block = (
+        '<div class="g-recaptcha" data-sitekey="mock">Verify you are human</div>'
+        if mode == "captcha"
+        else ""
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Compose - Gmail (Mock)</title></head>
+<body>
+  {captcha_block}
+  <section role="dialog" aria-label="New Message">
+    <form id="compose-form" onsubmit="event.preventDefault();">
+      <div><label>To</label><input type="text" name="to" aria-label="To recipients" /></div>
+      <div><label>CC</label><input type="text" name="cc" aria-label="CC" /></div>
+      <div><label>BCC</label><input type="text" name="bcc" aria-label="BCC" /></div>
+      <div><label>Subject</label><input type="text" name="subjectbox" aria-label="Subject" /></div>
+      <div><label>Body</label><div id="msg-body" role="textbox" aria-label="Message Body" contenteditable="true" tabindex="0"></div></div>
+      <div>
+        <input id="attach-input" type="file" name="Filedata" multiple onchange="
+          const names = Array.from(this.files || []).map(f => f.name);
+          document.getElementById('attached-list').textContent = names.join(', ');
+        " />
+        <span id="attached-list" data-attached-files></span>
+      </div>
+      <div>
+        <button type="button" id="send-btn" aria-label="Send" onclick="submitMail('/mail/api/send')">Send</button>
+        <button type="button" id="draft-btn" aria-label="Save &amp; close" onclick="submitMail('/mail/api/draft')">Save Draft</button>
+      </div>
+    </form>
+    <div id="compose-status" role="alert" aria-live="polite"></div>
+  </section>
+<script>
+const composeMode = {json.dumps(mode)};
+function submitMail(endpoint) {{
+  const statusEl = document.getElementById('compose-status');
+  if (composeMode === 'limit') {{
+    statusEl.textContent = 'You have reached a limit for sending mail. Your message was not sent.';
+    return;
+  }}
+  if (composeMode === 'fail') {{
+    statusEl.textContent = "Message couldn't be sent. Check the address and try again.";
+    return;
+  }}
+  const payload = {{
+    to: document.querySelector('input[name="to"]').value,
+    cc: document.querySelector('input[name="cc"]').value,
+    bcc: document.querySelector('input[name="bcc"]').value,
+    subject: document.querySelector('input[name="subjectbox"]').value,
+    body: document.getElementById('msg-body').innerText,
+    files: (document.getElementById('attached-list').textContent || '').split(',').map(s => s.trim()).filter(Boolean)
+  }};
+  fetch(endpoint, {{
+    method: 'POST',
+    headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify(payload)
+  }}).then(() => {{
+    statusEl.textContent = endpoint.includes('draft') ? 'Draft saved' : 'Message sent';
+  }});
+}}
+</script>
 </body>
 </html>"""
 
@@ -1797,6 +1863,12 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             muts.append(self.path)
             self.server._mock_classroom_mutations = muts  # type: ignore[attr-defined]
             self._send_html("<html><body>Mutated</body></html>")
+        elif self.path.startswith("/mail/compose"):
+            from urllib.parse import parse_qs, urlparse
+
+            qs = parse_qs(urlparse(self.path).query)
+            mode = (qs.get("mode") or ["normal"])[0]
+            self._send_html(_render_mock_gmail_compose_html(mode))
         elif self.path == "/mail" or self.path.startswith("/mail?"):
             from urllib.parse import parse_qs, urlparse
 
@@ -1892,6 +1964,26 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(resp)))
             self.end_headers()
             self.wfile.write(resp)
+        elif self.path in ("/mail/api/send", "/mail/api/draft"):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length).decode("utf-8", errors="ignore")
+            try:
+                import json as _json
+
+                payload = _json.loads(body)
+                if isinstance(payload, dict):
+                    attr = "_mock_gmail_drafts" if self.path.endswith("draft") else "_mock_gmail_sent"
+                    arr = getattr(self.server, attr, [])
+                    arr.append(payload)
+                    setattr(self.server, attr, arr)
+            except Exception:
+                pass
+            resp = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
         else:
             self.send_error(404, "Not Found")
 
@@ -1934,6 +2026,8 @@ class LocalTestServer:
         self._server._mock_studio_videos = []  # type: ignore[attr-defined]
         self._server._mock_classroom_mutations = []  # type: ignore[attr-defined]
         self._server._mock_gmail_mutations = []  # type: ignore[attr-defined]
+        self._server._mock_gmail_sent = []  # type: ignore[attr-defined]
+        self._server._mock_gmail_drafts = []  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return self.base_url
@@ -1947,6 +2041,8 @@ class LocalTestServer:
             self._server._mock_studio_videos = []  # type: ignore[attr-defined]
             self._server._mock_classroom_mutations = []  # type: ignore[attr-defined]
             self._server._mock_gmail_mutations = []  # type: ignore[attr-defined]
+            self._server._mock_gmail_sent = []  # type: ignore[attr-defined]
+            self._server._mock_gmail_drafts = []  # type: ignore[attr-defined]
 
     def stop(self) -> None:
         """Shutdown and close the local HTTP server."""

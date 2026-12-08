@@ -6347,5 +6347,205 @@ def mail_draft_reply_cmd(
     )
 
 
+@mail_app.command(name="send-files")
+def mail_send_files_cmd(
+    folder: Optional[str] = typer.Argument(None, help="Allowlisted folder containing files to send."),
+    to: Optional[str] = typer.Option(None, "--to", help="Recipient email address."),
+    map_csv: Optional[str] = typer.Option(None, "--map", help="CSV file mapping filename -> recipient."),
+    cc: Optional[str] = typer.Option(None, "--cc", help="Optional CC email address(es)."),
+    bcc: Optional[str] = typer.Option(None, "--bcc", help="Optional BCC email address(es)."),
+    subject_template: Optional[str] = typer.Option(
+        None, "--subject-template", help="Subject template ({filename}, {stem}, {size}, {recipient})."
+    ),
+    body_template: Optional[str] = typer.Option(
+        None, "--body-template", help="Body template ({filename}, {size}, {recipient})."
+    ),
+    bundle: bool = typer.Option(False, "--bundle", help="Attach all eligible files into one mail per recipient."),
+    draft: bool = typer.Option(False, "--draft", help="Save Gmail drafts instead of sending."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview plan without sending or opening Compose."),
+    polish: bool = typer.Option(False, "--polish", help="Tidy subject/body grammar locally before preview."),
+    allow_resend: bool = typer.Option(False, "--allow-resend", help="Override SHA-256 + recipient dedupe."),
+    max_recipients: int = typer.Option(25, "--max-recipients", help="Safety cap on distinct recipients (default 25)."),
+    test: bool = typer.Option(
+        False,
+        "--test",
+        help="Guarded live self-test (requires SPARK_LIVE_TEST=1 and SPARK_TEST_EMAIL).",
+    ),
+    yolo: bool = typer.Option(False, "--yolo", help="Always refused for gmail-send-files."),
+    url: Optional[str] = typer.Option(None, "--url", help="Gmail Compose URL override."),
+    headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Browser visibility."),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile override."),
+) -> None:
+    """Send files via Gmail Compose one by one (or bundled) with strict typed confirmation & dedupe."""
+    import tempfile
+    from spark_cli.mail.sender import (
+        GMAIL_COMPOSE_URL,
+        assert_gmail_send_interactive,
+        send_files_via_gmail,
+        validate_recipient_email,
+    )
+    from spark_cli.providers.factory import get_provider
+    from spark_cli.safety import add_allowed_root, remove_allowed_root
+
+    print_banner()
+    cfg = load_config()
+    eff_profile = profile or cfg.profile
+    eff_headless = cfg.headless if headless is None else headless
+
+    try:
+        assert_gmail_send_interactive(yolo=yolo, config=cfg)
+    except PermissionError as err:
+        console.print(f"[bold red]✘ Safety refusal:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    if test:
+        if os.environ.get("SPARK_LIVE_TEST") != "1":
+            console.print(
+                f"[{YELLOW}]Live Gmail send test is guarded.[/] "
+                "Run with: [cyan]SPARK_LIVE_TEST=1 SPARK_TEST_EMAIL=you@example.com spark mail send-files --test --show[/cyan]"
+            )
+            raise typer.Exit(code=1)
+        raw_test_email = os.environ.get("SPARK_TEST_EMAIL", "").strip()
+        if not raw_test_email:
+            console.print(
+                "[bold red]✘ SPARK_TEST_EMAIL is not set.[/bold red] "
+                "Set SPARK_TEST_EMAIL to your destination address before running `--test`."
+            )
+            raise typer.Exit(code=1)
+        try:
+            test_recipient = validate_recipient_email(raw_test_email)
+        except ValueError as err:
+            console.print(f"[bold red]✘ Invalid SPARK_TEST_EMAIL:[/bold red] {err}")
+            raise typer.Exit(code=1)
+
+        temp_dir = Path(tempfile.mkdtemp(prefix="spark_mail_test_"))
+        dummy_file = temp_dir / "spark-test-note.txt"
+        dummy_file.write_text("Spark CLI self-test attachment. Please ignore.\n", encoding="utf-8")
+        add_allowed_root(temp_dir)
+        try:
+            async def _run_live_test() -> dict[str, Any]:
+                async with BrowserSession(
+                    profile=eff_profile,
+                    headless=False if headless is None else eff_headless,
+                    downloads_dir=cfg.downloads_dir,
+                    config=cfg,
+                ) as sess:
+                    return await send_files_via_gmail(
+                        temp_dir,
+                        session=sess,
+                        to=test_recipient,
+                        subject_template="Spark Test - ignore",
+                        body_template="Hello,\n\nAttached dummy self-test file: {filename}.\n\nRegards",
+                        draft=draft,
+                        dry_run=dry_run,
+                        allow_resend=True,
+                        yolo=yolo,
+                        compose_url=url or GMAIL_COMPOSE_URL,
+                        config=cfg,
+                        console=console,
+                    )
+
+            res = _run_async(_run_live_test())
+        except Exception as err:
+            console.print(f"[bold red]✘ Live send self-test failed:[/bold red] {err}")
+            raise typer.Exit(code=1)
+        finally:
+            try:
+                remove_allowed_root(temp_dir)
+            except Exception:
+                pass
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+        console.print(
+            f"[bold {GREEN}]✔ Live self-test finished:[/] sent={res['sent']}, drafted={res['drafted']}, failed={res['failed']}"
+        )
+        return
+
+    if not folder:
+        console.print("[bold red]✘ Missing <folder> argument.[/bold red] Pass an allowlisted folder or `--test`.")
+        raise typer.Exit(code=1)
+
+    try:
+        provider_inst = get_provider(cfg, warn_on_fallback=False) if polish else None
+    except Exception:
+        provider_inst = None
+
+    async def _run_send() -> dict[str, Any]:
+        if dry_run:
+            return await send_files_via_gmail(
+                folder,
+                session=None,
+                to=to,
+                map_csv=map_csv,
+                cc=cc,
+                bcc=bcc,
+                subject_template=subject_template,
+                body_template=body_template,
+                bundle=bundle,
+                draft=draft,
+                dry_run=True,
+                max_recipients=max_recipients,
+                allow_resend=allow_resend,
+                polish=polish,
+                yolo=yolo,
+                compose_url=url or GMAIL_COMPOSE_URL,
+                provider=provider_inst,
+                config=cfg,
+                console=console,
+            )
+        async with BrowserSession(
+            profile=eff_profile,
+            headless=eff_headless,
+            downloads_dir=cfg.downloads_dir,
+            config=cfg,
+        ) as sess:
+            return await send_files_via_gmail(
+                folder,
+                session=sess,
+                to=to,
+                map_csv=map_csv,
+                cc=cc,
+                bcc=bcc,
+                subject_template=subject_template,
+                body_template=body_template,
+                bundle=bundle,
+                draft=draft,
+                dry_run=False,
+                max_recipients=max_recipients,
+                allow_resend=allow_resend,
+                polish=polish,
+                yolo=yolo,
+                compose_url=url or GMAIL_COMPOSE_URL,
+                provider=provider_inst,
+                config=cfg,
+                console=console,
+            )
+
+    try:
+        res = _run_async(_run_send())
+    except PermissionError as err:
+        _handle_files_permission_error(err, folder)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Gmail send error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    summary_line = (
+        f"Sent={res['sent']} | Drafted={res['drafted']} | Failed={res['failed']} | Skipped duplicates={res['skipped_duplicates']}"
+    )
+    if res.get("stop_reason"):
+        console.print(f"[bold {RED}]⚠ Queue stopped early:[/bold {RED}] {res['stop_reason']}")
+    console.print(
+        Panel(
+            summary_line + (f"\nResult CSV: {res['csv_path']}" if res.get("csv_path") else ""),
+            title=f"[bold {CYAN}]⚡ Gmail Send Summary[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+    if res.get("failed", 0) > 0 or res.get("stop_reason"):
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()

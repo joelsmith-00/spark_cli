@@ -378,7 +378,11 @@ def build_replay_plan(run_id: str) -> list[dict[str, Any]]:
     from spark_cli.safety.risk import classify
 
     data = load_run(run_id)
-    task_str = str(data.get("task", {}).get("task", ""))
+    task_obj = data.get("task", {})
+    task_str = str(task_obj.get("task", "") if isinstance(task_obj, dict) else task_obj)
+    recipe_str = str(task_obj.get("recipe", "") if isinstance(task_obj, dict) else "")
+    if any(k in f"{task_str} {recipe_str}".lower() for k in ("gmail-send-files", "send-files", "gmail_send")):
+        raise PermissionError("Refused: `gmail-send-files` runs can NEVER be replayed.")
     init_url = data.get("task", {}).get("url")
     plan_items: list[dict[str, Any]] = []
 
@@ -492,7 +496,11 @@ async def replay_run(
     effective_headless = cfg.headless if headless is None else headless
     replay_audit_id = f"replay_{run_id}"
     data = load_run(run_id)
-    task_str = str(data.get("task", {}).get("task", ""))
+    task_obj = data.get("task", {})
+    task_str = str(task_obj.get("task", "") if isinstance(task_obj, dict) else task_obj)
+    recipe_str = str(task_obj.get("recipe", "") if isinstance(task_obj, dict) else "")
+    if any(k in f"{task_str} {recipe_str}".lower() for k in ("gmail-send-files", "send-files", "gmail_send")):
+        raise PermissionError("Refused: `gmail-send-files` runs can NEVER be replayed.")
 
     owns_session = session is None
     active_session = session or BrowserSession(

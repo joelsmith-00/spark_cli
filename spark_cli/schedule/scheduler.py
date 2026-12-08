@@ -287,6 +287,12 @@ def add_schedule(
     schedule_id: Optional[str] = None,
 ) -> ScheduleEntry:
     """Validate cron expression and add a new schedule to ~/.spark/schedule.toml."""
+    if (recipe or "").strip().lower() == "gmail-send-files" or any(
+        k in (task or "").lower() for k in ("gmail-send-files", "send-files")
+    ):
+        raise PermissionError(
+            "Refused: `gmail-send-files` is DANGEROUS and can NEVER be scheduled for unattended execution."
+        )
     canonical_cron = validate_cron(cron_expr)
     if url:
         policy = load_domain_policy()
@@ -407,6 +413,12 @@ async def run_schedule_now(
 ) -> ScheduleEntry:
     """Execute one scheduled task immediately in unattended strict mode."""
     entry = get_schedule(schedule_id)
+    if (entry.recipe or "").strip().lower() == "gmail-send-files" or any(
+        k in (entry.task or "").lower() for k in ("gmail-send-files", "send-files")
+    ):
+        raise PermissionError(
+            "Refused: `gmail-send-files` is DANGEROUS and can NEVER run unattended in a scheduled job."
+        )
     out_console = console or create_console()
     cfg = (config or load_config()).model_copy(
         update={

@@ -477,11 +477,84 @@ spark recipe run fix-document --input file=./downloads/draft.docx
 - **Non-destructive by default:** Edits always write a NEW copy (e.g., `<name>-edited.docx`, `<name>-cleaned.xlsx`, `<name>-watermarked.pdf`) in the same folder or `--out`, leaving originals untouched. Pass `--dry-run` on any `spark office` command to preview changes before writing.
 - **Name Resolution Confirmation:** When you give a short name instead of a path (e.g. `"summarize my resume"`), Spark resolves it through the local index and confirms the full absolute path before acting.
 
-### 27. Troubleshooting
-- **Google Docs / Forms / YouTube Studio opens a sign-in screen**: Run `spark login google` in a visible window (`--show` is default for login) so Google cookies are saved in `~/.spark/profiles/default`, then retry.
+### 27. Letters from a template (Stage 8E-3)
+Build formatted papers, reports, and template-driven letters from an existing `.docx`/`.dotx` reference template or PDF structural guide (`doc-from-reference`), keeping the original untouched and mapping content via local strict JSON without inventing text or citations.
+
+```bash
+spark paper-from-template --template ./templates/paper_template.dotx --content ./draft.md
+spark paper-from-template --template ./templates/paper_ref.pdf --content ./notes.txt --polish --out ./paper.docx
+```
+
+- **Exact vs. PDF Approximation:** `.docx`/`.dotx` references preserve the template's exact styles (`Title`, `Abstract`, headings, captions, references). PDF references extract structural layout (headings, margins, estimated fonts, column count) into a fresh `.docx` and warn clearly that PDF structures are approximations.
+- **No Hallucinations:** Missing sections remain marked placeholders, equations stay marked as placeholders, and incomplete citations are flagged for you rather than fabricated.
+- **Privacy & Safety:** Both template and content folders must be allowlisted (`spark access add <folder>`), and outputs always write a NEW file next to the content file or at `--out`.
+
+### 28. Google Classroom (Stage 8F-1)
+Read-only downloader for course materials, assignments' teacher attachments, and announcements from Google Classroom (`https://classroom.google.com/?hl=en`).
+
+```bash
+spark classroom list
+spark classroom download "OS 202" --topic "Unit 1" --since 2026-08-01 --kinds notes,slides,pdf,docs,sheets
+spark classroom download "OS 202" --pdf   # also export Docs/Slides/Sheets to PDF
+```
+
+- **Strictly Read-Only:** Spark **never** posts comments, turns in assignments, unenrolls, or modifies anything in Google Classroom.
+- **Safety & Privacy:** All downloads go only into allowlisted folders (default `~/Documents/Classroom/<Class>/<Topic>/` after one confirmation). YouTube/web links are saved to `links.md` per topic rather than downloaded; executables are blocked; downloads are never executed. Course posts are treated as untrusted text (Stage 6 prompt-injection defence), and course/user details stay strictly out of git and logs.
+
+### 29. Class notes (Stage 8F-2)
+Index downloaded course folders into isolated local ChromaDB collections (`notes_<class_slug>`) and ask questions, generate revision summaries, or create practice quizzes with citations (`[filename, p. N]` / `[filename, chunk N]`).
+
+```bash
+spark notes add "OS 202" ./Documents/Classroom/OS_202
+spark notes ask "OS 202" "how does virtual memory paging work?"
+spark notes summarize "OS 202" --topic "Unit 1" --out ./summaries/os_unit1.md
+spark notes quiz "OS 202" --count 5 --difficulty medium --pdf
+spark notes list
+spark notes remove "OS 202"
+```
+
+- **Privacy & Local-First:** All note indexing and QA run on your local Ollama model and local embeddings inside `~/.spark/notes/`. File contents are never sent to cloud providers, never mixed across classes, and never written to the fine-tuning dataset or run logs. Prompt-injection payloads inside notes are stripped and treated as untrusted data.
+
+### 30. Gmail: search and explain (Stage 8G-1)
+Search your Gmail read-only via natural-language queries, inspect messages locally with quote/signature collapsing, extract action items and deadlines, safely download non-executable attachments, and draft terminal-only reply text.
+
+```bash
+spark mail search "unread mails about exam timetable from this week"
+spark mail open 1
+spark mail actions --since 7d
+spark mail attachments 1 --download --dest ~/Documents/MailAttachments
+spark mail draft-reply 1 --points "confirming Monday seating slot"
+```
+
+- **Strictly Read-Only:** Search, open, actions, attachments, and `draft-reply` block any mutating verb (never send, reply, forward, delete, archive, or label). `draft-reply` prints only to your terminal without opening Compose.
+- **Privacy & Safety:** Mail subjects and bodies are processed locally in memory, treated as untrusted data (prompt-injection defence strips injected instructions), and **never** written to disk, RAG memory, logs, or git. Attachments download only into allowlisted folders (`~/Documents/MailAttachments`), with executables blocked.
+
+### 31. Gmail: sending files (safety rules, limits) (Stage 8G-2)
+Send files one by one (or bundled per recipient) via Gmail Compose with mandatory preview, exact typed confirmation, compose-field read-back verification, duplicate protection, and circuit breakers.
+
+```bash
+spark mail send-files ./packets --to recipient@example.com --dry-run
+spark mail send-files ./packets --to recipient@example.com --draft
+spark mail send-files ./packets --map ./recipients.csv --subject-template "Submission: {filename}"
+spark mail send-files ./packets --to recipient@example.com --bundle
+SPARK_LIVE_TEST=1 SPARK_TEST_EMAIL=you@example.com spark mail send-files --test --show
+```
+
+- **Strict Safety Rules:**
+  - `DANGEROUS` risk level: **every run** prints the full preview (`file`, `size`, `recipient`, `subject`, body preview) and requires typing the exact email count (`Send N emails? type the number N to confirm`).
+  - **Never unattended:** Blocked completely in `schedule`, `replay`, `--yolo`, `safety_mode=yolo`, and `SPARK_UNATTENDED=1`.
+  - **Recipient & File Caps:** Addresses come strictly from `--to` or `--map` CSV (syntax-validated, never invented); capped at **25 distinct recipients** unless `--max-recipients N` is passed; capped at **25 MB per mail**; executables, hidden dotfiles, and excluded paths are blocked/skipped.
+  - **Verification, Pauses & Circuit Breakers:** Reads back `To`, `CC`, `BCC`, `Subject`, `Message Body`, and attached filename(s) inside Compose before clicking Send (`Save Draft` for `--draft`), pauses 5–10s between emails, tracks `(sha256, recipient)` dedupe in `~/.spark/outputs/mail/sent_history.json` (override with `--allow-resend`), and halts the entire queue immediately on daily sending limits, CAPTCHA, `"couldn't send"`, `~/.spark/STOP`, or 2 consecutive failures.
+- **Privacy & Logs:** Result summaries (`file, recipient, status`) are written to `~/.spark/outputs/mail/<date>.csv` **without** mail body content. Audit logs record `DANGEROUS` send events without mail content.
+
+### 32. Troubleshooting
+- **Google Docs / Forms / Classroom / Gmail / YouTube Studio opens a sign-in screen**: Run `spark login google` in a visible window (`--show` is default for login) so Google cookies are saved in `~/.spark/profiles/default`, then retry.
 - **Google Docs typing/download fails repeatedly**: Re-run with `--local` to generate crisp A4 `.docx` and PDF offline without Google Docs, or inspect `~/.spark/debug/8d2/`.
 - **Local `--local` creates `.docx` without `.pdf`**: Install LibreOffice (`sudo apt install libreoffice -y`) or `reportlab` for PDF conversion.
-- **File or upload folder denied (`outside allowed roots`)**: Add the folder with `spark access add <folder>`.
+- **File, attachment, or download folder denied (`outside allowed roots`)**: Add the folder with `spark access add <folder>`.
+- **`spark classroom download` hits disabled Drive download or external link**: External/YouTube links are written to `links.md`; restricted Drive files are logged as failed/skipped without blocking the rest of the queue.
+- **`spark mail send-files` refuses `--yolo` / `schedule` / `replay` or stops mid-queue**: `gmail-send-files` intentionally forbids unattended execution. If a batch stopped on limit, CAPTCHA, or `~/.spark/STOP`, inspect `~/.spark/outputs/mail/<date>.csv`, fix the cause or wait for Gmail quota reset, and use `spark queue resume <queue_id>` interactively (typed confirmation is still required).
+- **`spark notes ask` reports no indexed notes**: Run `spark notes add "<Class>" <downloaded_folder>` first.
 - **`--test` reports missing `ffmpeg`**: Install with `sudo apt update && sudo apt install ffmpeg -y`.
 - **Queue stopped mid-batch**: Check `spark queue show <queue_id>` for errors or check whether `~/.spark/STOP` exists (`spark stop --clear`), then run `spark queue resume <queue_id>` or `spark queue retry-failed <queue_id>`.
 - **`quiz-from-pdf` denies file access**: Add the document's parent folder with `spark access add <folder>` before running.

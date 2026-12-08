@@ -40,6 +40,7 @@ def get_builtin_recipes() -> list[Recipe]:
         SummarizeDocumentRecipe,
     )
     from spark_cli.mail.reader import GmailSearchRecipe
+    from spark_cli.mail.sender import GmailSendFilesRecipe
     from spark_cli.office.template_builder import DocFromReferenceRecipe
 
     return [
@@ -60,6 +61,7 @@ def get_builtin_recipes() -> list[Recipe]:
         DocFromReferenceRecipe(),
         ClassroomDownloadRecipe(),
         GmailSearchRecipe(),
+        GmailSendFilesRecipe(),
     ]
 
 

@@ -1,4 +1,4 @@
-"""Read-only Gmail search, explanation, action extraction, attachment download, and terminal reply drafting (Stage 8G-1)."""
+"""Gmail reading and safe file-sending automation (Stages 8G-1 & 8G-2)."""
 
 from spark_cli.mail.reader import (
     GMAIL_URL,
@@ -14,18 +14,38 @@ from spark_cli.mail.reader import (
     search_gmail,
     translate_nl_to_gmail_query,
 )
+from spark_cli.mail.sender import (
+    GMAIL_COMPOSE_URL,
+    GmailSendFilesRecipe,
+    SendFilePlanItem,
+    SendPlanSummary,
+    assert_gmail_send_interactive,
+    plan_send_files_queue,
+    resume_send_files_queue,
+    send_files_via_gmail,
+    validate_recipient_email,
+)
 
 __all__ = [
+    "GMAIL_COMPOSE_URL",
     "GMAIL_URL",
     "GmailMessageSummary",
     "GmailSearchRecipe",
+    "GmailSendFilesRecipe",
+    "SendFilePlanItem",
+    "SendPlanSummary",
     "assert_gmail_read_only",
+    "assert_gmail_send_interactive",
     "collapse_quoted_and_signatures",
     "download_mail_attachments",
     "draft_reply_terminal",
     "extract_mail_actions",
     "open_and_explain_mail",
+    "plan_send_files_queue",
     "resolve_mail_attachments_dest",
+    "resume_send_files_queue",
     "search_gmail",
+    "send_files_via_gmail",
     "translate_nl_to_gmail_query",
+    "validate_recipient_email",
 ]
