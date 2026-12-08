@@ -23,6 +23,8 @@ from spark_cli.browser.test_page import LocalTestServer
 from spark_cli.config import ensure_spark_home, get_spark_home, load_config
 from spark_cli.main import app
 from spark_cli.office.fill_template import (
+    CANVA_BLOCKED_GUIDANCE,
+    CanvaBlockedError,
     FillTemplateRecipe,
     apply_mapped_pptx,
     assert_canva_safe_action,
@@ -433,3 +435,62 @@ def test_canva_live_mock_copy_edit_verify_payment_premium_and_download(
 
     noedit_p2 = out["res_noedit"]["pages"][1]
     assert noedit_p2["status"] == "needs manual edit"
+
+
+def test_canva_block_page_stops_immediately_without_retry(
+    test_server: LocalTestServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Detect bot-block / RayID page cleanly, save ONE debug screenshot, never retry, and guide to .pptx mode."""
+    _setup_env(tmp_path, monkeypatch)
+    test_server.reset_mock_form()
+    cfg = load_config()
+    provider = FakeFillTemplateProvider()
+    buf = StringIO()
+    con = Console(file=buf, force_terminal=False, no_color=True, width=140)
+    blocked_url = f"{test_server.base_url}/canva-mock/design/ORIG_BLOCKED/edit?mode=blocked"
+
+    async def _run_blocked() -> None:
+        async with BrowserSession(headless=True, downloads_dir=cfg.downloads_dir, config=cfg) as sess:
+            await run_canva_live_fill(
+                blocked_url,
+                "Blocked test content",
+                session=sess,
+                provider=provider,
+                headless=True,
+                pause_range=(0.0, 0.0),
+                console=con,
+            )
+
+    with pytest.raises(CanvaBlockedError) as exc_info:
+        asyncio.run(_run_blocked())
+
+    msg = str(exc_info.value)
+    assert "Canva blocked the automated browser, so live editing isn't available." in msg
+    assert "Share > Download > Microsoft PowerPoint .pptx" in msg
+    assert "spark fill-template --template <file.pptx> --content <your notes>" in msg
+
+    # Exactly 1 request (zero retries) and zero edits attempted
+    assert test_server._server._mock_canva_requests == ["/canva-mock/design/ORIG_BLOCKED/edit?mode=blocked"]
+    assert test_server._server._mock_canva_edits == []
+
+    # Exactly ONE blocked debug screenshot saved in ~/.spark/debug
+    blocked_shots = list((get_spark_home() / "debug").glob("canva_blocked_*.png"))
+    assert len(blocked_shots) == 1
+
+    # CLI --test with SPARK_LIVE_TEST=1 & SPARK_TEST_CANVA_URL prints block/export guidance cleanly once
+    monkeypatch.setenv("SPARK_LIVE_TEST", "1")
+    monkeypatch.setenv("SPARK_TEST_CANVA_URL", "https://example.invalid/mock-test")
+    res_live = cli_runner.invoke(app, ["fill-template", "--test", "--mode", "canva-live"])
+    assert res_live.exit_code == 0, res_live.output
+    clean_live_out = " ".join(re.sub(r"[│╭╮╰╯─]+", " ", re.sub(r"\x1b\[[0-9;]*m", "", res_live.output)).split())
+    assert "Canva blocked the automated browser, so live editing isn't available." in clean_live_out
+    assert "Microsoft PowerPoint .pptx" in clean_live_out
+
+    # CLI help labels --mode canva-live as unsupported: blocked by Canva
+    res_help = cli_runner.invoke(app, ["fill-template", "--help"])
+    assert res_help.exit_code == 0
+    clean_help = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", res_help.output).split())
+    assert "unsupported: blocked by Canva" in clean_help
+    assert CANVA_BLOCKED_GUIDANCE in msg

@@ -48,6 +48,16 @@ _EMU_PER_INCH = 914400.0
 _CANVA_DESIGN_RE = re.compile(r"/design/([A-Za-z0-9_-]+)(?:/|$)")
 _URL_PATH_HINT_RE = re.compile(r"\.(?:pptx|docx|txt|md)$", re.I)
 
+CANVA_BLOCKED_GUIDANCE = (
+    "Canva blocked the automated browser, so live editing isn't available. "
+    "Export your design from Canva (Share > Download > Microsoft PowerPoint .pptx) "
+    "and run: spark fill-template --template <file.pptx> --content <your notes>"
+)
+
+
+class CanvaBlockedError(RuntimeError):
+    """Raised immediately without retry when Canva serves an anti-bot/challenge page."""
+
 _FORBIDDEN_CANVA_VERBS = (
     "publish",
     "order prints",
@@ -809,7 +819,29 @@ async def _dismiss_onboarding_popups(page: Any) -> None:
                 pass
 
 
+async def _detect_canva_block_page(page: Any, *, console: Optional[Console] = None) -> None:
+    """Detect Canva bot-block/challenge page and stop immediately with zero retries."""
+    ui = console or create_console()
+    try:
+        text = await page.inner_text("body")
+    except Exception:
+        text = ""
+    low = (text or "").lower()
+    has_block_marker = any(tok in low for tok in ("designing again soon", "rayid", "ray id"))
+    editor_loc = page.locator(
+        '[data-canva-textbox], button:has-text("Make a copy"), button:has-text("Use this template"), '
+        'button:has-text("Customize this template"), button[aria-label="File"]'
+    )
+    editor_loaded = (await editor_loc.count()) > 0
+    if has_block_marker or (not editor_loaded and any(tok in low for tok in ("access denied", "blocked", "checking your browser"))):
+        shot = await _capture_canva_debug(page, "canva_blocked")
+        log_audit_event("canva_live", "canva_block_detected", "BLOCKED", "stopped", CANVA_BLOCKED_GUIDANCE)
+        ui.print(f"[bold {YELLOW}]{CANVA_BLOCKED_GUIDANCE}[/]")
+        raise CanvaBlockedError(f"{CANVA_BLOCKED_GUIDANCE}" + (f" (screenshot: {shot})" if shot else ""))
+
+
 async def _handle_canva_blockers(page: Any, headless: bool, console: Console) -> None:
+    await _detect_canva_block_page(page, console=console)
     blocker = await detect_blocker(page)
     if blocker in ("captcha", "login", "2fa"):
         await wait_for_human(
@@ -833,6 +865,7 @@ async def ensure_canva_working_copy(
     orig_id = extract_canva_design_id(original_url)
     await page.goto(original_url, wait_until="domcontentloaded")
     await asyncio.sleep(0.4)
+    await _detect_canva_block_page(page, console=ui)
     await _handle_canva_blockers(page, headless, ui)
     await _dismiss_onboarding_popups(page)
 
@@ -859,6 +892,7 @@ async def ensure_canva_working_copy(
             new_tabs = [p for p in session.pages if id(p) not in before_pages]
             active_page = new_tabs[-1] if new_tabs else page
             await active_page.wait_for_load_state("domcontentloaded")
+            await _detect_canva_block_page(active_page, console=ui)
             new_id = extract_canva_design_id(active_page.url)
             if not _is_canva_edit_url(active_page.url) or (orig_id and new_id == orig_id):
                 shot = await _capture_canva_debug(active_page, "canva_copy_failed")
@@ -895,6 +929,7 @@ async def ensure_canva_working_copy(
         await active_page.wait_for_load_state("domcontentloaded")
     except Exception:
         pass
+    await _detect_canva_block_page(active_page, console=ui)
 
     new_url = active_page.url
     new_id = extract_canva_design_id(new_url)
@@ -1203,7 +1238,13 @@ class FillTemplateRecipe(Recipe):
         RecipeInput(name="content", type="str", description="Content file (.docx/.txt/.md) or raw text", default=None, required=False),
         RecipeInput(name="text", type="str", description="Inline content text (--text)", default=None, required=False),
         RecipeInput(name="out", type="path", description="Optional allowlisted output .pptx path", default=None, required=False),
-        RecipeInput(name="mode", type="str", description="Mode: pptx (default) or canva-live", default="pptx", required=False),
+        RecipeInput(
+            name="mode",
+            type="str",
+            description="Mode: pptx (default) or canva-live (unsupported: blocked by Canva)",
+            default="pptx",
+            required=False,
+        ),
         RecipeInput(name="download", type="str", description="Optional download format in canva-live (pptx)", default="", required=False),
         RecipeInput(name="max_pages", type="int", description="Max pages in canva-live mode (0 = auto)", default=0, required=False),
         RecipeInput(name="yes", type="bool", description="Auto-approve plan without prompting", default=False, required=False),
@@ -1233,16 +1274,16 @@ class FillTemplateRecipe(Recipe):
         if canva_url and mode != "canva-live" and not tpl_path:
             console.print(
                 Panel(
-                    "[bold]Note:[/bold] Export the template as PPTX from Canva first, "
-                    "or pass [cyan]--mode canva-live[/cyan] (experimental).",
+                    f"[bold]Default mode is pptx:[/bold] {CANVA_BLOCKED_GUIDANCE}",
                     title=f"[bold {YELLOW}]Canva URL detected (default mode: pptx)[/]",
                     border_style=YELLOW,
                     padding=(0, 2),
                 )
             )
             raise ValueError(
-                "Export the template as PPTX from Canva first (then pass --template file.pptx), "
-                "or re-run with --mode canva-live (experimental)."
+                "Export the template as PPTX from Canva first (Share > Download > Microsoft PowerPoint .pptx), "
+                "then run: spark fill-template --template <file.pptx> --content <your notes> "
+                "(or pass --mode canva-live, unsupported: blocked by Canva)."
             )
 
         user_content, content_path = load_fill_content(inputs.get("content"), inputs.get("text"))

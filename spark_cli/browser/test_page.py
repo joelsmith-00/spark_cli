@@ -1752,6 +1752,18 @@ def _render_mock_canva_view_html(design_id: str, mode: str = "normal") -> str:
 
 
 def _render_mock_canva_edit_html(design_id: str, mode: str = "normal") -> str:
+    if mode == "blocked":
+        return """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>We'll have you designing again soon</title></head>
+<body>
+  <main>
+    <h1>We'll have you designing again soon</h1>
+    <p>Please enable cookies or pass automated challenge checks to continue.</p>
+    <p>RayID: mock-ray-8e4test</p>
+  </main>
+</body>
+</html>"""
     is_copy = "COPY" in design_id
     title = f"Copy of Presentation Template ({design_id})" if is_copy else f"Original Template ({design_id})"
     onboarding = (
@@ -2057,9 +2069,14 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             parsed = urlparse(self.path)
             parts = parsed.path.strip("/").split("/")
             did = parts[2] if len(parts) >= 3 else "MOCKDESIGN1"
+            reqs = getattr(self.server, "_mock_canva_requests", [])
+            reqs.append(self.path)
+            self.server._mock_canva_requests = reqs  # type: ignore[attr-defined]
             qs = parse_qs(parsed.query)
             mode = (qs.get("mode") or ["normal"])[0]
-            if parsed.path.endswith("/view"):
+            if mode == "blocked":
+                self._send_html(_render_mock_canva_edit_html(did, "blocked"))
+            elif parsed.path.endswith("/view"):
                 self._send_html(_render_mock_canva_view_html(did, mode))
             else:
                 self._send_html(_render_mock_canva_edit_html(did, mode))
@@ -2239,6 +2256,7 @@ class LocalTestServer:
         self._server._mock_canva_copies = []  # type: ignore[attr-defined]
         self._server._mock_canva_edits = []  # type: ignore[attr-defined]
         self._server._mock_canva_forbidden = []  # type: ignore[attr-defined]
+        self._server._mock_canva_requests = []  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return self.base_url
@@ -2257,6 +2275,7 @@ class LocalTestServer:
             self._server._mock_canva_copies = []  # type: ignore[attr-defined]
             self._server._mock_canva_edits = []  # type: ignore[attr-defined]
             self._server._mock_canva_forbidden = []  # type: ignore[attr-defined]
+            self._server._mock_canva_requests = []  # type: ignore[attr-defined]
 
     def stop(self) -> None:
         """Shutdown and close the local HTTP server."""

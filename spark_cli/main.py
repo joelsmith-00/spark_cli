@@ -5623,21 +5623,25 @@ def fill_template_cmd(
     content: Optional[str] = typer.Option(None, "--content", "-c", help="Content file (.docx/.txt/.md)."),
     text: Optional[str] = typer.Option(None, "--text", help="Inline text content (--text)."),
     out: Optional[str] = typer.Option(None, "--out", "-o", help="Allowlisted output .pptx path."),
-    mode: str = typer.Option("pptx", "--mode", help="Mode: pptx (default) or canva-live (experimental)."),
+    mode: str = typer.Option(
+        "pptx",
+        "--mode",
+        help="Mode: pptx (default) or canva-live (unsupported: blocked by Canva).",
+    ),
     download: Optional[str] = typer.Option(None, "--download", help="Download format in canva-live mode (pptx)."),
     max_pages: int = typer.Option(0, "--max-pages", help="Max pages to edit in canva-live mode (0 = all)."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Approve fill plan without prompting."),
     test: bool = typer.Option(
         False,
         "--test",
-        help="Guarded live Canva smoke test (requires SPARK_LIVE_TEST=1 and SPARK_TEST_CANVA_URL).",
+        help="Guarded live check (requires SPARK_LIVE_TEST=1 and SPARK_TEST_CANVA_URL; prints Canva block/PPTX export instructions).",
     ),
     headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Browser visibility for canva-live."),
     profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile override."),
     no_dashboard: bool = typer.Option(False, "--no-dashboard", help="Disable live dashboard."),
 ) -> None:
     """Fill a .pptx presentation template locally or experimentally via Canva live mode."""
-    from spark_cli.office.fill_template import FillTemplateRecipe
+    from spark_cli.office.fill_template import CANVA_BLOCKED_GUIDANCE, FillTemplateRecipe
     from spark_cli.providers.factory import get_provider
     from spark_cli.recipes.runner import run_recipe
 
@@ -5667,15 +5671,15 @@ def fill_template_cmd(
                 "Set SPARK_TEST_CANVA_URL before running `--test`."
             )
             raise typer.Exit(code=1)
-        eff_canva = env_url
-        eff_mode = mode if mode == "canva-live" else "canva-live"
-        eff_text = (
-            "Spark Test Page One\nAutomated local presentation test content.\n\n"
-            "Spark Test Page Two\nSecond synthetic slide verification block."
+        console.print(
+            Panel(
+                f"[bold {YELLOW}]{CANVA_BLOCKED_GUIDANCE}[/]",
+                title=f"[bold {CYAN}]⚡ Live Canva Test (unsupported: blocked by Canva)[/]",
+                border_style=YELLOW,
+                padding=(0, 2),
+            )
         )
-        eff_max_pages = 2
-        if headless is None:
-            eff_headless = False
+        return
 
     try:
         res = _run_async(
