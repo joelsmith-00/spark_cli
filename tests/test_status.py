@@ -55,6 +55,9 @@ def test_offline_status_all_19_features_fast_and_safe(
     assert by_id["gmail-send"].live_probeable is False
     assert "Canva live" in by_id["pptx-fill-template"].summary
     assert by_id["file-index"].state == "not_set_up"
+    assert by_id["safety-system"].state == "ok"
+    assert by_id["office-tools"].state == "ok"
+    assert by_id["doc-from-reference"].state == "ok"
     assert sum(rep.counts.values()) == 19
 
     # Render grouped Rich table without errors

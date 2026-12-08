@@ -303,13 +303,13 @@ def _check_index_fast() -> tuple[FeatureState, str, str]:
 def _check_safety_fast(cfg: SparkConfig) -> tuple[FeatureState, str, str]:
     try:
         from spark_cli.agent.actions import ClickAction
-        from spark_cli.safety.paths import get_allowed_roots
+        from spark_cli.safety.paths import list_allowed_roots
         from spark_cli.safety.risk import RiskLevel, classify
 
         res = classify(ClickAction(id=1), snapshot=None, url="https://example.test")
         if res.level not in (RiskLevel.SAFE, RiskLevel.CAUTION, RiskLevel.DANGEROUS, RiskLevel.BLOCKED):
             return "failing", "Safety classifier returned invalid level", "Run: spark selftest"
-        roots = get_allowed_roots()
+        roots = list_allowed_roots()
         return "ok", f"mode={cfg.safety_mode} · {len(roots)} allowed root(s)", ""
     except Exception as exc:
         return "failing", f"Safety check error: {exc}", "Run: spark selftest"
@@ -510,14 +510,20 @@ def collect_offline_status(cfg: Optional[SparkConfig] = None) -> StatusReport:
         FeatureStatus(id="file-index", name="File index", category="Files & Office", state=idx_s, summary=idx_sum, hint=idx_h)
     )
 
-    office_deps_ok = all(_module_available(m) for m in ("docx", "pptx", "pypdf", "reportlab"))
+    office_deps_ok = all(_module_available(m) for m in ("docx", "pptx", "pypdf"))
+    has_reportlab = _module_available("reportlab")
     features.append(
         FeatureStatus(
             id="office-tools",
             name="Office / PDF tools",
             category="Files & Office",
             state="ok" if office_deps_ok else "failing",
-            summary="DOCX, PPTX, PDF engines ready" if office_deps_ok else "Missing docx/pptx/pypdf/reportlab",
+            summary=(
+                "DOCX, PPTX, PDF engines ready"
+                + (" (reportlab optional)" if not has_reportlab else " (+reportlab)")
+            )
+            if office_deps_ok
+            else "Missing docx/pptx/pypdf",
             hint="" if office_deps_ok else "Reinstall office dependencies",
         )
     )
@@ -731,7 +737,7 @@ def render_status_report(report: StatusReport, console: Optional[Console] = None
     con.print(
         Panel(
             f"[bold]Summary:[/bold] {report.summary_line}\n"
-            f"[{DIM_GRAY}]Tip: pass `--live [feature ...]` for read-only browser verification "
+            f"[{DIM_GRAY}]Tip: pass `--live \\[feature ...]` for read-only browser verification "
             f"(saves 1 screenshot per check to ~/.spark/debug/status/; Canva & Gmail-send excluded).[/{DIM_GRAY}]",
             box=box.ROUNDED,
             border_style=ORANGE,
