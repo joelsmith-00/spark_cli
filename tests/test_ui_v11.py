@@ -186,3 +186,119 @@ def test_bottom_toolbar_non_blocking_without_ollama_or_git(
     assert "profile work" in plain
     assert "queue 0" in plain
     assert "schedule 0" in plain
+
+
+def test_themes_light_dark_mono_and_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/theme` persists dark/light/mono cleanly in config.toml with distinct palettes."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    ensure_spark_home()
+
+    from spark_cli.config import load_config
+    from spark_cli.ui.theme import THEMES, get_theme_palette
+
+    assert THEMES["light"].blue != THEMES["dark"].blue
+    assert THEMES["mono"].logo_gradient != THEMES["dark"].logo_gradient
+
+    buf = StringIO()
+    sess = InteractiveSession(console=Console(file=buf, width=100, no_color=True))
+    assert sess.handle_line("/theme light") is True
+    assert load_config().theme == "light"
+    assert get_theme_palette().name == "light"
+
+    assert sess.handle_line("/theme mono") is True
+    assert load_config().theme == "mono"
+
+    assert sess.handle_line("/theme bogus") is True
+    assert "Invalid theme" in buf.getvalue()
+
+
+def test_help_grouped_searchable_shortcuts_compact_and_hints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Grouped searchable /help, /shortcuts, /compact, /setup hint, and ollama serve hint render cleanly."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    # Deliberately do NOT create config.toml yet so first-run hint appears
+    (tmp_path / ".spark").mkdir(parents=True, exist_ok=True)
+
+    panel = build_welcome_panel(config=SparkConfig(), width=100, ollama_connected=False)
+    rec = Console(file=StringIO(), width=100, record=True, force_terminal=False)
+    rec.print(panel)
+    txt = rec.export_text()
+    assert "Run: ollama serve" in txt
+    assert "Run /setup" in txt
+
+    buf = StringIO()
+    sess = InteractiveSession(console=Console(file=buf, width=100, no_color=True))
+    assert sess.handle_line("/help") is True
+    out = buf.getvalue()
+    assert "Session & UI" in out
+    assert "Files & Local Index" in out
+
+    buf.truncate(0)
+    buf.seek(0)
+    assert sess.handle_line("/help status") is True
+    assert "/status" in buf.getvalue()
+
+    buf.truncate(0)
+    buf.seek(0)
+    assert sess.handle_line("/shortcuts") is True
+    assert "Shift+Enter" in buf.getvalue()
+
+    buf.truncate(0)
+    buf.seek(0)
+    assert sess.handle_line("/compact on") is True
+    assert "⚡ SPARK" in buf.getvalue()
+
+
+def test_friendly_error_panel_redacts_secrets_and_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unexpected errors show redacted panel + log path + run report hint without traceback unless verbose."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    ensure_spark_home()
+    fake_run_dir = tmp_path / ".spark" / "runs" / "20261208_120000_abcd"
+    fake_run_dir.mkdir(parents=True, exist_ok=True)
+
+    from spark_cli.ui.theme import render_friendly_error
+
+    buf = StringIO()
+    con = Console(file=buf, width=110, no_color=True)
+    secret_tok = "ghp_" + "TopSecretTestToken9999999999"
+    try:
+        raise RuntimeError(f"boom with token {secret_tok}")
+    except RuntimeError as exc:
+        log_path = render_friendly_error(con, exc, verbose=False, context="Test")
+
+    out = buf.getvalue()
+    assert secret_tok not in out
+    assert "Traceback (most recent call last)" not in out
+    assert "spark report 20261208_120000_abcd" in out
+    assert log_path.is_file()
+    log_text = log_path.read_text(encoding="utf-8")
+    assert secret_tok not in log_text
+    assert "Traceback (most recent call last)" in log_text
+
+
+def test_cli_lazy_imports_and_fast_startup() -> None:
+    """CLI entrypoint must not load chromadb, playwright, or psutil during startup."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, time, subprocess; "
+        "import spark_cli.main; "
+        "assert 'chromadb' not in sys.modules, 'chromadb loaded eagerly'; "
+        "assert 'playwright' not in sys.modules, 'playwright loaded eagerly'; "
+        "assert 'psutil' not in sys.modules, 'psutil loaded eagerly'"
+    )
+    t0 = time.perf_counter()
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert res.returncode == 0
+    assert elapsed_ms < 1500
+

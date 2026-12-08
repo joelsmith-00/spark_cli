@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 import sys
-from typing import Optional, Sequence, TextIO, Union
+from typing import Any, Optional, Sequence, TextIO, Union
 
+from rich import box
 from rich.console import Console
+from rich.panel import Panel
 from rich.style import Style
 from rich.text import Text
 
-# Spark CLI Visual Palette
+# Spark CLI Visual Palette (Dark default)
 CYAN = "#00E5FF"
 BLUE = "#3D7BFF"
 PURPLE = "#8A5CFF"
@@ -25,6 +28,121 @@ DIM_GRAY = "#7A7F8C"
 TITLE_GRADIENT: tuple[str, ...] = (CYAN, BLUE, PURPLE, PINK)
 LOGO_GRADIENT: tuple[str, ...] = (YELLOW, ORANGE)
 BOLT_GRADIENT: tuple[str, ...] = (YELLOW, ORANGE)
+
+
+@dataclass(frozen=True)
+class ThemePalette:
+    """Calibrated UI palette supporting dark, light, and mono terminals."""
+
+    name: str
+    cyan: str
+    blue: str
+    purple: str
+    pink: str
+    yellow: str
+    orange: str
+    shadow_orange: str
+    green: str
+    red: str
+    dim_gray: str
+    logo_gradient: tuple[str, ...]
+    title_gradient: tuple[str, ...]
+    bolt_gradient: tuple[str, ...]
+    menu_bg: str
+    menu_fg: str
+    toolbar_bg: str
+    toolbar_fg: str
+
+
+THEMES: dict[str, ThemePalette] = {
+    "dark": ThemePalette(
+        name="dark",
+        cyan=CYAN,
+        blue=BLUE,
+        purple=PURPLE,
+        pink=PINK,
+        yellow=YELLOW,
+        orange=ORANGE,
+        shadow_orange=SHADOW_ORANGE,
+        green=GREEN,
+        red=RED,
+        dim_gray=DIM_GRAY,
+        logo_gradient=(YELLOW, ORANGE),
+        title_gradient=(CYAN, BLUE, PURPLE, PINK),
+        bolt_gradient=(YELLOW, ORANGE),
+        menu_bg="#161822",
+        menu_fg="#E6E8F0",
+        toolbar_bg="#11131B",
+        toolbar_fg="#CBD5E1",
+    ),
+    "light": ThemePalette(
+        name="light",
+        cyan="#0369A1",
+        blue="#1D4ED8",
+        purple="#6D28D9",
+        pink="#BE185D",
+        yellow="#B45309",
+        orange="#C2410C",
+        shadow_orange="#7C2D12",
+        green="#15803D",
+        red="#B91C1C",
+        dim_gray="#475569",
+        logo_gradient=("#B45309", "#C2410C"),
+        title_gradient=("#0369A1", "#1D4ED8", "#6D28D9", "#BE185D"),
+        bolt_gradient=("#B45309", "#C2410C"),
+        menu_bg="#F1F5F9",
+        menu_fg="#0F172A",
+        toolbar_bg="#E2E8F0",
+        toolbar_fg="#1E293B",
+    ),
+    "mono": ThemePalette(
+        name="mono",
+        cyan="#E4E4E7",
+        blue="#D4D4D8",
+        purple="#A1A1AA",
+        pink="#D4D4D8",
+        yellow="#FFFFFF",
+        orange="#D4D4D8",
+        shadow_orange="#52525B",
+        green="#E4E4E7",
+        red="#FFFFFF",
+        dim_gray="#71717A",
+        logo_gradient=("#FFFFFF", "#A1A1AA"),
+        title_gradient=("#FFFFFF", "#D4D4D8", "#A1A1AA"),
+        bolt_gradient=("#FFFFFF", "#A1A1AA"),
+        menu_bg="#18181B",
+        menu_fg="#F4F4F5",
+        toolbar_bg="#27272A",
+        toolbar_fg="#E4E4E7",
+    ),
+}
+
+
+def get_theme_name(config: Any = None) -> str:
+    """Resolve active UI theme name ('dark', 'light', or 'mono') cleanly."""
+    env_theme = os.environ.get("SPARK_THEME", "").strip().lower()
+    if env_theme in THEMES:
+        return env_theme
+    if config is not None:
+        val = str(getattr(config, "theme", "dark")).strip().lower()
+        if val in THEMES:
+            return val
+    try:
+        from spark_cli.config import get_config_path, load_config
+
+        if get_config_path().is_file():
+            val = str(getattr(load_config(), "theme", "dark")).strip().lower()
+            if val in THEMES:
+                return val
+    except Exception:
+        pass
+    return "dark"
+
+
+def get_theme_palette(theme_name: Optional[str] = None, config: Any = None) -> ThemePalette:
+    """Return active ``ThemePalette`` for dark, light, or mono terminals."""
+    name = (theme_name or get_theme_name(config=config)).strip().lower()
+    return THEMES.get(name, THEMES["dark"])
 
 
 def is_no_color() -> bool:
@@ -142,3 +260,90 @@ def gradient_text(
             text.append("\n")
 
     return text
+
+
+def write_redacted_error_log(
+    exc: BaseException,
+    *,
+    context: str = "command",
+    run_id: Optional[str] = None,
+) -> "Path":
+    """Write a redacted full exception report to ``~/.spark/logs/`` and return the log path."""
+    from datetime import datetime, timezone
+    from pathlib import Path
+    import traceback
+
+    from spark_cli.config import get_spark_home
+    from spark_cli.safety.secrets import redact_secrets
+
+    logs_dir = get_spark_home() / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    log_path = logs_dir / f"error_{ts}.log"
+
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    safe_body = redact_secrets(
+        f"Context: {context}\nRun ID: {run_id or 'none'}\nError: {type(exc).__name__}: {exc}\n\n{tb}"
+    )
+    log_path.write_text(safe_body + "\n", encoding="utf-8")
+    return log_path
+
+
+def _latest_run_id_hint() -> Optional[str]:
+    """Return most recent run ID directory name under ~/.spark/runs if any exist."""
+    try:
+        from spark_cli.config import get_spark_home
+
+        runs_dir = get_spark_home() / "runs"
+        if not runs_dir.is_dir():
+            return None
+        dirs = sorted((d for d in runs_dir.iterdir() if d.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+        return dirs[0].name if dirs else None
+    except Exception:
+        return None
+
+
+def render_friendly_error(
+    console: Console,
+    exc: BaseException,
+    *,
+    run_id: Optional[str] = None,
+    verbose: bool = False,
+    context: str = "Command",
+    config: Any = None,
+) -> "Path":
+    """Render a friendly redacted error panel, hiding raw tracebacks unless ``verbose`` is True."""
+    from spark_cli.safety.secrets import redact_secrets
+
+    palette = get_theme_palette(config=config)
+    log_path = write_redacted_error_log(exc, context=context, run_id=run_id)
+    effective_run = run_id or _latest_run_id_hint()
+    safe_msg = redact_secrets(str(exc) or type(exc).__name__)
+    if len(safe_msg) > 220:
+        safe_msg = safe_msg[:217] + "..."
+
+    lines = [
+        f"[bold {palette.red}]✘ {context} failed:[/bold {palette.red}] {type(exc).__name__}: {safe_msg}",
+        f"[{palette.dim_gray}]Logs:[/{palette.dim_gray}] {log_path}",
+    ]
+    if effective_run:
+        lines.append(
+            f"[{palette.dim_gray}]Details:[/{palette.dim_gray}] spark report {effective_run}"
+        )
+    else:
+        lines.append(
+            f"[{palette.dim_gray}]Tip:[/{palette.dim_gray}] run with `--verbose` for full traceback or `spark status`"
+        )
+
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"[bold {palette.red}]Spark Error[/]",
+            box=box.ROUNDED,
+            border_style=palette.red,
+            padding=(0, 1),
+        )
+    )
+    if verbose or os.environ.get("SPARK_VERBOSE", "").strip().lower() in ("1", "true", "yes"):
+        console.print(redact_secrets(log_path.read_text(encoding="utf-8")), style=palette.dim_gray)
+    return log_path

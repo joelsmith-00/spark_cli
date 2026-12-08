@@ -52,6 +52,19 @@ spark where "quarterly report"
 
 ---
 
+## Interactive Interface & `/status`
+
+Running `spark` launches Spark's interactive workspace:
+
+- **Header & Gradient Logo:** Displays Spark version, `~`-collapsed working directory, clean git branch + dirty-file count (safely omitted outside git repos), yellow-to-orange gradient `SPARK` banner + bolt (compact one-line layout below 80 columns), cached status summary, active config summary (`model`, recipes, enabled plugins, safety mode, theme), and quick tips.
+- **Themes (`dark` / `light` / `mono`):** Persisted in `~/.spark/config.toml`. Switch anytime with `/theme light`, `/theme dark`, `/theme mono`, or `spark config set theme light`. Respects `NO_COLOR` and adapts between truecolor (`COLORTERM=truecolor`) and 256 colors.
+- **Multiline Blue Prompt & Live Toolbar:** `Enter` sends or applies completion, `Shift+Enter` or `Alt+Enter` inserts a newline, and the bottom toolbar displays cached cwd/git state, safety mode, live Ollama dot, active model/profile, queue count, and active schedules without blocking typing.
+- **`/` Slash Commands & Searchable `/help`:** Typing `/` completes built-in slash commands and registered CLI subcommands automatically. Key commands include `/help [keyword]`, `/status [--live] [--json]`, `/setup`, `/theme`, `/compact`, `/shortcuts`, `/where`, `/recent`, `/clear`, and `/exit`.
+- **`@` File Attachments:** Typing `@` fuzzy-completes only indexed or allowlisted non-hidden files; any path outside `allowed_roots` is refused with `spark access add <folder>`.
+- **Feature Status (`/status` / `spark status`):** Runs fast (<5s) offline checks across all 19 Spark features (`OK`, `Unverified live`, `Not set up`, `Failing`) merged with `~/.spark/status.json`. Passing `--live [feature ...]` runs an explicitly confirmed, read-only browser check (never submits/edits/sends, Canva excluded, Gmail send always manual, stops cleanly at login/CAPTCHA with `run spark login google`, saves 1 screenshot per probed feature under `~/.spark/debug/status/`).
+
+---
+
 ## Usage Examples (Fake Data Only)
 
 ### Browser & Forms

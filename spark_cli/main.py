@@ -6,8 +6,6 @@ Works completely offline with no API keys or paid services required.
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
 from datetime import datetime
 import json
 import os
@@ -18,12 +16,10 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import urlparse
 
-from dotenv import load_dotenv
-import httpx
-import psutil
+import click
 from rich import box
 from rich.panel import Panel
 from rich.table import Table
@@ -32,53 +28,121 @@ import typer
 from typer.core import TyperGroup
 
 from spark_cli import __version__
-from spark_cli.agent import (
-    ActionParseError,
-    ClickAction,
-    ExtractAction,
-    GoBackAction,
-    GotoAction,
-    PressKeyAction,
-    ScrollAction,
-    SelectAction,
-    SparkAction,
-    TypeAction,
-    WaitAction,
-    estimate_tokens,
-    execute,
-    parse_action,
-    run_task as agent_run_task,
-    take_snapshot,
-)
-from spark_cli.agent.runlog import list_runs, load_run
-from spark_cli.browser import (
-    BrowserSession,
-    SparkBrowserError,
-    find_system_chrome,
-)
-from spark_cli.browser.test_page import LocalTestServer
-from spark_cli.config import (
-    SparkConfig,
-    ensure_spark_home,
-    get_config_path,
-    get_screenshots_dir,
-    get_snapshots_dir,
-    get_spark_home,
-    load_config,
-    set_config_value,
-)
-from spark_cli.providers.factory import get_provider
-from spark_cli.providers.ollama import OllamaConnectionError
-from spark_cli.rag.loader import ingest_path
-from spark_cli.rag.retriever import retrieve
-from spark_cli.rag.store import DEFAULT_COLLECTIONS, RAGStore
 from spark_cli.ui.theme import CYAN, GREEN, PURPLE, RED, YELLOW, create_console
 
-# Load environment variables from local .env and ~/.spark/.env
-load_dotenv()
-spark_env_file = get_spark_home() / ".env"
-if spark_env_file.exists():
-    load_dotenv(spark_env_file)
+if TYPE_CHECKING:
+    import psutil
+    from spark_cli.config import SparkConfig
+    from spark_cli.agent import (
+        ActionParseError,
+        ClickAction,
+        ExtractAction,
+        GoBackAction,
+        GotoAction,
+        PressKeyAction,
+        ScrollAction,
+        SelectAction,
+        SparkAction,
+        TypeAction,
+        WaitAction,
+        estimate_tokens,
+        execute,
+        parse_action,
+        run_task as agent_run_task,
+        take_snapshot,
+    )
+    from spark_cli.agent.runlog import list_runs, load_run
+    from spark_cli.browser import BrowserSession, SparkBrowserError, find_system_chrome
+    from spark_cli.browser.test_page import LocalTestServer
+    from spark_cli.providers.factory import get_provider
+    from spark_cli.providers.ollama import OllamaConnectionError
+    from spark_cli.rag.loader import ingest_path
+    from spark_cli.rag.retriever import retrieve
+    from spark_cli.rag.store import DEFAULT_COLLECTIONS, RAGStore
+
+_LAZY_TARGETS: dict[str, tuple[str, Optional[str]]] = {
+    "psutil": ("psutil", None),
+    "ActionParseError": ("spark_cli.agent.actions", "ActionParseError"),
+    "ClickAction": ("spark_cli.agent.actions", "ClickAction"),
+    "ExtractAction": ("spark_cli.agent.actions", "ExtractAction"),
+    "GoBackAction": ("spark_cli.agent.actions", "GoBackAction"),
+    "GotoAction": ("spark_cli.agent.actions", "GotoAction"),
+    "PressKeyAction": ("spark_cli.agent.actions", "PressKeyAction"),
+    "ScrollAction": ("spark_cli.agent.actions", "ScrollAction"),
+    "SelectAction": ("spark_cli.agent.actions", "SelectAction"),
+    "SparkAction": ("spark_cli.agent.actions", "SparkAction"),
+    "TypeAction": ("spark_cli.agent.actions", "TypeAction"),
+    "WaitAction": ("spark_cli.agent.actions", "WaitAction"),
+    "estimate_tokens": ("spark_cli.agent", "estimate_tokens"),
+    "execute": ("spark_cli.agent", "execute"),
+    "parse_action": ("spark_cli.agent", "parse_action"),
+    "agent_run_task": ("spark_cli.agent", "run_task"),
+    "take_snapshot": ("spark_cli.agent", "take_snapshot"),
+    "list_runs": ("spark_cli.agent.runlog", "list_runs"),
+    "load_run": ("spark_cli.agent.runlog", "load_run"),
+    "BrowserSession": ("spark_cli.browser", "BrowserSession"),
+    "SparkBrowserError": ("spark_cli.browser.errors", "SparkBrowserError"),
+    "find_system_chrome": ("spark_cli.browser.session", "find_system_chrome"),
+    "LocalTestServer": ("spark_cli.browser.test_page", "LocalTestServer"),
+    "get_provider": ("spark_cli.providers.factory", "get_provider"),
+    "OllamaConnectionError": ("spark_cli.providers.ollama", "OllamaConnectionError"),
+    "ingest_path": ("spark_cli.rag.loader", "ingest_path"),
+    "retrieve": ("spark_cli.rag.retriever", "retrieve"),
+    "DEFAULT_COLLECTIONS": ("spark_cli.rag.store", "DEFAULT_COLLECTIONS"),
+    "RAGStore": ("spark_cli.rag.store", "RAGStore"),
+    "SparkConfig": ("spark_cli.config", "SparkConfig"),
+    "httpx": ("httpx", None),
+}
+
+
+def _make_lazy_config_fn(fn_name: str) -> Any:
+    def _wrapper(*args: Any, **kwargs: Any) -> Any:
+        from spark_cli import config as _cfg_mod
+
+        return getattr(_cfg_mod, fn_name)(*args, **kwargs)
+
+    _wrapper.__name__ = fn_name
+    return _wrapper
+
+
+ensure_spark_home = _make_lazy_config_fn("ensure_spark_home")
+get_config_path = _make_lazy_config_fn("get_config_path")
+get_screenshots_dir = _make_lazy_config_fn("get_screenshots_dir")
+get_snapshots_dir = _make_lazy_config_fn("get_snapshots_dir")
+get_spark_home = _make_lazy_config_fn("get_spark_home")
+load_config = _make_lazy_config_fn("load_config")
+set_config_value = _make_lazy_config_fn("set_config_value")
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_TARGETS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    import importlib
+
+    mod = importlib.import_module(mod_name)
+    val = mod if attr_name is None else getattr(mod, attr_name)
+    globals()[name] = val
+    return val
+
+
+def _lazy(name: str) -> Any:
+    """Resolve a lazily imported symbol, honoring test patches placed in module globals."""
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
+
+# Load environment variables from local .env and ~/.spark/.env only when present
+_spark_home_raw = os.environ.get("SPARK_HOME", "").strip()
+_spark_home_fast = Path(_spark_home_raw).expanduser() if _spark_home_raw else (Path.home() / ".spark")
+spark_env_file = _spark_home_fast / ".env"
+if Path(".env").is_file() or spark_env_file.is_file():
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    if spark_env_file.is_file():
+        load_dotenv(spark_env_file)
 
 console = create_console()
 
@@ -155,7 +219,7 @@ def get_recommended_model() -> tuple[float, str]:
     Returns:
         Tuple of (total_ram_gb, recommended_model_name).
     """
-    total_gb = psutil.virtual_memory().total / (1024**3)
+    total_gb = _lazy("psutil").virtual_memory().total / (1024**3)
     if total_gb < 8.0:
         return total_gb, "qwen2.5:3b-instruct"
     elif total_gb <= 16.0:
@@ -174,7 +238,7 @@ def get_local_ollama_models(host: str = "http://localhost:11434") -> list[str]:
         List of installed model tag strings.
     """
     try:
-        resp = httpx.get(f"{host.rstrip('/')}/api/tags", timeout=3.0)
+        resp = _lazy("httpx").get(f"{host.rstrip('/')}/api/tags", timeout=3.0)
         if resp.status_code == 200:
             data = resp.json()
             return [m.get("name", "") for m in data.get("models", [])]
@@ -204,6 +268,23 @@ class DefaultTyperGroup(TyperGroup):
                 args = [self.default_cmd_name] + list(args)
 
         return super().parse_args(ctx, args)
+
+    def main(self, *args: Any, **kwargs: Any) -> Any:
+        """Execute CLI and convert unexpected crashes into redacted friendly error panels."""
+        standalone = bool(kwargs.get("standalone_mode", True))
+        raw_args = kwargs.get("args") if isinstance(kwargs.get("args"), (list, tuple)) else sys.argv[1:]
+        verbose_flag = any(a == "--verbose" for a in raw_args)
+        try:
+            return super().main(*args, **kwargs)
+        except (typer.Exit, click.exceptions.Exit, click.ClickException, click.Abort, SystemExit, KeyboardInterrupt):
+            raise
+        except Exception as exc:
+            from spark_cli.ui.theme import render_friendly_error
+
+            render_friendly_error(console, exc, verbose=verbose_flag, context="Spark CLI")
+            if standalone:
+                sys.exit(1)
+            raise typer.Exit(code=1) from exc
 
 
 app = typer.Typer(
@@ -244,11 +325,16 @@ def welcome_cmd(
         "--no-anim",
         help="Skip the welcome screen intro animation.",
     ),
+    compact: bool = typer.Option(
+        False,
+        "--compact",
+        help="Render the compact welcome header.",
+    ),
 ) -> None:
     """Display the Spark welcome screen."""
     from spark_cli.ui.welcome import show_welcome
 
-    show_welcome(no_anim=no_anim)
+    show_welcome(no_anim=no_anim, compact=compact or None)
 
 # Subcommands
 config_app = typer.Typer(
@@ -471,6 +557,9 @@ SITE_LOGIN_URLS: dict[str, str] = {
 
 def _run_async(coro: Any) -> Any:
     """Execute an async coroutine safely from synchronous CLI commands."""
+    import asyncio
+    import concurrent.futures
+
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -657,7 +746,7 @@ def run_task(
 
     try:
         result = _run_async(
-            agent_run_task(
+            _lazy("agent_run_task")(
                 task=task,
                 url=url,
                 config=run_cfg,
@@ -808,7 +897,7 @@ def doctor_cmd() -> None:
         )
 
     # 4b. System Chrome detection (optional preference over bundled Chromium)
-    chrome_path = find_system_chrome()
+    chrome_path = _lazy("find_system_chrome")()
     if chrome_path:
         table.add_row(
             "System Chrome",
@@ -854,7 +943,7 @@ def doctor_cmd() -> None:
 
     # 4d. Quick headless browser launch test
     async def _quick_launch_check() -> str:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile="__doctor_check__",
             headless=True,
             config=cfg,
@@ -915,7 +1004,7 @@ def doctor_cmd() -> None:
     ollama_running = False
     local_models: list[str] = []
     try:
-        resp = httpx.get(f"{cfg.ollama_host.rstrip('/')}/api/tags", timeout=2.0)
+        resp = _lazy("httpx").get(f"{cfg.ollama_host.rstrip('/')}/api/tags", timeout=2.0)
         if resp.status_code == 200:
             ollama_running = True
             data = resp.json()
@@ -1156,7 +1245,7 @@ def setup_cmd(
     else:
         console.print("✔ Ollama binary found.")
         try:
-            resp = httpx.get(f"{cfg.ollama_host.rstrip('/')}/api/tags", timeout=3.0)
+            resp = _lazy("httpx").get(f"{cfg.ollama_host.rstrip('/')}/api/tags", timeout=3.0)
             resp.raise_for_status()
             ollama_ready = True
             console.print("✔ Ollama server is running.")
@@ -1244,11 +1333,12 @@ def list_models_cmd(ctx: Optional[typer.Context] = None) -> None:
     print_banner()
     cfg = load_config()
 
+    _httpx = _lazy("httpx")
     try:
-        resp = httpx.get(f"{cfg.ollama_host.rstrip('/')}/api/tags", timeout=3.0)
+        resp = _httpx.get(f"{cfg.ollama_host.rstrip('/')}/api/tags", timeout=3.0)
         resp.raise_for_status()
         models = resp.json().get("models", [])
-    except (httpx.ConnectError, httpx.ConnectTimeout):
+    except (_httpx.ConnectError, _httpx.ConnectTimeout):
         console.print(
             "[bold red]✘ Error:[/bold red] Ollama is not running. Run: [cyan]ollama serve[/cyan]"
         )
@@ -1433,14 +1523,14 @@ def rag_add_cmd(
 
     console.print(f"[cyan]==> Ingesting '{path}' into collection 'documents'...[/cyan]")
     try:
-        summary = ingest_path(target_path, collection_name="documents")
+        summary = _lazy("ingest_path")(target_path, collection_name="documents")
         console.print(
             f"[bold green]✔ Successfully ingested {summary['files_ingested']} file(s) "
             f"({summary['chunks_ingested']} chunks) into 'documents' collection.[/bold green]"
         )
         for f in summary["files"]:
             console.print(f"  • [dim]{f}[/dim]")
-    except OllamaConnectionError as err:
+    except _lazy("OllamaConnectionError") as err:
         console.print(f"[bold red]✘ Connection Error:[/bold red] {err}")
         raise typer.Exit(code=1)
     except Exception as err:
@@ -1456,8 +1546,8 @@ def rag_search_cmd(
     """Search documents in the RAG store for relevant passages."""
     print_banner()
     try:
-        results = retrieve(query=query, collections="documents", k=k)
-    except OllamaConnectionError as err:
+        results = _lazy("retrieve")(query=query, collections="documents", k=k)
+    except _lazy("OllamaConnectionError") as err:
         console.print(f"[bold red]✘ Connection Error:[/bold red] {err}")
         raise typer.Exit(code=1)
     except Exception as err:
@@ -1495,7 +1585,7 @@ def rag_search_cmd(
 def rag_list_cmd() -> None:
     """List all RAG collections and their current document counts."""
     print_banner()
-    store = RAGStore()
+    store = _lazy("RAGStore")()
     cols = store.list_collections()
 
     table = Table(
@@ -1524,11 +1614,11 @@ def rag_clear_cmd(
 ) -> None:
     """Clear all records from a specified RAG collection."""
     print_banner()
-    store = RAGStore()
+    store = _lazy("RAGStore")()
 
     target = collection.lower().strip()
     if target == "all":
-        for col_name in DEFAULT_COLLECTIONS:
+        for col_name in _lazy("DEFAULT_COLLECTIONS"):
             store.clear_collection(col_name)
         console.print("[bold green]✔ All RAG collections cleared successfully.[/bold green]")
     else:
@@ -1553,8 +1643,8 @@ def ask_cmd(
 
     # 1. Retrieve relevant chunks
     try:
-        chunks = retrieve(query=question, collections="documents", k=k)
-    except OllamaConnectionError as err:
+        chunks = _lazy("retrieve")(query=question, collections="documents", k=k)
+    except _lazy("OllamaConnectionError") as err:
         console.print(f"[bold red]✘ Error:[/bold red] {err}")
         raise typer.Exit(code=1)
     except Exception as err:
@@ -1586,12 +1676,12 @@ def ask_cmd(
 
     # 4. Generate response using provider
     try:
-        provider = get_provider()
+        provider = _lazy("get_provider")()
         answer = provider.chat([
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_message},
         ])
-    except OllamaConnectionError as err:
+    except _lazy("OllamaConnectionError") as err:
         console.print(f"[bold red]✘ Error:[/bold red] {err}")
         raise typer.Exit(code=1)
     except Exception as err:
@@ -1725,7 +1815,7 @@ def login_cmd(
     target_url = SITE_LOGIN_URLS.get(site.strip().lower(), site.strip())
 
     async def _do_login() -> None:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=active_profile,
             headless=False,
             config=cfg,
@@ -1742,6 +1832,8 @@ def login_cmd(
                     padding=(0, 2),
                 )
             )
+            import asyncio
+
             await asyncio.to_thread(input, "")
 
     try:
@@ -1753,7 +1845,7 @@ def login_cmd(
         console.print(
             f"\n[bold green]✔ Session saved for profile {active_profile}[/bold green]"
         )
-    except SparkBrowserError as exc:
+    except _lazy("SparkBrowserError") as exc:
         console.print(f"[bold red]✘ Browser Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
 
@@ -1783,7 +1875,7 @@ def open_cmd(
     shot_path = shots_dir / f"{timestamp}_{slug}.png"
 
     async def _do_open() -> None:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=active_profile,
             headless=headless,
             config=cfg,
@@ -1803,13 +1895,15 @@ def open_cmd(
                 )
             )
             console.print("Press [bold cyan]Enter[/bold cyan] to close the browser...")
+            import asyncio
+
             await asyncio.to_thread(input, "")
 
     try:
         _run_async(_do_open())
     except KeyboardInterrupt:
         console.print("\n[dim]Browser closed.[/dim]")
-    except SparkBrowserError as exc:
+    except _lazy("SparkBrowserError") as exc:
         console.print(f"[bold red]✘ Browser Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
 
@@ -1921,7 +2015,7 @@ def browser_test_cmd(
     async def _run_suite() -> list[tuple[str, bool, str]]:
         results: list[tuple[str, bool, str]] = []
         with (
-            LocalTestServer() as server,
+            _lazy("LocalTestServer")() as server,
             tempfile.TemporaryDirectory() as tmpdir,
         ):
             tmp_path = Path(tmpdir)
@@ -1930,7 +2024,7 @@ def browser_test_cmd(
             dl_dir = tmp_path / "downloads"
             shot_file = tmp_path / "test_shot.png"
 
-            async with BrowserSession(
+            async with _lazy("BrowserSession")(
                 profile="__browser_test__",
                 headless=headless,
                 downloads_dir=dl_dir,
@@ -2084,18 +2178,18 @@ def inspect_cmd(
     snap_path = snaps_dir / f"{timestamp}_{slug}.json"
 
     async def _do_inspect() -> Any:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=active_profile,
             headless=headless,
             config=cfg,
         ) as browser:
             await browser.goto(url)
-            snap = await take_snapshot(browser.page, max_elements=max_elements)
+            snap = await _lazy("take_snapshot")(browser.page, max_elements=max_elements)
             return snap
 
     try:
         snapshot = _run_async(_do_inspect())
-    except SparkBrowserError as exc:
+    except _lazy("SparkBrowserError") as exc:
         console.print(f"[bold red]✘ Browser Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
 
@@ -2107,7 +2201,7 @@ def inspect_cmd(
         return
 
     prompt_text = snapshot.to_prompt()
-    tokens = estimate_tokens(prompt_text)
+    tokens = _lazy("estimate_tokens")(prompt_text)
 
     console.print(
         Panel(
@@ -2141,26 +2235,26 @@ def act_cmd(
     active_profile = profile or cfg.profile
 
     try:
-        parsed_action = parse_action(action_json)
-    except ActionParseError as exc:
+        parsed_action = _lazy("parse_action")(action_json)
+    except _lazy("ActionParseError") as exc:
         console.print(f"[bold red]✘ Action Parse Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
 
     async def _do_act() -> tuple[Any, Any]:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=active_profile,
             headless=headless,
             config=cfg,
         ) as browser:
             await browser.goto(url)
-            snap_before = await take_snapshot(browser.page)
-            res = await execute(parsed_action, browser, snap_before)
-            snap_after = await take_snapshot(browser.page)
+            snap_before = await _lazy("take_snapshot")(browser.page)
+            res = await _lazy("execute")(parsed_action, browser, snap_before)
+            snap_after = await _lazy("take_snapshot")(browser.page)
             return res, snap_after
 
     try:
         result, after_snap = _run_async(_do_act())
-    except SparkBrowserError as exc:
+    except _lazy("SparkBrowserError") as exc:
         console.print(f"[bold red]✘ Browser Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
 
@@ -2186,13 +2280,26 @@ def act_cmd(
     )
 
 
-def _parse_playground_command(line: str) -> Optional[SparkAction]:
+def _parse_playground_command(line: str) -> Optional[Any]:
     """Parse shorthand playground input (e.g. 'click 5', 'type 3 hello') or JSON into SparkAction."""
+    from spark_cli.agent.actions import (
+        ActionParseError as _ActionParseError,
+        ClickAction as _ClickAction,
+        ExtractAction as _ExtractAction,
+        GoBackAction as _GoBackAction,
+        GotoAction as _GotoAction,
+        PressKeyAction as _PressKeyAction,
+        ScrollAction as _ScrollAction,
+        SelectAction as _SelectAction,
+        TypeAction as _TypeAction,
+        WaitAction as _WaitAction,
+    )
+
     stripped = line.strip()
     if not stripped:
         return None
     if stripped.startswith("{"):
-        return parse_action(stripped)
+        return _lazy("parse_action")(stripped)
 
     try:
         parts = shlex.split(stripped)
@@ -2203,29 +2310,29 @@ def _parse_playground_command(line: str) -> Optional[SparkAction]:
     args = parts[1:]
 
     if cmd == "click" and len(args) == 1:
-        return ClickAction(id=int(args[0]))
+        return _ClickAction(id=int(args[0]))
     if cmd == "type" and len(args) >= 2:
-        return TypeAction(id=int(args[0]), text=" ".join(args[1:]))
+        return _TypeAction(id=int(args[0]), text=" ".join(args[1:]))
     if cmd == "select" and len(args) >= 2:
-        return SelectAction(id=int(args[0]), option=" ".join(args[1:]))
+        return _SelectAction(id=int(args[0]), option=" ".join(args[1:]))
     if cmd in ("press", "key") and len(args) == 1:
-        return PressKeyAction(key=args[0])
+        return _PressKeyAction(key=args[0])
     if cmd == "scroll":
         direction = args[0].lower() if args else "down"
         if direction not in ("up", "down", "top", "bottom"):
-            raise ActionParseError("Scroll direction must be up, down, top, or bottom.")
-        return ScrollAction(direction=direction)  # type: ignore[arg-type]
+            raise _ActionParseError("Scroll direction must be up, down, top, or bottom.")
+        return _ScrollAction(direction=direction)  # type: ignore[arg-type]
     if cmd == "goto" and len(args) == 1:
-        return GotoAction(url=args[0])
+        return _GotoAction(url=args[0])
     if cmd == "back":
-        return GoBackAction()
+        return _GoBackAction()
     if cmd == "wait" and len(args) == 1:
-        return WaitAction(seconds=float(args[0]))
+        return _WaitAction(seconds=float(args[0]))
     if cmd == "extract":
         what = " ".join(args) if args else "text"
-        return ExtractAction(what=what)
+        return _ExtractAction(what=what)
 
-    raise ActionParseError(
+    raise _ActionParseError(
         f"Unrecognized playground command '{stripped}'. "
         "Try: click <id>, type <id> \"text\", select <id> \"opt\", scroll down, back, snap, quit, or JSON."
     )
@@ -2251,17 +2358,17 @@ def playground_cmd(
     active_profile = profile or cfg.profile
 
     async def _run_playground() -> None:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=active_profile,
             headless=headless,
             config=cfg,
         ) as browser:
             await browser.goto(url)
-            snap = await take_snapshot(browser.page)
+            snap = await _lazy("take_snapshot")(browser.page)
 
             def _show_snap(cur_snap: Any) -> None:
                 p_text = cur_snap.to_prompt()
-                toks = estimate_tokens(p_text)
+                toks = _lazy("estimate_tokens")(p_text)
                 console.print(
                     Panel(
                         Text(p_text),
@@ -2279,6 +2386,8 @@ def playground_cmd(
 
             while True:
                 try:
+                    import asyncio
+
                     raw = await asyncio.to_thread(input, "playground> ")
                 except (EOFError, KeyboardInterrupt):
                     console.print("\n[cyan]Exiting playground. ⚡[/cyan]")
@@ -2291,28 +2400,28 @@ def playground_cmd(
                     console.print("[cyan]Exiting playground. ⚡[/cyan]")
                     break
                 if cmd_str.lower() == "snap":
-                    snap = await take_snapshot(browser.page)
+                    snap = await _lazy("take_snapshot")(browser.page)
                     _show_snap(snap)
                     continue
 
                 try:
                     action = _parse_playground_command(cmd_str)
-                except (ActionParseError, ValueError) as exc:
+                except (_lazy("ActionParseError"), ValueError) as exc:
                     console.print(f"[bold red]✘ Parse Error:[/bold red] {exc}")
                     continue
 
                 if action is None:
                     continue
 
-                res = await execute(action, browser, snap)
+                res = await _lazy("execute")(action, browser, snap)
                 badge = "[green]✔[/green]" if res.ok else "[red]✘[/red]"
                 console.print(f"{badge} {res.message} [dim](changed={res.changed})[/dim]")
-                snap = await take_snapshot(browser.page)
+                snap = await _lazy("take_snapshot")(browser.page)
                 _show_snap(snap)
 
     try:
         _run_async(_run_playground())
-    except SparkBrowserError as exc:
+    except _lazy("SparkBrowserError") as exc:
         console.print(f"[bold red]✘ Browser Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
 
@@ -2356,7 +2465,7 @@ def list_runs_cmd(
         return
 
     print_banner()
-    records = list_runs(
+    records = _lazy("list_runs")(
         limit=limit,
         success=success,
         since=since,
@@ -2415,7 +2524,7 @@ def show_run_cmd(
     """Display the detailed step log for a saved run."""
     print_banner()
     try:
-        data = load_run(run_id)
+        data = _lazy("load_run")(run_id)
     except FileNotFoundError as exc:
         console.print(f"[bold red]✘ Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
@@ -2580,6 +2689,7 @@ def safety_mode_cmd(
 def safety_test_cmd() -> None:
     """Run the risk classifier over 25 built-in sample actions and print expected vs actual."""
     from spark_cli.agent.actions import (
+        ClickAction,
         DownloadAction,
         ExtractAction,
         GotoAction,
@@ -2587,6 +2697,7 @@ def safety_test_cmd() -> None:
         ScreenshotAction,
         ScrollAction,
         SelectAction,
+        TypeAction,
         UploadFileAction,
     )
     from spark_cli.agent.snapshot import Snapshot, SnapshotElement
@@ -5886,7 +5997,7 @@ def classroom_list_cmd(
     eff_profile = profile or cfg.profile
 
     async def _run() -> list[Any]:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=eff_profile,
             headless=eff_headless,
             downloads_dir=cfg.downloads_dir,
@@ -5965,7 +6076,7 @@ def classroom_download_cmd(
         async def _live_smoke() -> None:
             temp_dest = Path.home() / "Documents" / "Classroom" / f"_live_test_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
             safe_dest = resolve_classroom_dest(temp_dest, yes=yes, console=console)
-            async with BrowserSession(
+            async with _lazy("BrowserSession")(
                 profile=eff_profile,
                 headless=False if headless is None else eff_headless,
                 downloads_dir=str(safe_dest),
@@ -6005,7 +6116,7 @@ def classroom_download_cmd(
         raise typer.Exit(code=1)
 
     async def _run_dl() -> dict[str, Any]:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=eff_profile,
             headless=eff_headless,
             downloads_dir=cfg.downloads_dir,
@@ -6265,7 +6376,7 @@ def mail_search_cmd(
             raise typer.Exit(code=1)
 
         async def _live_mail_smoke() -> None:
-            async with BrowserSession(
+            async with _lazy("BrowserSession")(
                 profile=eff_profile,
                 headless=False if headless is None else eff_headless,
                 downloads_dir=cfg.downloads_dir,
@@ -6313,7 +6424,7 @@ def mail_search_cmd(
         raise typer.Exit(code=1)
 
     async def _run() -> dict[str, Any]:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=eff_profile,
             headless=eff_headless,
             downloads_dir=cfg.downloads_dir,
@@ -6365,7 +6476,7 @@ def mail_open_cmd(
         provider_inst = None
 
     async def _run() -> dict[str, Any]:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=eff_profile,
             headless=eff_headless,
             downloads_dir=cfg.downloads_dir,
@@ -6431,7 +6542,7 @@ def mail_actions_cmd(
         provider_inst = None
 
     async def _run() -> list[dict[str, Any]]:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=eff_profile,
             headless=eff_headless,
             downloads_dir=cfg.downloads_dir,
@@ -6492,7 +6603,7 @@ def mail_attachments_cmd(
     eff_headless = cfg.headless if headless is None else headless
 
     async def _run() -> dict[str, Any]:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=eff_profile,
             headless=eff_headless,
             downloads_dir=cfg.downloads_dir,
@@ -6554,7 +6665,7 @@ def mail_draft_reply_cmd(
     provider_inst = get_provider(cfg, warn_on_fallback=False)
 
     async def _run() -> dict[str, Any]:
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=eff_profile,
             headless=eff_headless,
             downloads_dir=cfg.downloads_dir,
@@ -6666,7 +6777,7 @@ def mail_send_files_cmd(
         add_allowed_root(temp_dir)
         try:
             async def _run_live_test() -> dict[str, Any]:
-                async with BrowserSession(
+                async with _lazy("BrowserSession")(
                     profile=eff_profile,
                     headless=False if headless is None else eff_headless,
                     downloads_dir=cfg.downloads_dir,
@@ -6735,7 +6846,7 @@ def mail_send_files_cmd(
                 config=cfg,
                 console=console,
             )
-        async with BrowserSession(
+        async with _lazy("BrowserSession")(
             profile=eff_profile,
             headless=eff_headless,
             downloads_dir=cfg.downloads_dir,

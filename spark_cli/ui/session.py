@@ -40,8 +40,7 @@ from rich.style import Style as RichStyle
 from rich.table import Table
 import typer
 
-from spark_cli.config import SparkConfig, ensure_spark_home, get_spark_home, load_config
-from spark_cli.rag.store import DEFAULT_COLLECTIONS
+from spark_cli.config import SparkConfig, ensure_spark_home, get_spark_home, load_config, set_config_value
 from spark_cli.safety.paths import check_path, list_allowed_roots
 from spark_cli.ui.theme import (
     BLUE,
@@ -52,13 +51,21 @@ from spark_cli.ui.theme import (
     RED,
     YELLOW,
     create_console,
+    get_theme_palette,
     is_no_color,
     is_truecolor,
+    render_friendly_error,
 )
 
+_DEFAULT_RAG_COLLECTIONS: tuple[str, ...] = ("documents", "notes", "web", "code")
+
 SLASH_COMMANDS: dict[str, str] = {
-    "/help": "Show available slash commands",
+    "/help": "Show grouped commands or search (/help [keyword])",
     "/status": "Show feature status screen (/status [--live] [--json])",
+    "/setup": "Interactive setup wizard (folders, Ollama model & safety)",
+    "/theme": "Switch color theme (/theme dark | light | mono)",
+    "/compact": "Toggle compact welcome banner (/compact [on|off])",
+    "/shortcuts": "Show keyboard & prompt shortcuts",
     "/doctor": "Check Python, Playwright, Chromium, Ollama & models",
     "/models": "List or manage local models (pull | use)",
     "/config": "Show or update settings (set <key> <value>)",
@@ -88,6 +95,15 @@ SLASH_COMMANDS: dict[str, str] = {
 }
 
 SUBCOMMANDS: dict[str, dict[str, str]] = {
+    "/theme": {
+        "dark": "High-contrast dark terminal palette",
+        "light": "Darkened colors readable on light terminals",
+        "mono": "Monochrome palette with minimal color",
+    },
+    "/compact": {
+        "on": "Use compact one-line welcome header",
+        "off": "Restore full ASCII art + bolt welcome panel",
+    },
     "/models": {
         "pull": "Download a model from Ollama",
         "use": "Set active default chat model",
@@ -198,7 +214,7 @@ class SlashCommandCompleter(Completer):
                             display_meta="config key",
                         )
             elif cmd == "/rag" and sub == "clear":
-                for col in (*DEFAULT_COLLECTIONS, "all"):
+                for col in (*_DEFAULT_RAG_COLLECTIONS, "all"):
                     if col.startswith(cur):
                         yield Completion(
                             col,
@@ -442,6 +458,7 @@ class InteractiveSession:
         self.console = console or _get_console()
         self.history_path: Path = get_spark_home() / "history.txt"
         self._explicit_config: Optional[SparkConfig] = config
+        self._compact_mode: bool = False
         cfg = config or load_config()
         self._toolbar_cache = ToolbarStatusCache(host=cfg.ollama_host, interval_s=15.0)
 
@@ -492,28 +509,102 @@ class InteractiveSession:
             ]
         )
 
-    def print_help(self) -> None:
-        """Display available slash commands and task examples."""
+    def print_help(self, query: Optional[str] = None) -> None:
+        """Display grouped slash commands (optionally filtered by search ``query``)."""
+        cfg = self._explicit_config or load_config()
+        palette = get_theme_palette(config=cfg)
+        q = (query or "").strip().lower()
+
+        groups: tuple[tuple[str, tuple[str, ...]], ...] = (
+            (
+                "Session & UI",
+                ("/help", "/status", "/setup", "/theme", "/compact", "/shortcuts", "/clear", "/exit"),
+            ),
+            (
+                "Diagnostics & Config",
+                ("/doctor", "/models", "/config", "/rag", "/ask"),
+            ),
+            (
+                "Browser & Agent",
+                ("/login", "/open", "/profiles", "/browser-test", "/inspect", "/act", "/playground", "/runs"),
+            ),
+            (
+                "Recipes & Documents",
+                ("/recipes", "/form", "/letter", "/outputs"),
+            ),
+            (
+                "Files & Local Index",
+                ("/files", "/index", "/where", "/ask-files", "/recent", "/duplicates", "/folder-summary"),
+            ),
+        )
+
+        all_cmds = get_registered_slash_commands()
+        categorized = {c for _, cmds in groups for c in cmds}
+        extra_cmds = tuple(sorted(c for c in all_cmds if c not in categorized))
+
         table = Table(
-            title=f"[bold {YELLOW}]⚡ Spark Interactive Commands[/]",
+            title=f"[bold {palette.yellow}]⚡ Spark Interactive Commands"
+            + (f" (filter: {query})" if q else "")
+            + "[/]",
             box=box.ROUNDED,
-            border_style=PURPLE,
-            header_style=f"bold {YELLOW}",
+            border_style=palette.purple,
+            header_style=f"bold {palette.yellow}",
             padding=(0, 1),
             title_justify="left",
         )
-        table.add_column("Command", style=f"bold {CYAN}", min_width=24)
+        table.add_column("Group", style=palette.dim_gray, no_wrap=True)
+        table.add_column("Command", style=f"bold {palette.cyan}", min_width=20)
         table.add_column("Description")
 
-        for cmd, desc in SLASH_COMMANDS.items():
-            table.add_row(cmd, desc)
+        shown = 0
+        for grp_name, grp_cmds in (*groups, ("Additional CLI", extra_cmds)):
+            first_in_grp = True
+            for c in grp_cmds:
+                if c not in all_cmds:
+                    continue
+                desc = all_cmds[c]
+                if q and q not in c.lower() and q not in desc.lower() and q not in grp_name.lower():
+                    continue
+                table.add_row(grp_name if first_in_grp else "", c, desc)
+                first_in_grp = False
+                shown += 1
+
+        if shown == 0:
+            self.console.print(
+                f"[{palette.yellow}]No commands matching '{query}'.[/{palette.yellow}] Run [bold]/help[/bold] to see all commands."
+            )
+            return
 
         self.console.print(table)
         self.console.print(
-            "Tip: Enter any task or URL directly (e.g. "
-            'https://forms.google.com "make a quiz form") to run a browser task.',
-            style=RichStyle(color=DIM_GRAY),
+            "Tip: /help <keyword> filters commands · @path attaches allowlisted files · /shortcuts for keybindings.",
+            style=RichStyle(color=palette.dim_gray),
         )
+
+    def print_shortcuts(self) -> None:
+        """Render concise interactive keyboard & prompt shortcuts cheat sheet."""
+        cfg = self._explicit_config or load_config()
+        palette = get_theme_palette(config=cfg)
+        tbl = Table(
+            title=f"[bold {palette.cyan}]Spark Prompt Shortcuts[/]",
+            box=box.ROUNDED,
+            border_style=palette.blue,
+            header_style=f"bold {palette.yellow}",
+            title_justify="left",
+        )
+        tbl.add_column("Key / Syntax", style=f"bold {palette.cyan}", no_wrap=True)
+        tbl.add_column("Action")
+        for key, action in (
+            ("Enter", "Apply highlighted completion or submit prompt"),
+            ("Shift+Enter / Alt+Enter", "Insert a newline inside multiline prompt"),
+            ("Tab / ↑ / ↓", "Cycle slash/file completions or command history"),
+            ("/<command>", "Run slash or CLI command directly in session"),
+            ("@path/to/file", "Attach an allowlisted file (tab-complete enabled)"),
+            ("Ctrl+C", "Clear current prompt line without quitting"),
+            ("Ctrl+D or /exit", "Exit Spark interactive session cleanly"),
+        ):
+            tbl.add_row(key, action)
+        self.console.print(tbl)
 
     def handle_slash_command(self, line: str) -> bool:
         """Execute a slash command, reusing existing CLI command functions.
@@ -567,10 +658,52 @@ class InteractiveSession:
             return True
 
         if cmd == "/help":
-            self.print_help()
+            self.print_help(query=" ".join(args) if args else None)
+            return True
+
+        if cmd == "/shortcuts":
+            self.print_shortcuts()
+            return True
+
+        if cmd == "/theme":
+            cfg_now = self._explicit_config or load_config()
+            if not args:
+                pal = get_theme_palette(config=cfg_now)
+                self.console.print(
+                    f"Active theme: [bold {pal.cyan}]{pal.name}[/] (available: dark, light, mono · change via `/theme <mode>`)"
+                )
+                return True
+            target_theme = args[0].strip().lower()
+            try:
+                updated_cfg, _ = set_config_value("theme", target_theme)
+                if self._explicit_config is not None:
+                    self._explicit_config = updated_cfg
+                pal = get_theme_palette(config=updated_cfg)
+                self.console.print(f"[{pal.green}]✔ Theme set to '{pal.name}' and saved to config.toml[/{pal.green}]")
+            except ValueError as err:
+                self.console.print(f"[bold red]✘ {err}[/bold red]")
+            return True
+
+        if cmd == "/compact":
+            from spark_cli.ui.welcome import build_welcome_panel
+
+            if args and args[0].lower() in ("on", "true", "1"):
+                self._compact_mode = True
+            elif args and args[0].lower() in ("off", "false", "0"):
+                self._compact_mode = False
+            else:
+                self._compact_mode = not self._compact_mode
+            cfg_now = self._explicit_config or load_config()
+            self.console.print(build_welcome_panel(config=cfg_now, width=self.console.width, compact=self._compact_mode))
             return True
 
         try:
+            if cmd == "/setup":
+                from spark_cli.main import setup_cmd
+
+                setup_cmd()
+                return True
+
             if cmd == "/status":
                 from spark_cli.status import (
                     collect_offline_status,
@@ -1112,6 +1245,15 @@ class InteractiveSession:
         except (typer.Exit, SystemExit):
             # Existing CLI commands exit with typer.Exit on errors; keep interactive session alive.
             return True
+        except Exception as exc:
+            render_friendly_error(
+                self.console,
+                exc,
+                verbose="--verbose" in args,
+                context=cmd,
+                config=self._explicit_config,
+            )
+            return True
 
     def handle_task_input(self, line: str) -> bool:
         """Treat non-slash input as a browser task or URL + task.
@@ -1205,6 +1347,14 @@ class InteractiveSession:
             )
         except (typer.Exit, SystemExit):
             pass
+        except Exception as exc:
+            render_friendly_error(
+                self.console,
+                exc,
+                verbose=verbose,
+                context="Task",
+                config=self._explicit_config,
+            )
 
         return True
 
@@ -1256,26 +1406,28 @@ class InteractiveSession:
             pass
 
         no_color = is_no_color()
+        cfg_now = self._explicit_config or load_config()
+        pal = get_theme_palette(config=cfg_now)
         style = (
             Style.from_dict({})
             if no_color
             else Style.from_dict(
                 {
-                    "frame.border": BLUE,
-                    "prompt": f"bold {CYAN}",
-                    "placeholder": f"{DIM_GRAY} italic",
-                    "completion-menu": "bg:#161822",
-                    "completion-menu.completion": "bg:#161822 #E6E8F0 bold",
-                    "completion-menu.completion.current": f"bg:{BLUE} #FFFFFF bold",
-                    "completion-menu.meta.completion": f"bg:#161822 {DIM_GRAY}",
-                    "completion-menu.meta.completion.current": f"bg:{BLUE} #FFFFFF",
-                    "scrollbar.background": "bg:#161822",
-                    "scrollbar.button": f"bg:{BLUE}",
-                    "bottom-toolbar": "bg:#11131B #CBD5E1",
-                    "toolbar.left": f"bold {CYAN}",
-                    "toolbar.mid": "#E2E8F0",
-                    "toolbar.right": f"{DIM_GRAY}",
-                    "toolbar.sep": f"{DIM_GRAY}",
+                    "frame.border": pal.blue,
+                    "prompt": f"bold {pal.cyan}",
+                    "placeholder": f"{pal.dim_gray} italic",
+                    "completion-menu": f"bg:{pal.menu_bg}",
+                    "completion-menu.completion": f"bg:{pal.menu_bg} {pal.menu_fg} bold",
+                    "completion-menu.completion.current": f"bg:{pal.blue} #FFFFFF bold",
+                    "completion-menu.meta.completion": f"bg:{pal.menu_bg} {pal.dim_gray}",
+                    "completion-menu.meta.completion.current": f"bg:{pal.blue} #FFFFFF",
+                    "scrollbar.background": f"bg:{pal.menu_bg}",
+                    "scrollbar.button": f"bg:{pal.blue}",
+                    "bottom-toolbar": f"bg:{pal.toolbar_bg} {pal.toolbar_fg}",
+                    "toolbar.left": f"bold {pal.cyan}",
+                    "toolbar.mid": pal.toolbar_fg,
+                    "toolbar.right": pal.dim_gray,
+                    "toolbar.sep": pal.dim_gray,
                 }
             )
         )

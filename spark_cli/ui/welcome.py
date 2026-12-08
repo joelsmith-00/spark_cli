@@ -24,20 +24,14 @@ from rich.table import Table
 from rich.text import Text
 
 from spark_cli import __version__
-from spark_cli.config import SparkConfig, load_config
+from spark_cli.config import SparkConfig, get_config_path, load_config
 from spark_cli.ui.theme import (
-    BLUE,
     BOLT_GRADIENT,
-    CYAN,
-    DIM_GRAY,
-    GREEN,
     LOGO_GRADIENT,
-    ORANGE,
-    PURPLE,
-    RED,
     SHADOW_ORANGE,
-    YELLOW,
+    ThemePalette,
     create_console,
+    get_theme_palette,
     gradient_text,
     interpolate_hex,
     is_no_color,
@@ -142,6 +136,7 @@ def _render_header_with_bolt(
     title_visible_lines: int = len(SPARK_TITLE_ART),
     bolt_colors: Sequence[str] = BOLT_GRADIENT,
     shadow_color: str = SHADOW_ORANGE,
+    logo_colors: Sequence[str] = LOGO_GRADIENT,
 ) -> Text:
     """Render ANSI Shadow gradient title on the left and shadowed bolt on the right.
 
@@ -163,7 +158,7 @@ def _render_header_with_bolt(
     for idx, line in enumerate(SPARK_TITLE_ART):
         if idx < title_visible_lines:
             rendered_title_lines.append(
-                gradient_text([line.ljust(title_width)], LOGO_GRADIENT)
+                gradient_text([line.ljust(title_width)], logo_colors)
             )
         else:
             rendered_title_lines.append(Text(" " * title_width))
@@ -203,11 +198,11 @@ def _render_header_with_bolt(
     return combined
 
 
-def _status_line(dot_color: str, label: str, value: str) -> Text:
+def _status_line(dot_color: str, label: str, value: str, dim_color: str) -> Text:
     """Format a status row with a colored bullet dot, dim label, and bold value."""
     line = Text()
     line.append("● ", style=Style(color=dot_color, bold=True))
-    line.append(f"{label}: ", style=Style(color=DIM_GRAY))
+    line.append(f"{label}: ", style=Style(color=dim_color))
     line.append(value, style="bold")
     return line
 
@@ -219,13 +214,16 @@ def build_welcome_panel(
     commit_hash: Optional[str] = None,
     cwd: Optional[Path] = None,
     title_visible_lines: int = len(SPARK_TITLE_ART),
-    bolt_colors: Sequence[str] = BOLT_GRADIENT,
-    shadow_color: str = SHADOW_ORANGE,
+    bolt_colors: Optional[Sequence[str]] = None,
+    shadow_color: Optional[str] = None,
+    compact: Optional[bool] = None,
 ) -> Panel:
     """Construct the rounded Spark v11 welcome screen panel (compact under 80 columns)."""
+    first_run = not get_config_path().is_file()
     cfg = config or load_config()
+    palette: ThemePalette = get_theme_palette(config=cfg)
     effective_width = width if width is not None else create_console().width
-    compact = effective_width < 80
+    use_compact = bool(compact) if compact is not None else (effective_width < 80)
 
     if ollama_connected is None:
         ollama_connected = check_ollama_connected(cfg.ollama_host, timeout=1.0)
@@ -237,24 +235,25 @@ def build_welcome_panel(
     content = Table.grid(expand=True)
 
     header_line = Text()
-    header_line.append(f"Spark v{__version__}", style=f"bold {YELLOW}")
-    header_line.append(f" · {cwd_display}", style=Style(color=DIM_GRAY))
+    header_line.append(f"Spark v{__version__}", style=f"bold {palette.yellow}")
+    header_line.append(f" · {cwd_display}", style=Style(color=palette.dim_gray))
     if branch:
-        header_line.append(f" · git:({branch}) {changed_count} files changed", style=Style(color=CYAN))
+        header_line.append(f" · git:({branch}) {changed_count} files changed", style=Style(color=palette.cyan))
     content.add_row(header_line)
     content.add_row(Text(""))
 
-    if compact:
+    if use_compact:
         compact_banner = Text()
-        compact_banner.append("⚡ ", style=Style(color=YELLOW, bold=True))
-        compact_banner.append_text(gradient_text(["SPARK"], LOGO_GRADIENT, bold=True))
+        compact_banner.append("⚡ ", style=Style(color=palette.yellow, bold=True))
+        compact_banner.append_text(gradient_text(["SPARK"], palette.logo_gradient, bold=True))
         content.add_row(compact_banner)
     else:
         content.add_row(
             _render_header_with_bolt(
                 title_visible_lines=title_visible_lines,
-                bolt_colors=bolt_colors,
-                shadow_color=shadow_color,
+                bolt_colors=bolt_colors or palette.bolt_gradient,
+                shadow_color=shadow_color or palette.shadow_orange,
+                logo_colors=palette.logo_gradient,
             )
         )
 
@@ -262,8 +261,8 @@ def build_welcome_panel(
 
     version_line = Text()
     version_line.append("Spark CLI ", style="bold")
-    version_line.append(f"v{__version__}", style=Style(color=CYAN, bold=True))
-    version_line.append(f" · Commit {commit}", style=Style(color=DIM_GRAY))
+    version_line.append(f"v{__version__}", style=Style(color=palette.cyan, bold=True))
+    version_line.append(f" · Commit {commit}", style=Style(color=palette.dim_gray))
     content.add_row(version_line)
 
     tagline = Text()
@@ -271,20 +270,20 @@ def build_welcome_panel(
         "Describe a task or paste a URL and Spark completes it in the browser. Spark uses AI, ",
         style="italic",
     )
-    tagline.append("check for mistakes.", style=Style(color=ORANGE, italic=True))
+    tagline.append("check for mistakes.", style=Style(color=palette.orange, italic=True))
     content.add_row(tagline)
     content.add_row(Text(""))
 
-    brain_status = "connected" if ollama_connected else "not running"
-    brain_dot = GREEN if ollama_connected else RED
+    brain_status = "connected" if ollama_connected else "not running — Run: ollama serve"
+    brain_dot = palette.green if ollama_connected else palette.red
     content.add_row(
-        _status_line(brain_dot, "Local brain", f"Ollama ({cfg.model}) {brain_status}")
+        _status_line(brain_dot, "Local brain", f"Ollama ({cfg.model}) {brain_status}", palette.dim_gray)
     )
-    content.add_row(_status_line(GREEN, "Browser profile", cfg.profile))
+    content.add_row(_status_line(palette.green, "Browser profile", cfg.profile, palette.dim_gray))
 
     safe_str = "on" if cfg.safe_mode else "off"
-    safe_dot = GREEN if cfg.safe_mode else YELLOW
-    content.add_row(_status_line(safe_dot, "Safe mode", safe_str))
+    safe_dot = palette.green if cfg.safe_mode else palette.yellow
+    content.add_row(_status_line(safe_dot, "Safe mode", safe_str, palette.dim_gray))
 
     # Counts for "Using:" metadata line (fast, non-blocking)
     try:
@@ -299,10 +298,10 @@ def build_welcome_panel(
         plugins_enabled_cnt = 0
 
     using_line = Text()
-    using_line.append("Using: ", style=Style(color=DIM_GRAY, bold=True))
+    using_line.append("Using: ", style=Style(color=palette.dim_gray, bold=True))
     using_line.append(
-        f"{cfg.model} · {recipes_cnt} recipes · {plugins_enabled_cnt} plugins enabled · safety: {cfg.safety_mode}",
-        style=Style(color=BLUE),
+        f"{cfg.model} · {recipes_cnt} recipes · {plugins_enabled_cnt} plugins enabled · safety: {cfg.safety_mode} · theme: {palette.name}",
+        style=Style(color=palette.blue),
     )
     content.add_row(using_line)
 
@@ -313,27 +312,34 @@ def build_welcome_panel(
     except Exception:
         cached_status = "19 features tracked · run /status"
     status_summary_line = Text()
-    status_summary_line.append("Status: ", style=Style(color=DIM_GRAY, bold=True))
-    status_summary_line.append(cached_status, style=Style(color=CYAN))
+    status_summary_line.append("Status: ", style=Style(color=palette.dim_gray, bold=True))
+    status_summary_line.append(cached_status, style=Style(color=palette.cyan))
     content.add_row(status_summary_line)
 
-    content.add_row(Text(""))
-    content.add_row(Text("Tips:", style=Style(color=YELLOW, bold=True)))
-    content.add_row(Text("  • Type a task, URL, or @path/to/file to attach allowlisted files", style=Style(color=DIM_GRAY)))
-    content.add_row(Text("  • Type / for commands · Shift+Enter or Alt+Enter for newline", style=Style(color=DIM_GRAY)))
-    content.add_row(
-        Text(
-            "  • Tip: paste a URL and describe what to do · / for commands · Ctrl+D to exit",
-            style=Style(color=DIM_GRAY),
+    if first_run:
+        first_run_line = Text()
+        first_run_line.append("First run? ", style=Style(color=palette.yellow, bold=True))
+        first_run_line.append("Run /setup (or `spark setup`) to configure folders, model & safety.", style=Style(color=palette.cyan))
+        content.add_row(first_run_line)
+
+    if not (compact is True):
+        content.add_row(Text(""))
+        content.add_row(Text("Tips:", style=Style(color=palette.yellow, bold=True)))
+        content.add_row(Text("  • Type a task, URL, or @path/to/file to attach allowlisted files", style=Style(color=palette.dim_gray)))
+        content.add_row(Text("  • Type / for commands · /shortcuts for keys · Shift+Enter or Alt+Enter for newline", style=Style(color=palette.dim_gray)))
+        content.add_row(
+            Text(
+                "  • Tip: paste a URL and describe what to do · / for commands · Ctrl+D to exit",
+                style=Style(color=palette.dim_gray),
+            )
         )
-    )
 
     return Panel(
         content,
         box=box.ROUNDED,
-        title=f"[bold {YELLOW}]⚡ Welcome to Spark ⚡[/]",
+        title=f"[bold {palette.yellow}]⚡ Welcome to Spark ⚡[/]",
         title_align="left",
-        border_style=BLUE,
+        border_style=palette.blue,
         padding=(1, 2),
     )
 
@@ -342,6 +348,7 @@ def show_welcome(
     console: Optional[Console] = None,
     no_anim: bool = False,
     config: Optional[SparkConfig] = None,
+    compact: Optional[bool] = None,
 ) -> None:
     """Display the Spark welcome screen with optional ~0.5s TTY intro animation.
 
@@ -350,16 +357,20 @@ def show_welcome(
     """
     no_color_env = is_no_color()
     target_console = console or create_console()
+    first_run = not get_config_path().is_file()
     cfg = config or load_config()
+    palette = get_theme_palette(config=cfg)
 
     ollama_ok = check_ollama_connected(cfg.ollama_host, timeout=1.0)
     commit = get_git_commit()
     width = target_console.width
+    use_compact = bool(compact) if compact is not None else (width < 80)
 
     is_real_tty = bool(target_console.is_terminal and sys.stdout.isatty())
     should_animate = (
         is_real_tty
         and not no_anim
+        and not use_compact
         and not no_color_env
         and not target_console.no_color
         and width >= 80
@@ -370,17 +381,22 @@ def show_welcome(
         width=width,
         ollama_connected=ollama_ok,
         commit_hash=commit,
+        compact=compact,
     )
 
     if not should_animate:
         target_console.print(settled_panel)
+        if first_run:
+            target_console.print(
+                f"[bold {palette.yellow}]Hint:[/bold {palette.yellow}] Run [bold {palette.cyan}]/setup[/] to initialize Spark folders & safety allowlist."
+            )
         return
 
     # ~0.5s intro: bolt flashes white -> yellow -> orange, then title fades in line by line
     bolt_frames = [
-        (("#FFFFFF", "#FFFFFF"), YELLOW, 0.11),
-        ((YELLOW, YELLOW), SHADOW_ORANGE, 0.11),
-        ((ORANGE, ORANGE), SHADOW_ORANGE, 0.11),
+        (("#FFFFFF", "#FFFFFF"), palette.yellow, 0.11),
+        ((palette.yellow, palette.yellow), palette.shadow_orange, 0.11),
+        ((palette.orange, palette.orange), palette.shadow_orange, 0.11),
     ]
 
     with Live(
@@ -391,7 +407,7 @@ def show_welcome(
             commit_hash=commit,
             title_visible_lines=0,
             bolt_colors=("#FFFFFF", "#FFFFFF"),
-            shadow_color=YELLOW,
+            shadow_color=palette.yellow,
         ),
         console=target_console,
         refresh_per_second=30,
@@ -419,10 +435,14 @@ def show_welcome(
                     ollama_connected=ollama_ok,
                     commit_hash=commit,
                     title_visible_lines=visible,
-                    bolt_colors=BOLT_GRADIENT,
-                    shadow_color=SHADOW_ORANGE,
+                    bolt_colors=palette.bolt_gradient,
+                    shadow_color=palette.shadow_orange,
                 )
             )
             time.sleep(0.03)
 
         live.update(settled_panel)
+        if first_run:
+            target_console.print(
+                f"[bold {palette.yellow}]Hint:[/bold {palette.yellow}] Run [bold {palette.cyan}]/setup[/] to initialize Spark folders & safety allowlist."
+            )

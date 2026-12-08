@@ -108,6 +108,10 @@ class SparkConfig(BaseModel):
         default_factory=lambda: ["page-summarizer", "data-scraper", "google-form"],
         description="Whitelist of non-private recipes permitted for opt-in fine-tuning dataset export.",
     )
+    theme: Literal["dark", "light", "mono"] = Field(
+        default="dark",
+        description="UI color theme (dark, light, mono).",
+    )
 
     REQUIRED_SUBDIRECTORIES: ClassVar[tuple[str, ...]] = (
         "runs",
@@ -310,6 +314,14 @@ def parse_and_cast_value(key: str, raw_value: str) -> Any:
         if lowered not in ("auto", "chrome", "chromium"):
             raise ValueError(
                 f"Invalid browser_channel '{raw_value}'. Use 'auto', 'chrome', or 'chromium'."
+            )
+        return lowered
+
+    if key == "theme":
+        lowered = cleaned.lower()
+        if lowered not in ("dark", "light", "mono"):
+            raise ValueError(
+                f"Invalid theme '{raw_value}'. Use 'dark', 'light', or 'mono'."
             )
         return lowered
 
