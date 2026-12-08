@@ -409,6 +409,14 @@ classroom_app = typer.Typer(
 )
 app.add_typer(classroom_app, name="classroom")
 
+notes_app = typer.Typer(
+    name="notes",
+    help="Manage downloaded class notes in local RAG (`class_notes`), ask questions, summarize, and generate quizzes.",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(notes_app, name="notes")
+
 SITE_LOGIN_URLS: dict[str, str] = {
     "google": "https://accounts.google.com",
     "github": "https://github.com/login",
@@ -5760,6 +5768,175 @@ def classroom_download_cmd(
     except Exception as err:
         console.print(f"[bold red]✘ Classroom download error:[/bold red] {err}")
         raise typer.Exit(code=1)
+
+
+# ============================================================================
+# Stage 8F-2 Commands: Class Notes -> Knowledge
+# ============================================================================
+
+
+@notes_app.callback(invoke_without_command=True)
+def notes_callback(ctx: typer.Context) -> None:
+    """List ingested class notes when invoked without a subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    notes_list_cmd()
+
+
+@notes_app.command(name="add")
+def notes_add_cmd(
+    folder: str = typer.Argument(..., help="Allowlisted folder containing class notes."),
+    class_name: Optional[str] = typer.Option(None, "--class", "-c", help="Class label (default: folder name)."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm local RAG storage without prompting."),
+) -> None:
+    """Index a class notes folder and ingest into local RAG `class_notes` collection."""
+    from spark_cli.classroom.notes import add_class_notes
+
+    print_banner()
+    try:
+        res = add_class_notes(folder, class_name=class_name, yes=yes, console=console)
+    except PermissionError as err:
+        _handle_files_permission_error(err, folder)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Notes add error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    if res.get("cancelled"):
+        console.print(f"[{YELLOW}]Cancelled ingesting class notes.[/]")
+        return
+    console.print(
+        f"[{GREEN}]✔ Ingested class '{res['class_name']}':[/] "
+        f"{res['files']} file(s), {res['chunks']} chunk(s) into `class_notes`."
+    )
+
+
+@notes_app.command(name="ask")
+def notes_ask_cmd(
+    question: str = typer.Argument(..., help="Question to answer strictly from your class notes."),
+    class_name: Optional[str] = typer.Option(None, "--class", "-c", help="Filter to a specific class."),
+) -> None:
+    """Answer a question from ingested class notes with file path + page/slide citations."""
+    from spark_cli.classroom.notes import ask_class_notes
+
+    print_banner()
+    res = ask_class_notes(question, class_name=class_name)
+    console.print(
+        Panel(
+            res["answer"],
+            title=f"[bold {CYAN}]⚡ Class Notes Answer[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+    if res["citations"]:
+        table = Table(
+            title=f"[bold {YELLOW}]Citations[/]",
+            box=box.ROUNDED,
+            border_style=PURPLE,
+            header_style=f"bold {YELLOW}",
+            padding=(0, 1),
+        )
+        table.add_column("Class", style=f"bold {CYAN}")
+        table.add_column("File")
+        table.add_column("Location", width=12)
+        for cit in res["citations"]:
+            table.add_row(cit["class_name"], cit["source"], cit["location"])
+        console.print(table)
+        console.print(f"[bold {YELLOW}]Cited paths:[/]")
+        for i, cit in enumerate(res["citations"], 1):
+            console.print(f"  {i}. {cit['source']} ({cit['location']})", soft_wrap=True, highlight=False)
+
+
+@notes_app.command(name="summarize")
+def notes_summarize_cmd(
+    topic_or_file: str = typer.Argument(..., help="Topic in class notes or allowlisted file path."),
+    fmt: str = typer.Option("md", "--format", help="Output format: md | docx."),
+    out: Optional[str] = typer.Option(None, "--out", help="Optional allowlisted output path."),
+) -> None:
+    """Create a 1-page revision summary (.md or .docx) from your notes."""
+    from spark_cli.classroom.notes import summarize_notes
+
+    print_banner()
+    try:
+        res = summarize_notes(topic_or_file, fmt=fmt, out=out)
+        console.print(f"[{GREEN}]✔ Saved revision summary:[/] {res['output']}")
+    except PermissionError as err:
+        _handle_files_permission_error(err, out or topic_or_file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Notes summarize error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@notes_app.command(name="quiz")
+def notes_quiz_cmd(
+    topic: str = typer.Argument(..., help="Topic to quiz from ingested class notes."),
+    questions: int = typer.Option(5, "--questions", "-n", help="Number of quiz questions."),
+    qtype: str = typer.Option("mcq", "--type", help="Question type (mcq | short_answer | checkbox)."),
+    class_name: Optional[str] = typer.Option(None, "--class", "-c", help="Filter notes by class."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip form preview confirmation."),
+    headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Browser visibility."),
+) -> None:
+    """Generate a Google Forms quiz using only matching class notes."""
+    from spark_cli.classroom.notes import quiz_from_class_notes
+
+    print_banner()
+    try:
+        res = _run_async(
+            quiz_from_class_notes(
+                topic,
+                questions=questions,
+                qtype=qtype,
+                class_name=class_name,
+                yes=yes,
+                headless=headless,
+                console=console,
+            )
+        )
+        console.print(
+            f"[{GREEN}]✔ Quiz processed ({res['questions']} questions from {len(res['selected_files'])} file(s)).[/]"
+        )
+    except Exception as err:
+        console.print(f"[bold red]✘ Notes quiz error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@notes_app.command(name="list")
+def notes_list_cmd() -> None:
+    """List classes stored in the local `class_notes` RAG collection."""
+    from spark_cli.classroom.notes import list_class_notes
+
+    print_banner()
+    rows = list_class_notes()
+    if not rows:
+        console.print(f"[{YELLOW}]No class notes ingested yet. Run:[/] [cyan]spark notes add <folder>[/cyan]")
+        return
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Class Notes Knowledge Base[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Class", style=f"bold {CYAN}")
+    table.add_column("Files", justify="right")
+    table.add_column("Chunks", justify="right")
+    for r in rows:
+        table.add_row(r["class_name"], str(r["file_count"]), str(r["chunk_count"]))
+    console.print(table)
+
+
+@notes_app.command(name="remove")
+def notes_remove_cmd(
+    class_name: str = typer.Argument(..., help="Class label to remove from `class_notes` RAG."),
+) -> None:
+    """Delete all stored `class_notes` RAG entries for a class."""
+    from spark_cli.classroom.notes import remove_class_notes
+
+    print_banner()
+    removed = remove_class_notes(class_name)
+    console.print(f"[{GREEN}]✔ Removed {removed} chunk(s) for class '{class_name}'.[/]")
 
 
 if __name__ == "__main__":
