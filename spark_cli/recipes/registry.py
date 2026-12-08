@@ -26,6 +26,7 @@ _URL_IN_TASK_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 
 def get_builtin_recipes() -> list[Recipe]:
     """Return built-in Spark recipes."""
+    from spark_cli.classroom.downloader import ClassroomDownloadRecipe
     from spark_cli.docs.documents import (
         MeetingMinutesRecipe,
         NoticeRecipe,
@@ -56,6 +57,7 @@ def get_builtin_recipes() -> list[Recipe]:
         ExcelFromTextRecipe(),
         FixDocumentRecipe(),
         DocFromReferenceRecipe(),
+        ClassroomDownloadRecipe(),
     ]
 
 

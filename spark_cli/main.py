@@ -401,6 +401,14 @@ office_app.add_typer(office_excel_app, name="excel")
 office_app.add_typer(office_pptx_app, name="pptx")
 office_app.add_typer(office_pdf_app, name="pdf")
 
+classroom_app = typer.Typer(
+    name="classroom",
+    help="Read-only Google Classroom class lister and attachment downloader.",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(classroom_app, name="classroom")
+
 SITE_LOGIN_URLS: dict[str, str] = {
     "google": "https://accounts.google.com",
     "github": "https://github.com/login",
@@ -5573,6 +5581,184 @@ def paper_from_template_cmd(
         raise typer.Exit(code=1)
 
     if not res.success:
+        raise typer.Exit(code=1)
+
+
+# ============================================================================
+# Stage 8F-1 Commands: Read-Only Google Classroom Downloader
+# ============================================================================
+
+
+@classroom_app.callback(invoke_without_command=True)
+def classroom_callback(ctx: typer.Context) -> None:
+    """List Google Classroom courses when invoked without a subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    classroom_list_cmd()
+
+
+@classroom_app.command(name="list")
+def classroom_list_cmd(
+    url: Optional[str] = typer.Option(None, "--url", help="Classroom URL override."),
+    headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Run browser headless or visible."),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile override."),
+) -> None:
+    """List enrolled Google Classroom classes (read-only)."""
+    from spark_cli.classroom.downloader import CLASSROOM_URL, list_classes
+
+    print_banner()
+    cfg = load_config()
+    eff_headless = cfg.headless if headless is None else headless
+    eff_profile = profile or cfg.profile
+
+    async def _run() -> list[Any]:
+        async with BrowserSession(
+            profile=eff_profile,
+            headless=eff_headless,
+            downloads_dir=cfg.downloads_dir,
+            config=cfg,
+        ) as sess:
+            return await list_classes(
+                sess,
+                url=url or CLASSROOM_URL,
+                headless=eff_headless,
+                console=console,
+            )
+
+    try:
+        courses = _run_async(_run())
+    except Exception as err:
+        console.print(f"[bold red]✘ Classroom list error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Google Classroom Courses ({len(courses)})[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("#", justify="right", width=4)
+    table.add_column("Class Name", style=f"bold {CYAN}")
+    table.add_column("Section", style="dim")
+    for idx, c in enumerate(courses, 1):
+        table.add_row(str(idx), c.name, c.section or "-")
+    console.print(table)
+
+
+@classroom_app.command(name="download")
+def classroom_download_cmd(
+    class_name: Optional[str] = typer.Argument(None, help="Class name to download (fuzzy matched)."),
+    topic: Optional[str] = typer.Option(None, "--topic", help="Filter by topic substring."),
+    since: Optional[str] = typer.Option(None, "--since", help="Only items on/after YYYY-MM-DD."),
+    kinds: Optional[str] = typer.Option(None, "--kinds", help="Comma-separated kinds: notes,slides,pdf,docs,sheets."),
+    dest: Optional[str] = typer.Option(None, "--dest", help="Destination folder (default ~/Documents/Classroom)."),
+    export_pdf: bool = typer.Option(False, "--pdf", help="Also export PDF for Docs/Slides/Sheets."),
+    index_after: bool = typer.Option(False, "--index", help="Index destination folder after download."),
+    url: Optional[str] = typer.Option(None, "--url", help="Classroom URL override."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm class, queue preview, and allowlist prompts."),
+    headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Run browser headless or visible."),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile override."),
+    test_live: bool = typer.Option(
+        False,
+        "--test",
+        help="Guarded read-only live smoke test (requires SPARK_LIVE_TEST=1): lists classes and downloads 1 small item.",
+    ),
+) -> None:
+    """Download Google Classroom materials/attachments one by one via the resumable queue (read-only)."""
+    from spark_cli.classroom.downloader import (
+        CLASSROOM_URL,
+        _process_single_attachment,
+        download_classroom_items,
+        enumerate_classwork,
+        list_classes,
+        resolve_classroom_dest,
+    )
+
+    print_banner()
+    cfg = load_config()
+    eff_headless = cfg.headless if headless is None else headless
+    eff_profile = profile or cfg.profile
+
+    if test_live:
+        if os.environ.get("SPARK_LIVE_TEST") != "1":
+            console.print(
+                f"[{YELLOW}]Live Classroom test is guarded.[/] "
+                "Run with: [cyan]SPARK_LIVE_TEST=1 spark classroom download --test --show[/cyan]"
+            )
+            raise typer.Exit(code=1)
+
+        async def _live_smoke() -> None:
+            temp_dest = Path.home() / "Documents" / "Classroom" / f"_live_test_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            safe_dest = resolve_classroom_dest(temp_dest, yes=yes, console=console)
+            async with BrowserSession(
+                profile=eff_profile,
+                headless=False if headless is None else eff_headless,
+                downloads_dir=str(safe_dest),
+                config=cfg,
+            ) as sess:
+                courses = await list_classes(sess, url=url or CLASSROOM_URL, headless=False, console=console)
+                if not courses:
+                    console.print(f"[{YELLOW}]No classes returned on Classroom page.[/]")
+                    return
+                first = courses[0]
+                console.print(f"[{CYAN}]First class:[/] {first.name} ({first.section or '-'})")
+                atts = await enumerate_classwork(sess, first)
+                target = next((a for a in atts if a.kind != "link"), None)
+                if target is None:
+                    console.print(f"[{YELLOW}]No downloadable attachment found in '{first.name}'.[/]")
+                    return
+                res = await _process_single_attachment(
+                    target,
+                    session=sess,
+                    dest_root=safe_dest,
+                    export_pdf=False,
+                    manifest={},
+                )
+                console.print(
+                    f"[{GREEN}]✔ Live smoke result:[/] status={res['status']} path={res.get('path') or '-'}"
+                )
+
+        try:
+            _run_async(_live_smoke())
+        except Exception as err:
+            console.print(f"[bold red]✘ Live Classroom test failed:[/bold red] {err}")
+            raise typer.Exit(code=1)
+        return
+
+    if not class_name:
+        console.print("[bold red]✘ Usage:[/bold red] spark classroom download \"<class name>\"")
+        raise typer.Exit(code=1)
+
+    async def _run_dl() -> dict[str, Any]:
+        async with BrowserSession(
+            profile=eff_profile,
+            headless=eff_headless,
+            downloads_dir=cfg.downloads_dir,
+            config=cfg,
+        ) as sess:
+            return await download_classroom_items(
+                class_name,
+                session=sess,
+                url=url or CLASSROOM_URL,
+                topic=topic,
+                since=since,
+                kinds=kinds,
+                dest=dest,
+                export_pdf=export_pdf,
+                run_index=index_after,
+                yes=yes,
+                headless=eff_headless,
+                console=console,
+            )
+
+    try:
+        _run_async(_run_dl())
+    except PermissionError as err:
+        _handle_files_permission_error(err, dest or str(Path.home() / "Documents" / "Classroom"))
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Classroom download error:[/bold red] {err}")
         raise typer.Exit(code=1)
 
 
