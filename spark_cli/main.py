@@ -424,6 +424,13 @@ train_app = typer.Typer(
 )
 app.add_typer(train_app, name="train")
 
+eval_app = typer.Typer(
+    name="eval",
+    help="Run and compare local mock-page benchmarks across models (~/.spark/eval/).",
+    add_completion=False,
+)
+app.add_typer(eval_app, name="eval")
+
 notes_app = typer.Typer(
     name="notes",
     help="Manage downloaded class notes in local RAG (`class_notes`), ask questions, summarize, and generate quizzes.",
@@ -1221,14 +1228,43 @@ def pull_model_cmd(name: str = typer.Argument(..., help="Model name to pull (e.g
 
 
 @models_app.command(name="use")
-def use_model_cmd(name: str = typer.Argument(..., help="Model name to set as active chat model.")) -> None:
-    """Set the active default chat model in ~/.spark/config.toml."""
+def use_model_cmd(
+    name: str = typer.Argument(..., help="Model name to set as active chat model (or 'previous' to roll back)."),
+    force: bool = typer.Option(False, "--force", help="Keep tuned model even if eval drops > 5 percentage points."),
+    skip_eval: bool = typer.Option(False, "--skip-eval", help="Skip automatic eval regression check on tuned models."),
+) -> None:
+    """Set the active default chat model in ~/.spark/config.toml (supports 'previous' rollback & tuned-model guard)."""
+    from spark_cli.train.eval import switch_model_with_guard
+
     print_banner()
     try:
-        set_config_value("model", name)
-        console.print(f"[bold green]✔ Active chat model set to [cyan]{name}[/cyan][/bold green]")
+        res = _run_async(
+            switch_model_with_guard(name, force=force, skip_eval=skip_eval, console=console)
+        )
+        if res.get("reverted_by_guard"):
+            raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as err:
         console.print(f"[bold red]✘ Error setting model:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@models_app.command(name="import-gguf")
+def import_gguf_cmd(
+    gguf_file: str = typer.Argument(..., help="Path to local quantized .gguf file."),
+    name: str = typer.Option("spark-tuned", "--name", help="Ollama model name (default: spark-tuned)."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm Ollama import without prompting."),
+) -> None:
+    """Write an Ollama Modelfile alongside a .gguf file and register it via `ollama create`."""
+    from spark_cli.train.eval import import_gguf_to_ollama
+
+    print_banner()
+    try:
+        modelfile = import_gguf_to_ollama(gguf_file, name=name, yes=yes, console=console)
+        console.print(f"[dim]Modelfile saved to: {modelfile}[/dim]")
+    except Exception as err:
+        console.print(f"[bold red]✘ Import GGUF failed:[/bold red] {err}")
         raise typer.Exit(code=1)
 
 
@@ -6889,6 +6925,47 @@ def train_dry_run_cmd(
             padding=(0, 2),
         )
     )
+
+
+# ============================================================================
+# Stage 9C Commands: Local Mock Evaluation Harness (`spark eval`)
+# ============================================================================
+
+
+@eval_app.command(name="run")
+def eval_run_cmd(
+    model: Optional[str] = typer.Option(None, "--model", help="Model identifier to evaluate (default: active config model)."),
+    suite: str = typer.Option("basic", "--suite", help="Benchmark suite name (default: basic)."),
+) -> None:
+    """Run fixed 20-task local mock-page benchmark and save metrics to ~/.spark/eval/."""
+    from spark_cli.train.eval import render_eval_report, run_eval
+
+    print_banner()
+    cfg = load_config()
+    target_model = model or cfg.model
+    try:
+        report = _run_async(run_eval(target_model, suite=suite, config=cfg, console=console))
+    except Exception as err:
+        console.print(f"[bold red]✘ Eval run failed:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    render_eval_report(report, console=console)
+
+
+@eval_app.command(name="compare")
+def eval_compare_cmd(
+    model_a: str = typer.Argument(..., help="Baseline model name."),
+    model_b: str = typer.Argument(..., help="Candidate model name."),
+) -> None:
+    """Compare the latest saved eval reports for two models side by side."""
+    from spark_cli.train.eval import compare_eval_reports
+
+    print_banner()
+    try:
+        compare_eval_reports(model_a, model_b, console=console)
+    except Exception as err:
+        console.print(f"[bold red]✘ Eval compare failed:[/bold red] {err}")
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

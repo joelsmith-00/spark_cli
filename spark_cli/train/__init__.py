@@ -10,18 +10,36 @@ from spark_cli.train.dataset import (
     include_run_in_dataset,
     list_included_runs,
 )
+from spark_cli.train.eval import (
+    EvalProviderProxy,
+    EvalReport,
+    EvalTaskResult,
+    compare_eval_reports,
+    import_gguf_to_ollama,
+    load_latest_eval_report,
+    run_eval,
+    switch_model_with_guard,
+)
 from spark_cli.train.synth import generate_synthetic_content_examples, generate_synthetic_episodes
 
 __all__ = [
     "DENIED_PRIVATE_SOURCES",
+    "EvalProviderProxy",
+    "EvalReport",
+    "EvalTaskResult",
     "audit_dataset",
     "build_dataset",
+    "compare_eval_reports",
     "dry_run_training_bundle",
     "exclude_run_from_dataset",
     "generate_synthetic_content_examples",
     "generate_synthetic_episodes",
     "get_dataset_stats",
+    "import_gguf_to_ollama",
     "include_run_in_dataset",
     "list_included_runs",
+    "load_latest_eval_report",
     "pack_training_bundle",
+    "run_eval",
+    "switch_model_with_guard",
 ]

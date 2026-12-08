@@ -586,7 +586,41 @@ Because Spark runs comfortably on laptops without dedicated GPUs (~6.6 GB RAM), 
   ```
 - **Privacy Guarantee:** Never upload your dataset anywhere except your own private Colab/Kaggle session, and never commit datasets, weights, or checkpoints (`.gitignore` excludes `dataset/`, `*.gguf`, `*.safetensors`, `outputs/`, `checkpoints/`).
 
-### 34. Troubleshooting
+### 34. Fine-tuning your own Spark model (End-to-End Stage 9)
+Complete local workflow for training, evaluating, importing, and safely rolling out a QLoRA-tuned Spark browser/recipe model:
+
+1. **Collect runs:** Run allowed public/mock-safe tasks (`page-summarizer`, `data-scraper`, `google-form`). Private sources (`gmail`, `classroom`, `notes`, `letter`, `canva`, `index`, `user_profile`) are permanently excluded.
+2. **Include runs explicitly (opt-in):**
+   ```bash
+   spark dataset include <run_id>
+   spark dataset exclude <run_id>
+   spark dataset stats
+   ```
+3. **Build & audit dataset:** Generates Qwen-format JSONL (`train.jsonl`, `val.jsonl`, `content_train.jsonl`, `content_val.jsonl`), applies quality & per-action caps, produces `dataset_card.md`, and fails automatically if any email, phone number, token, profile term, or `~/.spark/dataset_blocklist.txt` string remains:
+   ```bash
+   spark dataset build
+   spark dataset audit
+   ```
+4. **Pack & validate:** Creates `~/.spark/train/spark_train_bundle_<stamp>.zip` and runs a fast offline schema check:
+   ```bash
+   spark train dry-run
+   spark train pack
+   ```
+5. **Train on Google Colab / Kaggle GPU:** Upload `colab_train.ipynb` and your bundle zip to a T4 GPU session, train the QLoRA adapter, export `spark-tuned-q4_k_m.gguf` + `Modelfile`, and download `spark-tuned-gguf.zip`.
+6. **Import into Ollama & evaluate against your baseline:**
+   ```bash
+   spark models import-gguf ./spark-tuned-q4_k_m.gguf --name spark-tuned
+   spark eval run --model qwen2.5:3b-instruct --suite basic
+   spark eval run --model spark-tuned --suite basic
+   spark eval compare qwen2.5:3b-instruct spark-tuned
+   ```
+7. **Switch safely (with regression guard & rollback):**
+   ```bash
+   spark models use spark-tuned        # Automatically checks eval; reverts if >5 pts drop unless --force
+   spark models use previous           # Instant rollback to previous default model
+   ```
+
+### 35. Troubleshooting
 - **Google Docs / Forms / Classroom / Gmail / YouTube Studio opens a sign-in screen**: Run `spark login google` in a visible window (`--show` is default for login) so Google cookies are saved in `~/.spark/profiles/default`, then retry.
 - **Google Docs typing/download fails repeatedly**: Re-run with `--local` to generate crisp A4 `.docx` and PDF offline without Google Docs, or inspect `~/.spark/debug/8d2/`.
 - **Local `--local` creates `.docx` without `.pdf`**: Install LibreOffice (`sudo apt install libreoffice -y`) or `reportlab` for PDF conversion.
