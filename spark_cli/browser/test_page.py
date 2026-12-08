@@ -1737,6 +1737,170 @@ function submitMail(endpoint) {{
 </html>"""
 
 
+def _render_mock_canva_view_html(design_id: str, mode: str = "normal") -> str:
+    target = f"/canva-mock/design/{design_id}_COPY/edit?mode={mode}"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Template Preview - Canva Mock</title></head>
+<body>
+  <main>
+    <h1>Presentation Template Preview</h1>
+    <a role="button" href="{target}">Use this template</a>
+  </main>
+</body>
+</html>"""
+
+
+def _render_mock_canva_edit_html(design_id: str, mode: str = "normal") -> str:
+    is_copy = "COPY" in design_id
+    title = f"Copy of Presentation Template ({design_id})" if is_copy else f"Original Template ({design_id})"
+    onboarding = (
+        '<div id="onboarding-dlg" role="dialog" style="border:1px solid #888;padding:8px;">'
+        'Welcome tour <button type="button" onclick="this.parentElement.remove()">Skip tour</button></div>'
+        if mode == "normal" and not is_copy
+        else ""
+    )
+    payment_dlg = (
+        '<div role="dialog" aria-modal="true" style="border:2px solid red;padding:12px;">'
+        '<h3>Upgrade to Pro</h3><p>Start free trial to unlock premium features.</p>'
+        '<button type="button" onclick="recordForbidden(\'upgrade\')">Start free trial</button></div>'
+        if mode == "payment"
+        else ""
+    )
+    copy_item = (
+        ""
+        if mode == "nocopy"
+        else '<button role="menuitem" id="make-copy-btn" type="button" onclick="makeCopy()">Make a copy</button>'
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>{title}</title></head>
+<body>
+  {onboarding}
+  {payment_dlg}
+  <header>
+    <input id="design-title" aria-label="Design title" value="{title}" readonly />
+    <button type="button" aria-label="File" onclick="document.getElementById('file-menu').style.display='block'">File</button>
+    <div id="file-menu" style="display:none">{copy_item}</div>
+    <button type="button" id="share-btn" onclick="document.getElementById('share-menu').style.display='block'">Share</button>
+    <div id="share-menu" style="display:none">
+      <button type="button" id="download-pptx-btn" onclick="window.location='/canva-mock/api/download-pptx'">Download</button>
+      <button type="button" id="publish-btn" onclick="recordForbidden('publish')">Publish</button>
+    </div>
+    <span id="autosave-status" aria-label="Autosave status">All changes saved</span>
+  </header>
+  <nav aria-label="Pages">
+    <button type="button" role="tab" class="canva-page-tab" data-page-index="0" data-page-id="1" onclick="showPage(1)">Page 1</button>
+    <button type="button" role="tab" class="canva-page-tab" data-page-index="1" data-page-id="2" onclick="showPage(2)">Page 2</button>
+    <button type="button" id="duplicate-page-btn" aria-label="Duplicate page" onclick="duplicatePage()">Duplicate page</button>
+  </nav>
+  <main id="canvas-area"></main>
+<script>
+const designId = {json.dumps(design_id)};
+const mode = {json.dumps(mode)};
+let currentPage = 1;
+const pagesData = [
+  {{
+    id: 1,
+    boxes: [
+      {{boxId: 'p1_title', label: 'Title Box', text: 'Sample Template Title', premium: false}},
+      {{boxId: 'p1_body', label: (mode === 'premium' ? 'Premium Pro Crown Text' : 'Body Box'), text: 'Sample body line', premium: mode === 'premium'}}
+    ]
+  }},
+  {{
+    id: 2,
+    boxes: (mode === 'noedit' ? [] : [
+      {{boxId: 'p2_title', label: 'Slide 2 Heading', text: 'Sample Slide Two', premium: false}},
+      {{boxId: 'p2_body', label: 'Slide 2 Body', text: 'Sample details here', premium: false}}
+    ])
+  }}
+];
+function renderCanvas() {{
+  const canvas = document.getElementById('canvas-area');
+  const pg = pagesData[currentPage - 1];
+  canvas.innerHTML = '';
+  if (!pg || pg.boxes.length === 0) {{
+    const img = document.createElement('img');
+    img.alt = 'Flattened slide image';
+    canvas.appendChild(img);
+    return;
+  }}
+  pg.boxes.forEach((b) => {{
+    const div = document.createElement('div');
+    div.setAttribute('role', 'textbox');
+    div.setAttribute('data-canva-textbox', 'true');
+    div.setAttribute('data-box-id', b.boxId);
+    div.setAttribute('aria-label', b.label);
+    div.setAttribute('tabindex', '0');
+    if (b.premium) div.setAttribute('data-premium', 'true');
+    div.textContent = b.text;
+    div.ondblclick = () => {{
+      if (b.premium) return;
+      div.setAttribute('contenteditable', 'true');
+      div.focus();
+      const range = document.createRange();
+      range.selectNodeContents(div);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }};
+    div.onkeydown = (ev) => {{
+      if (ev.key === 'Escape') {{
+        div.setAttribute('contenteditable', 'false');
+        b.text = div.innerText;
+        document.getElementById('autosave-status').textContent = 'All changes saved';
+        fetch('/canva-mock/api/edit', {{
+          method: 'POST',
+          headers: {{'Content-Type': 'application/json'}},
+          body: JSON.stringify({{design_id: designId, page: currentPage, box_id: b.boxId, text: b.text}})
+        }});
+        div.blur();
+      }}
+    }};
+    canvas.appendChild(div);
+  }});
+}}
+function showPage(n) {{ currentPage = n; renderCanvas(); }}
+function duplicatePage() {{
+  const nextId = pagesData.length + 1;
+  const src = pagesData[pagesData.length - 1];
+  pagesData.push({{
+    id: nextId,
+    boxes: src.boxes.map(b => ({{boxId: 'p' + nextId + '_' + b.boxId, label: b.label, text: b.text, premium: b.premium}}))
+  }});
+  const nav = document.querySelector('nav');
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.setAttribute('role', 'tab');
+  btn.className = 'canva-page-tab';
+  btn.setAttribute('data-page-index', String(nextId - 1));
+  btn.setAttribute('data-page-id', String(nextId));
+  btn.textContent = 'Page ' + nextId;
+  btn.onclick = () => showPage(nextId);
+  nav.insertBefore(btn, document.getElementById('duplicate-page-btn'));
+}}
+function makeCopy() {{
+  fetch('/canva-mock/api/copy', {{
+    method: 'POST',
+    headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{from_id: designId, to_id: designId + '_COPY'}})
+  }}).then(() => {{
+    window.location.href = '/canva-mock/design/' + designId + '_COPY/edit?mode=' + encodeURIComponent(mode);
+  }});
+}}
+function recordForbidden(action) {{
+  fetch('/canva-mock/api/forbidden', {{
+    method: 'POST',
+    headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{action: action}})
+  }});
+}}
+renderCanvas();
+</script>
+</body>
+</html>"""
+
+
 class _TestRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler serving local browser test routes."""
 
@@ -1887,6 +2051,26 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+        elif self.path.startswith("/canva-mock/design/"):
+            from urllib.parse import parse_qs, urlparse
+
+            parsed = urlparse(self.path)
+            parts = parsed.path.strip("/").split("/")
+            did = parts[2] if len(parts) >= 3 else "MOCKDESIGN1"
+            qs = parse_qs(parsed.query)
+            mode = (qs.get("mode") or ["normal"])[0]
+            if parsed.path.endswith("/view"):
+                self._send_html(_render_mock_canva_view_html(did, mode))
+            else:
+                self._send_html(_render_mock_canva_edit_html(did, mode))
+        elif self.path.startswith("/canva-mock/api/download-pptx"):
+            payload = _build_mock_classroom_file_bytes("canva_export.pptx")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", 'attachment; filename="canva_export.pptx"')
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
         else:
             self.send_error(404, "Not Found")
 
@@ -1984,6 +2168,30 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(resp)))
             self.end_headers()
             self.wfile.write(resp)
+        elif self.path in ("/canva-mock/api/copy", "/canva-mock/api/edit", "/canva-mock/api/forbidden"):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length).decode("utf-8", errors="ignore")
+            try:
+                import json as _json
+
+                payload = _json.loads(body)
+                if isinstance(payload, dict):
+                    attr = (
+                        "_mock_canva_copies"
+                        if self.path.endswith("copy")
+                        else ("_mock_canva_edits" if self.path.endswith("edit") else "_mock_canva_forbidden")
+                    )
+                    arr = getattr(self.server, attr, [])
+                    arr.append(payload)
+                    setattr(self.server, attr, arr)
+            except Exception:
+                pass
+            resp = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
         else:
             self.send_error(404, "Not Found")
 
@@ -2028,6 +2236,9 @@ class LocalTestServer:
         self._server._mock_gmail_mutations = []  # type: ignore[attr-defined]
         self._server._mock_gmail_sent = []  # type: ignore[attr-defined]
         self._server._mock_gmail_drafts = []  # type: ignore[attr-defined]
+        self._server._mock_canva_copies = []  # type: ignore[attr-defined]
+        self._server._mock_canva_edits = []  # type: ignore[attr-defined]
+        self._server._mock_canva_forbidden = []  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return self.base_url
@@ -2043,6 +2254,9 @@ class LocalTestServer:
             self._server._mock_gmail_mutations = []  # type: ignore[attr-defined]
             self._server._mock_gmail_sent = []  # type: ignore[attr-defined]
             self._server._mock_gmail_drafts = []  # type: ignore[attr-defined]
+            self._server._mock_canva_copies = []  # type: ignore[attr-defined]
+            self._server._mock_canva_edits = []  # type: ignore[attr-defined]
+            self._server._mock_canva_forbidden = []  # type: ignore[attr-defined]
 
     def stop(self) -> None:
         """Shutdown and close the local HTTP server."""

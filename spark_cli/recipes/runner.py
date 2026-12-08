@@ -331,6 +331,7 @@ async def try_route_and_run_recipe(
         "excel-from-text",
         "fix-document",
         "doc-from-reference",
+        "fill-template",
     ):
         extracted["yes"] = yes
         if input_fn is not None and recipe.name in (
@@ -339,6 +340,7 @@ async def try_route_and_run_recipe(
             "excel-from-text",
             "fix-document",
             "doc-from-reference",
+            "fill-template",
         ):
             extracted["_input_fn"] = input_fn
             extracted["_console"] = console

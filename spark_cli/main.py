@@ -5616,6 +5616,108 @@ def paper_from_template_cmd(
         raise typer.Exit(code=1)
 
 
+@app.command(name="fill-template")
+def fill_template_cmd(
+    template: Optional[str] = typer.Option(None, "--template", "-t", help="Path to local .pptx template."),
+    canva: Optional[str] = typer.Option(None, "--canva", help="Optional Canva design/template URL."),
+    content: Optional[str] = typer.Option(None, "--content", "-c", help="Content file (.docx/.txt/.md)."),
+    text: Optional[str] = typer.Option(None, "--text", help="Inline text content (--text)."),
+    out: Optional[str] = typer.Option(None, "--out", "-o", help="Allowlisted output .pptx path."),
+    mode: str = typer.Option("pptx", "--mode", help="Mode: pptx (default) or canva-live (experimental)."),
+    download: Optional[str] = typer.Option(None, "--download", help="Download format in canva-live mode (pptx)."),
+    max_pages: int = typer.Option(0, "--max-pages", help="Max pages to edit in canva-live mode (0 = all)."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Approve fill plan without prompting."),
+    test: bool = typer.Option(
+        False,
+        "--test",
+        help="Guarded live Canva smoke test (requires SPARK_LIVE_TEST=1 and SPARK_TEST_CANVA_URL).",
+    ),
+    headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Browser visibility for canva-live."),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile override."),
+    no_dashboard: bool = typer.Option(False, "--no-dashboard", help="Disable live dashboard."),
+) -> None:
+    """Fill a .pptx presentation template locally or experimentally via Canva live mode."""
+    from spark_cli.office.fill_template import FillTemplateRecipe
+    from spark_cli.providers.factory import get_provider
+    from spark_cli.recipes.runner import run_recipe
+
+    print_banner()
+    cfg = load_config()
+    eff_profile = profile or cfg.profile
+    eff_headless = cfg.headless if headless is None else headless
+    provider = get_provider(cfg)
+    recipe = FillTemplateRecipe()
+
+    eff_canva = canva
+    eff_mode = mode
+    eff_text = text
+    eff_max_pages = max_pages
+
+    if test:
+        if os.environ.get("SPARK_LIVE_TEST") != "1":
+            console.print(
+                f"[{YELLOW}]Live Canva test is guarded.[/] "
+                "Run with: [cyan]SPARK_LIVE_TEST=1 SPARK_TEST_CANVA_URL=<url> spark fill-template --test --show --mode canva-live[/cyan]"
+            )
+            raise typer.Exit(code=1)
+        env_url = os.environ.get("SPARK_TEST_CANVA_URL", "").strip()
+        if not env_url:
+            console.print(
+                "[bold red]✘ SPARK_TEST_CANVA_URL is not set.[/bold red] "
+                "Set SPARK_TEST_CANVA_URL before running `--test`."
+            )
+            raise typer.Exit(code=1)
+        eff_canva = env_url
+        eff_mode = mode if mode == "canva-live" else "canva-live"
+        eff_text = (
+            "Spark Test Page One\nAutomated local presentation test content.\n\n"
+            "Spark Test Page Two\nSecond synthetic slide verification block."
+        )
+        eff_max_pages = 2
+        if headless is None:
+            eff_headless = False
+
+    try:
+        res = _run_async(
+            run_recipe(
+                recipe,
+                {
+                    "template": template,
+                    "canva": eff_canva,
+                    "url": eff_canva,
+                    "content": content,
+                    "text": eff_text,
+                    "out": out or "",
+                    "mode": eff_mode,
+                    "download": download or "",
+                    "max_pages": eff_max_pages,
+                    "yes": yes,
+                    "_console": console,
+                },
+                provider=provider,
+                config=cfg,
+                ui=console,
+                headless=eff_headless,
+                profile=eff_profile,
+                no_dashboard=no_dashboard,
+            )
+        )
+    except PermissionError as err:
+        _handle_files_permission_error(err, template or content or "")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ fill-template error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    if test and eff_mode == "canva-live":
+        console.print(
+            f"[{YELLOW}]Reminder:[/] Delete the temporary copy created in Canva after reviewing the test output."
+        )
+
+    if not res.success:
+        raise typer.Exit(code=1)
+
+
 # ============================================================================
 # Stage 8F-1 Commands: Read-Only Google Classroom Downloader
 # ============================================================================

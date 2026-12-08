@@ -41,6 +41,7 @@ def get_builtin_recipes() -> list[Recipe]:
     )
     from spark_cli.mail.reader import GmailSearchRecipe
     from spark_cli.mail.sender import GmailSendFilesRecipe
+    from spark_cli.office.fill_template import FillTemplateRecipe
     from spark_cli.office.template_builder import DocFromReferenceRecipe
 
     return [
@@ -59,6 +60,7 @@ def get_builtin_recipes() -> list[Recipe]:
         ExcelFromTextRecipe(),
         FixDocumentRecipe(),
         DocFromReferenceRecipe(),
+        FillTemplateRecipe(),
         ClassroomDownloadRecipe(),
         GmailSearchRecipe(),
         GmailSendFilesRecipe(),
@@ -165,6 +167,14 @@ def _keyword_match_score(task: str, recipe: Recipe) -> float:
     if best >= 0.4 and recipe.name == "summarize-document" and not has_url:
         if not any(w in task_low for w in ("page", "website", "webpage", "url", "http")):
             best = min(1.0, best + 0.20)
+    # Prioritize fill-template whenever the user explicitly asks to fill a canva/ppt template
+    if recipe.name == "fill-template":
+        if re.search(r"\bfill\b", task_low) and any(w in task_low for w in ("template", "canva", "ppt", "pptx", "slide", "presentation")):
+            best = max(best, 0.94)
+        elif "canva" in task_low:
+            best = max(best, 0.88)
+    elif recipe.name == "make-slides" and re.search(r"\bfill\b.*\b(template|canva|ppt|pptx)\b", task_low):
+        best = min(best, 0.30)
     return round(best, 4)
 
 
@@ -298,6 +308,34 @@ async def extract_recipe_inputs(
             flags=re.I,
         ).strip()
         return recipe.resolve_inputs({"text": text_body or cleaned_task})
+
+    if recipe.name == "fill-template":
+        cleaned_task = (task or "").strip()
+        ft_inputs: dict[str, Any] = {}
+        eff_url = url
+        if not eff_url:
+            m_u = _URL_IN_TASK_RE.search(cleaned_task)
+            if m_u:
+                eff_url = m_u.group(0).rstrip(".,;)")
+        if eff_url:
+            ft_inputs["canva"] = eff_url
+            ft_inputs["url"] = eff_url
+        ft_inputs["mode"] = (
+            "canva-live" if re.search(r"--mode\s+canva-live\b|\bcanva-live\b", cleaned_task, re.I) else "pptx"
+        )
+        m_tpl = re.search(r"([~./]?[^\s'\"]+\.pptx)\b", cleaned_task, re.I)
+        if m_tpl:
+            ft_inputs["template"] = m_tpl.group(1)
+        m_cnt_file = re.search(r"([~./]?[^\s'\"]+\.(?:docx|txt|md))\b", cleaned_task, re.I)
+        if m_cnt_file:
+            ft_inputs["content"] = m_cnt_file.group(1)
+        elif not m_tpl and eff_url:
+            # Allow routing a Canva URL directly so generate() can emit the pptx guidance note cleanly
+            ft_inputs["text"] = cleaned_task
+        else:
+            m_with = re.search(r"\bwith\s+(.+)$", cleaned_task, re.I)
+            ft_inputs["text"] = m_with.group(1).strip() if m_with else cleaned_task
+        return recipe.resolve_inputs(ft_inputs)
 
     schema = build_input_extraction_schema(recipe)
     inputs_desc = "\n".join(

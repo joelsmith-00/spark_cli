@@ -547,7 +547,32 @@ SPARK_LIVE_TEST=1 SPARK_TEST_EMAIL=you@example.com spark mail send-files --test 
   - **Verification, Pauses & Circuit Breakers:** Reads back `To`, `CC`, `BCC`, `Subject`, `Message Body`, and attached filename(s) inside Compose before clicking Send (`Save Draft` for `--draft`), pauses 5–10s between emails, tracks `(sha256, recipient)` dedupe in `~/.spark/outputs/mail/sent_history.json` (override with `--allow-resend`), and halts the entire queue immediately on daily sending limits, CAPTCHA, `"couldn't send"`, `~/.spark/STOP`, or 2 consecutive failures.
 - **Privacy & Logs:** Result summaries (`file, recipient, status`) are written to `~/.spark/outputs/mail/<date>.csv` **without** mail body content. Audit logs record `DANGEROUS` send events without mail content.
 
-### 32. Troubleshooting
+### 32. Presentation templates and Canva (`fill-template`, Stage 8E-4)
+Fill an existing presentation template with your content in either local `.pptx` mode (recommended default) or experimental `canva-live` browser mode.
+
+```bash
+# Default local .pptx mode (safe, fast, preserves template fonts/colors/layouts):
+spark fill-template --template ./templates/deck.pptx --content ./notes.docx --out ./filled_deck.pptx
+spark fill-template --template ./templates/deck.pptx --text "Slide 1 notes..."
+
+# Experimental Canva live mode (requires saved browser session and explicit flag):
+spark fill-template --canva "<your-canva-design-url>" --content ./notes.md --mode canva-live --download pptx
+
+# Guarded live smoke test (reads design URL ONLY from SPARK_TEST_CANVA_URL):
+SPARK_LIVE_TEST=1 SPARK_TEST_CANVA_URL="<your-canva-design-url>" spark fill-template --test --show --mode canva-live
+```
+
+- **Local `.pptx` Mode (Default):** Inspects layouts, placeholders, text boxes, character limits derived from box dimensions and font size, pictures, and notes. Uses one forced-JSON local model call without inventing facts, duplicates closest layouts when content exceeds slides, asks before removing spare unused slides, clears template sample text, and writes a new `.pptx` leaving the original untouched.
+- **Canva URL Default Guidance:** Passing a Canva URL without `--mode canva-live` defaults to `--mode pptx` and advises exporting the template as PPTX from Canva first for highest reliability.
+- **Experimental `canva-live` Mode & Safety:** Always opens or creates a separate **copy** (`Use this template` or `File > Make a copy`) and verifies the new design ID before touching any text box — never edits original designs directly. Never publishes, shares, orders prints, buys assets, or clicks upgrade prompts; halts immediately on payment/upgrade dialogs or CAPTCHA (`wait_for_human`), skips Pro/premium elements, paces edits slowly (1–2s), verifies text via keyboard input + read-back, and reports any unverified box honestly as `needs manual edit`.
+- **Known Limitations & Caution:**
+  - **Flattened text / images:** Rasterized headings or image-based boxes cannot be edited programmatically and are flagged cleanly.
+  - **Custom fonts:** Proprietary fonts not installed locally may render differently; missing system fonts are reported on the approval screen.
+  - **Premium elements:** Pro/premium canvas elements are skipped rather than unlocked or purchased.
+  - **Terms-of-Service Caution:** Live browser automation on third-party web editors (`canva-live`) is experimental, depends on upstream UI structure, and should only be used on designs you own in accordance with Canva's Terms of Service. Exporting `.pptx` locally avoids UI fragility.
+  - **Privacy:** Canva design URLs are treated as private runtime inputs, are never written into committed repo files or logs, and live test URLs come solely from `SPARK_TEST_CANVA_URL`.
+
+### 33. Troubleshooting
 - **Google Docs / Forms / Classroom / Gmail / YouTube Studio opens a sign-in screen**: Run `spark login google` in a visible window (`--show` is default for login) so Google cookies are saved in `~/.spark/profiles/default`, then retry.
 - **Google Docs typing/download fails repeatedly**: Re-run with `--local` to generate crisp A4 `.docx` and PDF offline without Google Docs, or inspect `~/.spark/debug/8d2/`.
 - **Local `--local` creates `.docx` without `.pdf`**: Install LibreOffice (`sudo apt install libreoffice -y`) or `reportlab` for PDF conversion.

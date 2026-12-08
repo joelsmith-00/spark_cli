@@ -25,6 +25,16 @@ from spark_cli.office.pdf import (
     watermark_pdf,
 )
 from spark_cli.office.pptx import build_deck, extract_notes, read_pptx
+from spark_cli.office.fill_template import (
+    FillTemplateRecipe,
+    apply_mapped_pptx,
+    assert_canva_safe_action,
+    ensure_canva_working_copy,
+    inspect_pptx_template,
+    load_fill_content,
+    map_content_to_slides,
+    run_canva_live_fill,
+)
 from spark_cli.office.word import (
     append_docx_section,
     docx_to_pdf,
@@ -35,18 +45,25 @@ from spark_cli.office.word import (
 )
 
 __all__ = [
+    "FillTemplateRecipe",
     "add_chart",
     "add_formulas",
     "append_docx_section",
+    "apply_mapped_pptx",
+    "assert_canva_safe_action",
     "build_deck",
     "clean_workbook",
     "convert_office_file",
     "csv_to_xlsx",
     "docx_to_pdf",
+    "ensure_canva_working_copy",
     "extract_notes",
     "extract_pages",
     "fill_docx_placeholders",
     "from_rows",
+    "inspect_pptx_template",
+    "load_fill_content",
+    "map_content_to_slides",
     "merge_docx",
     "merge_pdfs",
     "pdf_to_text",
@@ -58,6 +75,7 @@ __all__ = [
     "resolve_office_input",
     "resolve_office_output",
     "rotate_pdf",
+    "run_canva_live_fill",
     "split_pdf",
     "summarize_workbook",
     "watermark_pdf",
