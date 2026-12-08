@@ -26,15 +26,16 @@ from rich.text import Text
 from spark_cli import __version__
 from spark_cli.config import SparkConfig, load_config
 from spark_cli.ui.theme import (
+    BLUE,
     BOLT_GRADIENT,
     CYAN,
     DIM_GRAY,
     GREEN,
+    LOGO_GRADIENT,
     ORANGE,
     PURPLE,
     RED,
     SHADOW_ORANGE,
-    TITLE_GRADIENT,
     YELLOW,
     create_console,
     gradient_text,
@@ -62,6 +63,44 @@ BOLT_GRID: tuple[str, ...] = (
     "....##.....",
     "...#.......",
 )
+
+
+def format_cwd_tilde(cwd: Optional[Path] = None) -> str:
+    """Format directory path substituting the user's home prefix with '~'."""
+    target = (cwd or Path.cwd()).expanduser().resolve()
+    home = Path.home().expanduser().resolve()
+    try:
+        rel = target.relative_to(home)
+        return "~" if str(rel) == "." else f"~/{rel.as_posix()}"
+    except ValueError:
+        return str(target)
+
+
+def get_git_status_summary(cwd: Optional[Path] = None) -> tuple[Optional[str], int]:
+    """Return ``(branch_name, changed_files_count)`` cleanly or ``(None, 0)`` outside git repos."""
+    target = cwd or Path.cwd()
+    try:
+        br = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(target),
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+        )
+        if br.returncode != 0 or not br.stdout.strip():
+            return None, 0
+        branch = br.stdout.strip()
+        st = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(target),
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+        )
+        changed = len([ln for ln in st.stdout.splitlines() if ln.strip()]) if st.returncode == 0 else 0
+        return branch, changed
+    except Exception:
+        return None, 0
 
 
 def get_git_commit() -> str:
@@ -124,7 +163,7 @@ def _render_header_with_bolt(
     for idx, line in enumerate(SPARK_TITLE_ART):
         if idx < title_visible_lines:
             rendered_title_lines.append(
-                gradient_text([line.ljust(title_width)], TITLE_GRADIENT)
+                gradient_text([line.ljust(title_width)], LOGO_GRADIENT)
             )
         else:
             rendered_title_lines.append(Text(" " * title_width))
@@ -178,15 +217,12 @@ def build_welcome_panel(
     width: Optional[int] = None,
     ollama_connected: Optional[bool] = None,
     commit_hash: Optional[str] = None,
+    cwd: Optional[Path] = None,
     title_visible_lines: int = len(SPARK_TITLE_ART),
     bolt_colors: Sequence[str] = BOLT_GRADIENT,
     shadow_color: str = SHADOW_ORANGE,
 ) -> Panel:
-    """Construct the rounded Rich welcome panel.
-
-    Adapts to terminal width: widths < 80 drop the lightning bolt and show a
-    compact gradient banner.
-    """
+    """Construct the rounded Spark v11 welcome screen panel (compact under 80 columns)."""
     cfg = config or load_config()
     effective_width = width if width is not None else create_console().width
     compact = effective_width < 80
@@ -195,13 +231,23 @@ def build_welcome_panel(
         ollama_connected = check_ollama_connected(cfg.ollama_host, timeout=1.0)
 
     commit = commit_hash if commit_hash is not None else get_git_commit()
+    cwd_display = format_cwd_tilde(cwd)
+    branch, changed_count = get_git_status_summary(cwd)
 
     content = Table.grid(expand=True)
+
+    header_line = Text()
+    header_line.append(f"Spark v{__version__}", style=f"bold {YELLOW}")
+    header_line.append(f" · {cwd_display}", style=Style(color=DIM_GRAY))
+    if branch:
+        header_line.append(f" · git:({branch}) {changed_count} files changed", style=Style(color=CYAN))
+    content.add_row(header_line)
+    content.add_row(Text(""))
 
     if compact:
         compact_banner = Text()
         compact_banner.append("⚡ ", style=Style(color=YELLOW, bold=True))
-        compact_banner.append_text(gradient_text(["SPARK"], TITLE_GRADIENT, bold=True))
+        compact_banner.append_text(gradient_text(["SPARK"], LOGO_GRADIENT, bold=True))
         content.add_row(compact_banner)
     else:
         content.add_row(
@@ -240,10 +286,33 @@ def build_welcome_panel(
     safe_dot = GREEN if cfg.safe_mode else YELLOW
     content.add_row(_status_line(safe_dot, "Safe mode", safe_str))
 
+    # Counts for "Using:" metadata line (fast, non-blocking)
+    try:
+        from spark_cli.recipes.registry import list_all_recipes
+        recipes_cnt = len(list_all_recipes())
+    except Exception:
+        recipes_cnt = 0
+    try:
+        from spark_cli.plugins.manager import list_plugins
+        plugins_enabled_cnt = sum(1 for p in list_plugins() if p.get("enabled"))
+    except Exception:
+        plugins_enabled_cnt = 0
+
+    using_line = Text()
+    using_line.append("Using: ", style=Style(color=DIM_GRAY, bold=True))
+    using_line.append(
+        f"{cfg.model} · {recipes_cnt} recipes · {plugins_enabled_cnt} plugins enabled · safety: {cfg.safety_mode}",
+        style=Style(color=BLUE),
+    )
+    content.add_row(using_line)
+
     content.add_row(Text(""))
+    content.add_row(Text("Tips:", style=Style(color=YELLOW, bold=True)))
+    content.add_row(Text("  • Type a task, URL, or @path/to/file to attach allowlisted files", style=Style(color=DIM_GRAY)))
+    content.add_row(Text("  • Type / for commands · Shift+Enter or Alt+Enter for newline", style=Style(color=DIM_GRAY)))
     content.add_row(
         Text(
-            "Tip: paste a URL and describe what to do · / for commands · Ctrl+D to exit",
+            "  • Tip: paste a URL and describe what to do · / for commands · Ctrl+D to exit",
             style=Style(color=DIM_GRAY),
         )
     )
@@ -253,7 +322,7 @@ def build_welcome_panel(
         box=box.ROUNDED,
         title=f"[bold {YELLOW}]⚡ Welcome to Spark ⚡[/]",
         title_align="left",
-        border_style=PURPLE,
+        border_style=BLUE,
         padding=(1, 2),
     )
 

@@ -154,7 +154,8 @@ def test_slash_completer_behavior() -> None:
 
     # Prefix filtering
     comps_doc = [c.text for c in completer.get_completions(Document("/do"), None)]
-    assert comps_doc == ["/doctor"]
+    assert "/doctor" in comps_doc
+    assert all(c.startswith("/do") for c in comps_doc)
 
     # Subcommands for /rag
     comps_rag = [c.text for c in completer.get_completions(Document("/rag "), None)]
