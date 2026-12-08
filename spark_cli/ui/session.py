@@ -58,6 +58,7 @@ from spark_cli.ui.theme import (
 
 SLASH_COMMANDS: dict[str, str] = {
     "/help": "Show available slash commands",
+    "/status": "Show feature status screen (/status [--live] [--json])",
     "/doctor": "Check Python, Playwright, Chromium, Ollama & models",
     "/models": "List or manage local models (pull | use)",
     "/config": "Show or update settings (set <key> <value>)",
@@ -570,6 +571,49 @@ class InteractiveSession:
             return True
 
         try:
+            if cmd == "/status":
+                from spark_cli.status import (
+                    collect_offline_status,
+                    render_status_report,
+                    resolve_live_targets,
+                    run_live_status_probes,
+                    save_cached_status_report,
+                )
+                from spark_cli.main import _run_async
+
+                s_live = "--live" in args
+                s_yes = "--yes" in args or "-y" in args
+                s_json = "--json" in args
+                s_feats = [a for a in args if not a.startswith("-")]
+                if s_live:
+                    try:
+                        targets = resolve_live_targets(s_feats or None)
+                    except ValueError as err:
+                        self.console.print(f"[bold red]✘ {err}[/bold red]")
+                        return True
+                    if not s_yes:
+                        from rich.prompt import Confirm
+
+                        ok_go = Confirm.ask(
+                            f"Run read-only live browser check for [{', '.join(targets)}]? "
+                            "(Saves 1 screenshot each to ~/.spark/debug/status/; no mutations.)",
+                            console=self.console,
+                            default=False,
+                        )
+                        if not ok_go:
+                            self.console.print("[yellow]Live probe cancelled. Showing offline status.[/yellow]")
+                            s_live = False
+                if s_live:
+                    rep = _run_async(run_live_status_probes(s_feats or None))
+                else:
+                    rep = collect_offline_status()
+                    save_cached_status_report(rep)
+                if s_json:
+                    self.console.print_json(rep.model_dump_json())
+                else:
+                    render_status_report(rep, console=self.console)
+                return True
+
             if cmd == "/doctor":
                 doctor_cmd()
                 return True

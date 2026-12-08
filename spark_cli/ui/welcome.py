@@ -306,6 +306,17 @@ def build_welcome_panel(
     )
     content.add_row(using_line)
 
+    try:
+        from spark_cli.status import get_cached_status_summary
+
+        cached_status = get_cached_status_summary()
+    except Exception:
+        cached_status = "19 features tracked · run /status"
+    status_summary_line = Text()
+    status_summary_line.append("Status: ", style=Style(color=DIM_GRAY, bold=True))
+    status_summary_line.append(cached_status, style=Style(color=CYAN))
+    content.add_row(status_summary_line)
+
     content.add_row(Text(""))
     content.add_row(Text("Tips:", style=Style(color=YELLOW, bold=True)))
     content.add_row(Text("  • Type a task, URL, or @path/to/file to attach allowlisted files", style=Style(color=DIM_GRAY)))

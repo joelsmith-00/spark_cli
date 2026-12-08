@@ -7130,5 +7130,84 @@ def selftest_cmd() -> None:
         raise typer.Exit(code=1)
 
 
+# ============================================================================
+# Stage 11B Command: Feature Status Screen (`spark status`)
+# ============================================================================
+
+
+@app.command(name="status")
+def status_cmd(
+    features: Optional[list[str]] = typer.Argument(
+        None,
+        help="Optional feature IDs or aliases to probe when --live is passed.",
+    ),
+    live: bool = typer.Option(
+        False,
+        "--live",
+        help="Run read-only browser probes on Google features (prompts before launching).",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Confirm live read-only probes without prompting.",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Print machine-readable JSON status report.",
+    ),
+) -> None:
+    """Inspect health of all Spark features (offline <5s by default, or read-only --live)."""
+    from spark_cli.status import (
+        collect_offline_status,
+        render_status_report,
+        resolve_live_targets,
+        run_live_status_probes,
+        save_cached_status_report,
+    )
+
+    if live:
+        try:
+            targets = resolve_live_targets(features)
+        except ValueError as err:
+            console.print(f"[bold red]✘ {err}[/bold red]")
+            raise typer.Exit(code=1) from err
+
+        if not yes:
+            target_desc = ", ".join(targets) if targets else "no probeable targets"
+            proceed = typer.confirm(
+                f"Run read-only live browser check for [{target_desc}]? "
+                f"(Saves 1 screenshot each to ~/.spark/debug/status/; no edits or submissions.)",
+                default=False,
+            )
+            if not proceed:
+                console.print("[yellow]Live probe cancelled. Showing offline status instead.[/yellow]")
+                report = collect_offline_status()
+                save_cached_status_report(report)
+                if json_output:
+                    typer.echo(report.model_dump_json(indent=2))
+                else:
+                    render_status_report(report, console=console)
+                return
+
+        if not json_output:
+            print_banner()
+        report = _run_async(run_live_status_probes(targets))
+        if json_output:
+            typer.echo(report.model_dump_json(indent=2))
+        else:
+            render_status_report(report, console=console)
+        return
+
+    report = collect_offline_status()
+    save_cached_status_report(report)
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+        return
+    print_banner()
+    render_status_report(report, console=console)
+
+
 if __name__ == "__main__":
     app()
