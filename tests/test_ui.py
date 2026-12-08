@@ -43,7 +43,7 @@ def test_welcome_renders_at_widths(
 
     output = buf.getvalue()
     assert "Welcome to Spark" in output
-    assert "Spark CLI v0.1.0" in output
+    assert "Spark CLI v1.0.0" in output
     assert "Commit" in output
     assert "Describe a task or paste a URL" in output
     assert "check for mistakes." in output
