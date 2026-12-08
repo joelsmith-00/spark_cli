@@ -417,6 +417,13 @@ dataset_app = typer.Typer(
 )
 app.add_typer(dataset_app, name="dataset")
 
+train_app = typer.Typer(
+    name="train",
+    help="LoRA Colab/Kaggle bundle packager and fast local schema dry-run.",
+    add_completion=False,
+)
+app.add_typer(train_app, name="train")
+
 notes_app = typer.Typer(
     name="notes",
     help="Manage downloaded class notes in local RAG (`class_notes`), ask questions, summarize, and generate quizzes.",
@@ -6809,6 +6816,79 @@ def dataset_audit_cmd(
     for h in res.hits[:20]:
         console.print(f"  • {h.file}:{h.line_no} [{h.rule}] -> {h.sample}")
     raise typer.Exit(code=1)
+
+
+# ============================================================================
+# Stage 9B Commands: Training Bundle Packager & Dry-Run (`spark train`)
+# ============================================================================
+
+
+@train_app.command(name="pack")
+def train_pack_cmd(
+    dataset_dir: Optional[str] = typer.Option(None, "--dataset-dir", help="Dataset export folder override."),
+    out: Optional[str] = typer.Option(None, "--out", "-o", help="Output zip file path under ~/.spark/train/."),
+    rebuild: bool = typer.Option(False, "--rebuild", help="Rebuild & audit dataset before packing."),
+) -> None:
+    """Package audited dataset + LoRA scripts + Colab notebook into a single zip in ~/.spark/train/."""
+    from spark_cli.train.bundle import pack_training_bundle
+
+    print_banner()
+    cfg = load_config()
+    try:
+        res = pack_training_bundle(dataset_dir=dataset_dir, out_zip=out, rebuild=rebuild, config=cfg)
+    except Exception as err:
+        console.print(f"[bold red]✘ Train pack failed:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    console.print(
+        Panel(
+            f"[bold]Bundle Zip:[/bold] {res['zip_path']}\n"
+            f"[bold]Audited Records:[/bold] {res['audit_records']} (PASSED)\n"
+            f"[bold]Files Included:[/bold] {', '.join(res['files'])}\n\n"
+            "[bold yellow]Colab / Kaggle GPU Steps:[/bold yellow]\n"
+            "1. Open Google Colab (or Kaggle) and select Runtime > T4 GPU.\n"
+            "2. Open colab_train.ipynb and upload this zip when prompted (NEVER share publicly).\n"
+            "3. Choose BASE_MODEL_SIZE ('1.5B', '3B', or '7B') and run all cells (~15-35 min).\n"
+            "4. Download spark-tuned-gguf.zip and unzip locally.\n"
+            "5. Import locally with: [cyan]spark models import-gguf ./spark-tuned-q4_k_m.gguf --name spark-tuned[/cyan]",
+            title=f"[bold {CYAN}]⚡ Training Bundle Ready[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+
+
+@train_app.command(name="dry-run")
+def train_dry_run_cmd(
+    dataset_dir: Optional[str] = typer.Option(None, "--dataset-dir", help="Dataset folder override."),
+    base_model: str = typer.Option("3B", "--base-model", help="Base model ID or alias (1.5B, 3B, 7B)."),
+    limit: int = typer.Option(20, "--limit", help="Number of examples to validate/tokenize."),
+) -> None:
+    """Validate chat JSONL schema locally in seconds (never downloads weights on low-RAM CPU hosts)."""
+    from spark_cli.train.bundle import dry_run_training_bundle
+
+    print_banner()
+    try:
+        res = dry_run_training_bundle(dataset_dir=dataset_dir, base_model=base_model, sample_limit=limit)
+    except Exception as err:
+        console.print(f"[bold red]✘ Train dry-run failed:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    tok_line = (
+        f"Tokenized locally: {res['tokenized_count']} examples (avg={res['avg_tokens']}, max={res['max_tokens']} tokens)"
+        if res["tokenizer_cached"]
+        else "Local tokenizer not cached: JSONL chat schema validated offline without downloading model weights."
+    )
+    console.print(
+        Panel(
+            f"[bold]Schema Valid:[/bold] [{GREEN}]YES[/] ({res['samples_checked']} samples from {res['source']})\n"
+            f"[bold]Target Base Model:[/bold] {res['base_model']}\n"
+            f"[bold]Tokenizer Check:[/bold] {tok_line}",
+            title=f"[bold {CYAN}]⚡ Train Dry-Run[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
 
 
 if __name__ == "__main__":

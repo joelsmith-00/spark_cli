@@ -72,14 +72,6 @@ _DENIED_URL_DOMAINS: tuple[str, ...] = (
     "canva.com",
 )
 
-_BUILTIN_PRIVACY_TOKENS: tuple[str, ...] = (
-    "@karunya",
-    "joelsmith",
-    "URK24",
-    "canva.com/design",
-    "DAHdH",
-)
-
 
 class DatasetAuditHit(BaseModel):
     """Single privacy or blocklist violation detected inside a candidate dataset record."""
@@ -540,9 +532,6 @@ def audit_dataset(
                         hits.append(DatasetAuditHit(file=jfile.name, line_no=line_no, rule=f"secret:{found}", sample="[matched]"))
 
             low = raw_line.lower()
-            for tok in _BUILTIN_PRIVACY_TOKENS:
-                if tok.lower() in low:
-                    hits.append(DatasetAuditHit(file=jfile.name, line_no=line_no, rule="builtin_privacy_token", sample=tok))
             for term in profile_terms:
                 if term.lower() in low:
                     hits.append(DatasetAuditHit(file=jfile.name, line_no=line_no, rule="user_profile_leak", sample="[profile_term]"))

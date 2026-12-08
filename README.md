@@ -569,7 +569,24 @@ spark fill-template --template ./templates/deck.pptx --text "Slide 1 notes..."
   - **Terms-of-Service Caution:** Use only on designs you own and always export to `.pptx` locally rather than automating Canva's web editor (`canva-live` is unsupported: blocked by Canva).
   - **Privacy:** Canva design URLs are treated as private runtime inputs, are never written into committed repo files or logs, and live test URLs come solely from `SPARK_TEST_CANVA_URL`.
 
-### 33. Troubleshooting
+### 33. Free GPU LoRA Training on Google Colab / Kaggle (Stage 9B)
+Because Spark runs comfortably on laptops without dedicated GPUs (~6.6 GB RAM), QLoRA fine-tuning is packaged cleanly for free T4 GPUs in Google Colab or Kaggle (~15 GB VRAM). **Never run actual LoRA training on CPU here.**
+
+- **Step 1 — Pack a private bundle:** `spark train pack` audits your dataset and saves a single archive inside `~/.spark/train/spark_train_bundle_<timestamp>.zip` containing `train.jsonl`, `val.jsonl`, `dataset_card.md`, `train_lora.py`, `export_gguf.py`, `requirements.txt`, and `colab_train.ipynb`.
+- **Step 2 — Train on Colab/Kaggle GPU:**
+  1. Open Colab (or Kaggle), select **Runtime > Change runtime type > T4 GPU**, and upload `colab_train.ipynb`.
+  2. Upload your bundle zip from `~/.spark/train/`.
+  3. Select base size (`Qwen2.5-1.5B-Instruct`, `3B` default, or `7B`; 4-bit QLoRA defaults: `r=16`, `alpha=32`, `dropout=0.05`, attention+MLP targets, `lr=2e-4`, 1–3 epochs, `max_seq_len=4096`, gradient checkpointing, assistant-only loss).
+  4. **Expected timing & limits:** ~15–35 minutes on a free T4 for ~2,000 examples; stay within free-tier session timeouts (~2–4h) and T4 15 GB VRAM (7B fits tight with batch 1 + seq 4096).
+- **Step 3 — Export GGUF (`Q4_K_M`) & import into Ollama:** The notebook clones `llama.cpp`, merges the LoRA adapter, converts & quantizes to `spark-tuned-q4_k_m.gguf`, and generates an Ollama `Modelfile` using Qwen's `<|im_start|>` template. Download `spark-tuned-gguf.zip`, extract it, and run locally:
+  ```bash
+  ollama create spark-tuned -f Modelfile
+  # Or using Spark's importer (Stage 9C):
+  spark models import-gguf ./spark-tuned-q4_k_m.gguf --name spark-tuned
+  ```
+- **Privacy Guarantee:** Never upload your dataset anywhere except your own private Colab/Kaggle session, and never commit datasets, weights, or checkpoints (`.gitignore` excludes `dataset/`, `*.gguf`, `*.safetensors`, `outputs/`, `checkpoints/`).
+
+### 34. Troubleshooting
 - **Google Docs / Forms / Classroom / Gmail / YouTube Studio opens a sign-in screen**: Run `spark login google` in a visible window (`--show` is default for login) so Google cookies are saved in `~/.spark/profiles/default`, then retry.
 - **Google Docs typing/download fails repeatedly**: Re-run with `--local` to generate crisp A4 `.docx` and PDF offline without Google Docs, or inspect `~/.spark/debug/8d2/`.
 - **Local `--local` creates `.docx` without `.pdf`**: Install LibreOffice (`sudo apt install libreoffice -y`) or `reportlab` for PDF conversion.
