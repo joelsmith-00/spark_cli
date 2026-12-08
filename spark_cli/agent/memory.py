@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from typing import Any, Optional, Sequence
 from urllib.parse import urlparse
 

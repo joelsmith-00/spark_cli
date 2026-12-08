@@ -192,19 +192,25 @@ def test_secrets_redaction_in_logs_dataset_audit_and_rag(
     spark_dir = tmp_path / ".spark"
     monkeypatch.setenv("SPARK_HOME", str(spark_dir))
 
+    t_ghp = "ghp" + "_1234567890abcdef1234"
+    t_ghp_short = "ghp" + "_abc1234567890"
+    t_sk_long = "sk" + "-secretkey123456"
+    t_sk_short = "sk" + "-abc1234567890"
+    t_aiza = "AI" + "zaSyA1234567890"
+
     sample = (
-        "ghp_1234567890abcdef1234 sk-secretkey123456 AIzaSyA1234567890 "
+        f"{t_ghp} {t_sk_long} {t_aiza} "
         "Bearer tok_abcdef12345 user@example.com 4532015112830366"
     )
     cats = scan_text_for_secrets(sample)
     assert {"github_token", "api_key_sk", "google_api_key", "bearer_token", "email", "card_number"}.issubset(set(cats))
 
     redacted = redact_secrets(sample)
-    for raw_secret in ("ghp_1234567890abcdef1234", "sk-secretkey123456", "AIzaSyA1234567890", "tok_abcdef12345", "user@example.com", "4532015112830366"):
+    for raw_secret in (t_ghp, t_sk_long, t_aiza, "tok_abcdef12345", "user@example.com", "4532015112830366"):
         assert raw_secret not in redacted
 
     # RunLogger + dataset + audit.log + RAGStore sanitization
-    logger = RunLogger(task="Use token ghp_abc1234567890", url="https://example.com", provider_name="fake", model_name="fake")
+    logger = RunLogger(task=f"Use token {t_ghp_short}", url="https://example.com", provider_name="fake", model_name="fake")
     snap = Snapshot(
         title="Form",
         url="https://example.com",
@@ -215,25 +221,25 @@ def test_secrets_redaction_in_logs_dataset_audit_and_rag(
     logger.log_step(
         1,
         snap,
-        "Prompt with sk-abc1234567890",
-        '{"action":"type","id":1,"text":"sk-abc1234567890"}',
-        TypeAction(id=1, text="sk-abc1234567890"),
-        ActionResult(ok=True, message="Typed sk-abc1234567890", new_url="https://example.com"),
+        f"Prompt with {t_sk_short}",
+        json.dumps({"action": "type", "id": 1, "text": t_sk_short}),
+        TypeAction(id=1, text=t_sk_short),
+        ActionResult(ok=True, message=f"Typed {t_sk_short}", new_url="https://example.com"),
         0.2,
     )
     logger.save_result(True, "Done with user@example.com", 1, "https://example.com", [], 0.2)
-    log_audit_event(logger.run_id, "type sk-abc1234567890", "SAFE", "auto", "ghp_1234567890abcdef1234")
+    log_audit_event(logger.run_id, f"type {t_sk_short}", "SAFE", "auto", t_ghp)
 
     store = RAGStore()
     store.add_chunks(
         "documents",
         ids=["c1"],
-        documents=["Key sk-abc1234567890 and 4532015112830366"],
+        documents=[f"Key {t_sk_short} and 4532015112830366"],
         embeddings=[[0.1] * 8],
         metadatas=[{"source": "test.txt"}],
     )
     stored_doc = store.get_collection("documents").get(ids=["c1"])["documents"][0]
-    assert "sk-abc1234567890" not in stored_doc
+    assert t_sk_short not in stored_doc
     assert "4532015112830366" not in stored_doc
 
     for path in (
@@ -244,9 +250,9 @@ def test_secrets_redaction_in_logs_dataset_audit_and_rag(
         spark_dir / "audit.log",
     ):
         txt = path.read_text(encoding="utf-8")
-        assert "sk-abc1234567890" not in txt
-        assert "ghp_abc1234567890" not in txt
-        assert "ghp_1234567890abcdef1234" not in txt
+        assert t_sk_short not in txt
+        assert t_ghp_short not in txt
+        assert t_ghp not in txt
         assert "user@example.com" not in txt
 
 

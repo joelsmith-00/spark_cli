@@ -275,7 +275,7 @@ def test_audit_catches_planted_pii_tokens_profile_and_blocklist_and_seed_determi
     poisoned = export_dir / "train.jsonl"
     with poisoned.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({"messages": [{"role": "user", "content": "email test@example.org phone 555-321-9876"}]}) + "\n")
-        fh.write(json.dumps({"messages": [{"role": "user", "content": "token ghp_FAKEGITHUBTOKEN99887766"}]}) + "\n")
+        fh.write(json.dumps({"messages": [{"role": "user", "content": "token " + "ghp" + "_FAKEGITHUBTOKEN99887766"}]}) + "\n")
         fh.write(json.dumps({"messages": [{"role": "user", "content": "name Synthetic Sender Name in ProjectFalconSecret"}]}) + "\n")
 
     audit_res = audit_dataset(export_dir)

@@ -24,7 +24,12 @@ htmlcov/
 .env
 .spark/
 downloads/
+screenshots/
 *.log
+.DS_Store
+Thumbs.db
+*.bak
+*.orig
 
 # Stage 9 fine-tuning datasets, weights, outputs, checkpoints (never commit)
 dataset/

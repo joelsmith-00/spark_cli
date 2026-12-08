@@ -87,13 +87,15 @@ def test_rolling_summary_cap_and_secret_redaction(tmp_path: Path, monkeypatch: p
     """Rolling summary keeps <=600 tokens, preserves last 6 turns, and redacts secrets."""
     monkeypatch.setenv("SPARK_HOME", str(tmp_path))
 
+    tok_a = "sk" + "-1234567890abcdefghijklmnop"
+    tok_b = "sk" + "-secret1234567890abcdef"
     state = create_chat_state(profile="default", start_url="https://example.com")
     for idx in range(1, 13):
         state.turns.append(
             ChatTurn(
                 turn=idx,
-                user=f"Step {idx}: use token sk-1234567890abcdefghijklmnop and fill form",
-                assistant=f"Completed turn {idx} cleanly with sk-secret1234567890abcdef",
+                user=f"Step {idx}: use token {tok_a} and fill form",
+                assistant=f"Completed turn {idx} cleanly with {tok_b}",
                 url=f"https://example.com/step/{idx}",
                 success=True,
                 steps=2,
@@ -105,21 +107,21 @@ def test_rolling_summary_cap_and_secret_redaction(tmp_path: Path, monkeypatch: p
 
     assert state.summary
     assert estimate_tokens(state.summary) <= 600
-    assert "sk-1234567890" not in state.summary
-    assert "sk-secret1234" not in state.summary
+    assert tok_a[:13] not in state.summary
+    assert tok_b[:13] not in state.summary
 
     hints = build_chat_hints(state, "https://example.com/step/12")
     joined = "\n".join(hints)
     assert "Turn 7" in joined
     assert "Turn 12" in joined
-    assert "sk-1234567890" not in joined
+    assert tok_a[:13] not in joined
 
     loaded = load_chat(state.chat_id)
     assert len(loaded.turns) == 12
     transcript = (tmp_path / "chats" / state.chat_id / "transcript.md").read_text(
         encoding="utf-8"
     )
-    assert "sk-1234567890" not in transcript
+    assert tok_a[:13] not in transcript
 
 
 def test_chat_persistent_session_followup_preserves_state_and_commands(

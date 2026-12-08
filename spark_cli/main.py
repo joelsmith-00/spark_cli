@@ -25,9 +25,7 @@ from dotenv import load_dotenv
 import httpx
 import psutil
 from rich import box
-from rich.console import Console
 from rich.panel import Panel
-from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 from rich.text import Text
 import typer
@@ -70,7 +68,7 @@ from spark_cli.config import (
     set_config_value,
 )
 from spark_cli.providers.factory import get_provider
-from spark_cli.providers.ollama import OllamaConnectionError, OllamaError
+from spark_cli.providers.ollama import OllamaConnectionError
 from spark_cli.rag.loader import ingest_path
 from spark_cli.rag.retriever import retrieve
 from spark_cli.rag.store import DEFAULT_COLLECTIONS, RAGStore
@@ -6935,16 +6933,17 @@ def train_dry_run_cmd(
 @eval_app.command(name="run")
 def eval_run_cmd(
     model: Optional[str] = typer.Option(None, "--model", help="Model identifier to evaluate (default: active config model)."),
-    suite: str = typer.Option("basic", "--suite", help="Benchmark suite name (default: basic)."),
+    suite: str = typer.Option("basic", "--suite", help="Benchmark suite: basic (20 tasks) or quick (6 tasks)."),
+    limit: int = typer.Option(0, "--limit", help="Optional cap on number of tasks to execute."),
 ) -> None:
-    """Run fixed 20-task local mock-page benchmark and save metrics to ~/.spark/eval/."""
+    """Run local mock-page benchmark ('basic' or 'quick') and save metrics to ~/.spark/eval/."""
     from spark_cli.train.eval import render_eval_report, run_eval
 
     print_banner()
     cfg = load_config()
     target_model = model or cfg.model
     try:
-        report = _run_async(run_eval(target_model, suite=suite, config=cfg, console=console))
+        report = _run_async(run_eval(target_model, suite=suite, limit=limit, config=cfg, console=console))
     except Exception as err:
         console.print(f"[bold red]✘ Eval run failed:[/bold red] {err}")
         raise typer.Exit(code=1)
@@ -6965,6 +6964,61 @@ def eval_compare_cmd(
         compare_eval_reports(model_a, model_b, console=console)
     except Exception as err:
         console.print(f"[bold red]✘ Eval compare failed:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+# ============================================================================
+# Stage 10A Command: Full-Repo Release Audit (`spark audit-repo`)
+# ============================================================================
+
+
+@app.command(name="audit-repo")
+def audit_repo_cmd(
+    repo_dir: Optional[str] = typer.Option(None, "--path", help="Repository root to scan (default: current directory)."),
+    history: bool = typer.Option(True, "--history/--no-history", help="Scan full git log history for token patterns."),
+    strict_history: bool = typer.Option(False, "--strict-history", help="Fail exit code if git history contains token hits."),
+) -> None:
+    """Scan working tree, tracked files, and git history for secrets, PII, large files, and stray/junk artifacts."""
+    from spark_cli.audit_repo import audit_repository
+
+    print_banner()
+    try:
+        rep = audit_repository(repo_dir, include_history=history, strict_history=strict_history)
+    except Exception as err:
+        console.print(f"[bold red]✘ Repo audit error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    status_badge = f"[{GREEN}]PASS[/]" if rep.passed else f"[{RED}]FAIL[/]"
+    console.print(
+        Panel(
+            f"[bold]Repository:[/bold] {rep.repo_root}\n"
+            f"[bold]Files Scanned:[/bold] {rep.files_scanned}\n"
+            f"[bold]Tree Findings:[/bold] {len(rep.tree_findings)}\n"
+            f"[bold]History Token Findings:[/bold] {len(rep.history_findings)} (reported without rewriting history)\n"
+            f"[bold]Overall Status:[/bold] {status_badge}",
+            title=f"[bold {CYAN}]⚡ Repository Audit[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+    if rep.tree_findings:
+        t = Table(title="Working Tree & Tracked Findings", box=box.ROUNDED, header_style=f"bold {CYAN}", border_style=RED)
+        t.add_column("Location")
+        t.add_column("Category")
+        t.add_column("Detail")
+        for f in rep.tree_findings[:30]:
+            t.add_row(f.location, f.category, f.detail)
+        console.print(t)
+    if rep.history_findings:
+        ht = Table(title="Git History Token Report (Read-Only)", box=box.ROUNDED, header_style=f"bold {CYAN}", border_style=YELLOW)
+        ht.add_column("Commit / File")
+        ht.add_column("Pattern")
+        ht.add_column("Detail")
+        for f in rep.history_findings[:20]:
+            ht.add_row(f.location, f.category, f.detail)
+        console.print(ht)
+
+    if not rep.passed:
         raise typer.Exit(code=1)
 
 

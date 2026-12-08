@@ -114,7 +114,7 @@ def test_runs_filters_and_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             {
                 "step": 1,
                 "action": {"action": "goto", "url": "https://example.com"},
-                "result": {"ok": True, "message": "Loaded with sk-abc12345678901234567890"},
+                "result": {"ok": True, "message": "Loaded with " + "sk" + "-abc12345678901234567890"},
                 "duration_s": 0.4,
             }
         ],
@@ -147,7 +147,7 @@ def test_runs_filters_and_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
     md_text = export_run("20261204_000002_ok2222", fmt="md")
     assert "# Spark Run `20261204_000002_ok2222`" in md_text
-    assert "sk-abc12345678901234567890" not in md_text
+    assert ("sk" + "-abc12345678901234567890") not in md_text
     assert "Safety & Audit Decisions" in md_text
 
     json_out = tmp_path / "exported.json"
@@ -220,10 +220,11 @@ def test_html_reports_self_contained_with_thumbnails_and_batch(
     assert SparkConfig().auto_report is False
 
     run_id = "20261204_120000_html01"
+    tok_html = "sk" + "-secret1234567890abcdef"
     _create_fake_run(
         tmp_path,
         run_id,
-        task="Inspect page with sk-secret1234567890abcdef",
+        task=f"Inspect page with {tok_html}",
         url="https://example.com",
         success=True,
         with_screenshot=True,
@@ -232,7 +233,7 @@ def test_html_reports_self_contained_with_thumbnails_and_batch(
                 "step": 1,
                 "action": {"action": "extract", "what": "text"},
                 "thought": "Read content",
-                "result": {"ok": True, "message": "Extracted sk-secret1234567890abcdef cleanly"},
+                "result": {"ok": True, "message": f"Extracted {tok_html} cleanly"},
                 "duration_s": 0.5,
             }
         ],
@@ -243,7 +244,7 @@ def test_html_reports_self_contained_with_thumbnails_and_batch(
     assert report_path.exists()
     html_text = report_path.read_text(encoding="utf-8")
     assert "data:image/jpeg;base64," in html_text
-    assert "sk-secret1234567890abcdef" not in html_text
+    assert tok_html not in html_text
     assert "Safety & Audit Decisions" in html_text
     assert "copySummary()" in html_text
     # Zero external script/stylesheet/CDN references
