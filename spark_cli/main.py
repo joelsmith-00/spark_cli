@@ -417,6 +417,30 @@ notes_app = typer.Typer(
 )
 app.add_typer(notes_app, name="notes")
 
+
+class MailTyperGroup(TyperGroup):
+    """Route `spark mail \"<question>\"` and `spark mail --test` to `search`, while preserving subcommands."""
+
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        if not args:
+            return super().parse_args(ctx, args)
+        first_non_option = next((a for a in args if not a.startswith("-")), None)
+        if first_non_option is not None and first_non_option not in self.commands:
+            if not any(a in ("--help", "-h") for a in args):
+                args = ["search"] + list(args)
+        elif first_non_option is None and "--test" in args:
+            args = ["search"] + list(args)
+        return super().parse_args(ctx, args)
+
+
+mail_app = typer.Typer(
+    cls=MailTyperGroup,
+    name="mail",
+    help="Gmail read-only search/explain (`spark mail \"<question>\"`) and safe file sending.",
+    add_completion=False,
+)
+app.add_typer(mail_app, name="mail")
+
 SITE_LOGIN_URLS: dict[str, str] = {
     "google": "https://accounts.google.com",
     "github": "https://github.com/login",
@@ -5937,6 +5961,390 @@ def notes_remove_cmd(
     print_banner()
     removed = remove_class_notes(class_name)
     console.print(f"[{GREEN}]✔ Removed {removed} chunk(s) for class '{class_name}'.[/]")
+
+
+# ============================================================================
+# Stage 8G-1 Commands: Read-Only Gmail Search & Explain
+# ============================================================================
+
+
+def _render_mail_results_table(results: list[Any], query: str) -> None:
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Gmail Results ({len(results)}) — Query: {query}[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("#", justify="right", width=4)
+    table.add_column("Sender", style=f"bold {CYAN}")
+    table.add_column("Date", style="dim", width=12)
+    table.add_column("Subject")
+    table.add_column("Gist")
+    for m in results:
+        table.add_row(str(m.index), m.sender[:36], m.date, m.subject[:45], m.gist[:55])
+    console.print(table)
+
+
+@mail_app.command(name="search")
+def mail_search_cmd(
+    question: Optional[str] = typer.Argument(None, help="Natural-language email question or Gmail query."),
+    max_results: int = typer.Option(25, "--max", help="Maximum results (default 25, max 50)."),
+    url: Optional[str] = typer.Option(None, "--url", help="Gmail URL override."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Run translated query without prompting."),
+    headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Browser visibility."),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile override."),
+    remember: bool = typer.Option(False, "--remember", help="Opt-in: keep search outcome note locally."),
+    test_live: bool = typer.Option(
+        False,
+        "--test",
+        help="Guarded read-only live smoke test (requires SPARK_LIVE_TEST=1).",
+    ),
+) -> None:
+    """Search Gmail read-only via natural language -> translated Gmail query."""
+    from spark_cli.mail.reader import GMAIL_URL, open_and_explain_mail, search_gmail
+    from spark_cli.providers.factory import get_provider
+
+    print_banner()
+    cfg = load_config()
+    eff_profile = profile or cfg.profile
+    eff_headless = cfg.headless if headless is None else headless
+    try:
+        provider_inst = get_provider(cfg, warn_on_fallback=False)
+    except Exception:
+        provider_inst = None
+
+    if test_live:
+        if os.environ.get("SPARK_LIVE_TEST") != "1":
+            console.print(
+                f"[{YELLOW}]Live Gmail test is guarded.[/] "
+                "Run with: [cyan]SPARK_LIVE_TEST=1 spark mail --test --show[/cyan]"
+            )
+            raise typer.Exit(code=1)
+
+        async def _live_mail_smoke() -> None:
+            async with BrowserSession(
+                profile=eff_profile,
+                headless=False if headless is None else eff_headless,
+                downloads_dir=cfg.downloads_dir,
+                config=cfg,
+            ) as sess:
+                sr = await search_gmail(
+                    sess,
+                    "newer_than:7d",
+                    url=url or GMAIL_URL,
+                    max_results=5,
+                    provider=provider_inst,
+                    yes=True,
+                    headless=False,
+                    console=console,
+                )
+                rows = sr.get("results", [])
+                _render_mail_results_table(rows, sr.get("query", "newer_than:7d"))
+                if rows:
+                    exp = await open_and_explain_mail(
+                        sess,
+                        1,
+                        url=url or GMAIL_URL,
+                        provider=provider_inst,
+                        headless=False,
+                        console=console,
+                    )
+                    console.print(
+                        Panel(
+                            f"[bold]{exp['subject']}[/bold]\n\n{exp['what_it_says']}",
+                            title=f"[bold {CYAN}]⚡ First Mail Explanation[/]",
+                            border_style=PURPLE,
+                            padding=(0, 2),
+                        )
+                    )
+
+        try:
+            _run_async(_live_mail_smoke())
+        except Exception as err:
+            console.print(f"[bold red]✘ Live Gmail test failed:[/bold red] {err}")
+            raise typer.Exit(code=1)
+        return
+
+    if not question:
+        console.print('[bold red]✘ Usage:[/bold red] spark mail "<question>"')
+        raise typer.Exit(code=1)
+
+    async def _run() -> dict[str, Any]:
+        async with BrowserSession(
+            profile=eff_profile,
+            headless=eff_headless,
+            downloads_dir=cfg.downloads_dir,
+            config=cfg,
+        ) as sess:
+            return await search_gmail(
+                sess,
+                question,
+                url=url or GMAIL_URL,
+                max_results=max_results,
+                provider=provider_inst,
+                yes=yes,
+                headless=eff_headless,
+                console=console,
+            )
+
+    try:
+        res = _run_async(_run())
+    except Exception as err:
+        console.print(f"[bold red]✘ Gmail search error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    if res.get("cancelled"):
+        console.print(f"[{YELLOW}]Search cancelled.[/]")
+        return
+    _render_mail_results_table(res["results"], res["query"])
+    if remember:
+        console.print(f"[dim]--remember noted for query `{res['query']}` (mail bodies remain local-only).[/dim]")
+
+
+@mail_app.command(name="open")
+def mail_open_cmd(
+    index: int = typer.Argument(..., help="1-based message number from the last Gmail search."),
+    url: Optional[str] = typer.Option(None, "--url", help="Gmail URL override."),
+    headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Browser visibility."),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile override."),
+) -> None:
+    """Open message #N read-only, collapse quoted replies/signatures, and explain it locally."""
+    from spark_cli.mail.reader import GMAIL_URL, open_and_explain_mail
+    from spark_cli.providers.factory import get_provider
+
+    print_banner()
+    cfg = load_config()
+    eff_profile = profile or cfg.profile
+    eff_headless = cfg.headless if headless is None else headless
+    try:
+        provider_inst = get_provider(cfg, warn_on_fallback=False)
+    except Exception:
+        provider_inst = None
+
+    async def _run() -> dict[str, Any]:
+        async with BrowserSession(
+            profile=eff_profile,
+            headless=eff_headless,
+            downloads_dir=cfg.downloads_dir,
+            config=cfg,
+        ) as sess:
+            return await open_and_explain_mail(
+                sess,
+                index,
+                url=url or GMAIL_URL,
+                provider=provider_inst,
+                headless=eff_headless,
+                console=console,
+            )
+
+    try:
+        exp = _run_async(_run())
+    except Exception as err:
+        console.print(f"[bold red]✘ Mail open error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    lines = [
+        f"[bold {YELLOW}]From:[/] {exp['sender']}",
+        f"[bold {YELLOW}]Date:[/] {exp['date']}",
+        f"[bold {YELLOW}]Subject:[/] {exp['subject']}",
+        "",
+        f"[bold {CYAN}]What it says:[/]\n{exp['what_it_says']}",
+    ]
+    if exp["required_from_user"]:
+        lines.append("\n[bold yellow]Required from you:[/]\n" + "\n".join(f"• {x}" for x in exp["required_from_user"]))
+    if exp["deadlines"]:
+        lines.append("\n[bold yellow]Deadlines / Dates:[/]\n" + "\n".join(f"• {x}" for x in exp["deadlines"]))
+    if exp["attachments"]:
+        lines.append("\n[bold cyan]Attachments:[/]\n" + "\n".join(f"• {x}" for x in exp["attachments"]))
+
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"[bold {CYAN}]⚡ Mail Explanation (#{index})[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
+
+
+@mail_app.command(name="actions")
+def mail_actions_cmd(
+    since: str = typer.Option("7d", "--since", help="Time window (e.g. 7d, 14d, 30d)."),
+    url: Optional[str] = typer.Option(None, "--url", help="Gmail URL override."),
+    headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Browser visibility."),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile override."),
+) -> None:
+    """List recent emails containing deadlines or user action requests."""
+    from spark_cli.mail.reader import GMAIL_URL, extract_mail_actions
+    from spark_cli.providers.factory import get_provider
+
+    print_banner()
+    cfg = load_config()
+    eff_profile = profile or cfg.profile
+    eff_headless = cfg.headless if headless is None else headless
+    try:
+        provider_inst = get_provider(cfg, warn_on_fallback=False)
+    except Exception:
+        provider_inst = None
+
+    async def _run() -> list[dict[str, Any]]:
+        async with BrowserSession(
+            profile=eff_profile,
+            headless=eff_headless,
+            downloads_dir=cfg.downloads_dir,
+            config=cfg,
+        ) as sess:
+            return await extract_mail_actions(
+                sess,
+                since=since,
+                url=url or GMAIL_URL,
+                provider=provider_inst,
+                headless=eff_headless,
+                console=console,
+            )
+
+    try:
+        items = _run_async(_run())
+    except Exception as err:
+        console.print(f"[bold red]✘ Mail actions error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    if not items:
+        console.print(f"[{CYAN}]No deadline/action emails found in the last {since}.[/]")
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Emails Requiring Action (last {since})[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("#", justify="right", width=4)
+    table.add_column("Sender", style=f"bold {CYAN}")
+    table.add_column("Date", style="dim", width=12)
+    table.add_column("Subject")
+    table.add_column("Action Hint")
+    for it in items:
+        table.add_row(str(it["index"]), it["sender"][:30], it["date"], it["subject"][:40], it["action_hint"][:50])
+    console.print(table)
+
+
+@mail_app.command(name="attachments")
+def mail_attachments_cmd(
+    index: int = typer.Argument(..., help="1-based message number."),
+    download: bool = typer.Option(False, "--download", help="Download safe non-executable attachments into ~/Documents/MailAttachments."),
+    dest: Optional[str] = typer.Option(None, "--dest", help="Allowlisted destination folder override."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm allowlist addition without prompting."),
+    url: Optional[str] = typer.Option(None, "--url", help="Gmail URL override."),
+    headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Browser visibility."),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile override."),
+) -> None:
+    """List or safely download non-executable attachments for message #N."""
+    from spark_cli.mail.reader import GMAIL_URL, download_mail_attachments
+
+    print_banner()
+    cfg = load_config()
+    eff_profile = profile or cfg.profile
+    eff_headless = cfg.headless if headless is None else headless
+
+    async def _run() -> dict[str, Any]:
+        async with BrowserSession(
+            profile=eff_profile,
+            headless=eff_headless,
+            downloads_dir=cfg.downloads_dir,
+            config=cfg,
+        ) as sess:
+            return await download_mail_attachments(
+                sess,
+                index,
+                download=download,
+                dest=dest,
+                yes=yes,
+                url=url or GMAIL_URL,
+                headless=eff_headless,
+                console=console,
+            )
+
+    try:
+        res = _run_async(_run())
+    except PermissionError as err:
+        _handle_files_permission_error(err, dest or str(Path.home() / "Documents" / "MailAttachments"))
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Attachments error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Attachments ({res['subject']})[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("Filename", style=f"bold {CYAN}")
+    table.add_column("Status")
+    table.add_column("Saved Path", style="dim")
+    for att in res["attachments"]:
+        st = att["status"]
+        st_fmt = f"[{GREEN}]{st}[/]" if st == "downloaded" else (f"[{RED}]{st}[/]" if "blocked" in st else f"[{YELLOW}]{st}[/]")
+        table.add_row(att["name"], st_fmt, att["path"])
+    console.print(table)
+
+
+@mail_app.command(name="draft-reply")
+def mail_draft_reply_cmd(
+    index: int = typer.Argument(..., help="1-based message number."),
+    points: str = typer.Option(..., "--points", help="Key points to include in the reply draft."),
+    url: Optional[str] = typer.Option(None, "--url", help="Gmail URL override."),
+    headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Browser visibility."),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile override."),
+) -> None:
+    """Draft a reply as terminal text ONLY (never opens Compose or sends)."""
+    from spark_cli.mail.reader import GMAIL_URL, draft_reply_terminal
+    from spark_cli.providers.factory import get_provider
+
+    print_banner()
+    cfg = load_config()
+    eff_profile = profile or cfg.profile
+    eff_headless = cfg.headless if headless is None else headless
+    provider_inst = get_provider(cfg, warn_on_fallback=False)
+
+    async def _run() -> dict[str, Any]:
+        async with BrowserSession(
+            profile=eff_profile,
+            headless=eff_headless,
+            downloads_dir=cfg.downloads_dir,
+            config=cfg,
+        ) as sess:
+            return await draft_reply_terminal(
+                sess,
+                index,
+                points=points,
+                url=url or GMAIL_URL,
+                provider=provider_inst,
+                headless=eff_headless,
+                console=console,
+            )
+
+    try:
+        res = _run_async(_run())
+    except Exception as err:
+        console.print(f"[bold red]✘ Draft reply error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    console.print(
+        Panel(
+            f"[bold {YELLOW}]To:[/] {res['to']}\n"
+            f"[bold {YELLOW}]Subject:[/] {res['subject']}\n\n"
+            f"{res['draft']}\n\n"
+            "[dim](Terminal preview only — never sent.)[/dim]",
+            title=f"[bold {CYAN}]⚡ Draft Reply[/]",
+            border_style=PURPLE,
+            padding=(0, 2),
+        )
+    )
 
 
 if __name__ == "__main__":
