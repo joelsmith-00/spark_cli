@@ -5521,5 +5521,60 @@ def letter_cmd(
     )
 
 
+# ============================================================================
+# Stage 8E-3 Command: Paper / Document From Reference Template
+# ============================================================================
+
+
+@app.command(name="paper-from-template")
+def paper_from_template_cmd(
+    template: str = typer.Option(..., "--template", "-t", help="Reference template (.docx/.dotx preferred, or .pdf)."),
+    content: str = typer.Option(..., "--content", "-c", help="User content file (.docx/.md/.txt) or pasted text."),
+    out: Optional[str] = typer.Option(None, "--out", "-o", help="Optional allowlisted output .docx path."),
+    polish: bool = typer.Option(False, "--polish", help="Lightly tidy grammar without altering technical meaning."),
+    max_pages: int = typer.Option(0, "--max-pages", help="Optional page limit for length warning."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Approve generated mapping without prompting."),
+    no_dashboard: bool = typer.Option(False, "--no-dashboard", help="Disable live dashboard."),
+) -> None:
+    """Format your content to match a reference .docx/.dotx or .pdf template (alias of `doc-from-reference`)."""
+    from spark_cli.office.template_builder import DocFromReferenceRecipe
+    from spark_cli.providers.factory import get_provider
+    from spark_cli.recipes.runner import run_recipe
+
+    print_banner()
+    cfg = load_config()
+    provider = get_provider(cfg)
+    recipe = DocFromReferenceRecipe()
+
+    try:
+        res = _run_async(
+            run_recipe(
+                recipe,
+                {
+                    "template": template,
+                    "content": content,
+                    "out": out or "",
+                    "polish": polish,
+                    "max_pages": max_pages,
+                    "yes": yes,
+                    "_console": console,
+                },
+                provider=provider,
+                config=cfg,
+                ui=console,
+                no_dashboard=no_dashboard,
+            )
+        )
+    except PermissionError as err:
+        _handle_files_permission_error(err, template)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ Paper build error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    if not res.success:
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()

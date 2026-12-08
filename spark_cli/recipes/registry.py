@@ -38,6 +38,7 @@ def get_builtin_recipes() -> list[Recipe]:
         MakeSlidesRecipe,
         SummarizeDocumentRecipe,
     )
+    from spark_cli.office.template_builder import DocFromReferenceRecipe
 
     return [
         PageSummarizerRecipe(),
@@ -54,6 +55,7 @@ def get_builtin_recipes() -> list[Recipe]:
         MakeSlidesRecipe(),
         ExcelFromTextRecipe(),
         FixDocumentRecipe(),
+        DocFromReferenceRecipe(),
     ]
 
 
