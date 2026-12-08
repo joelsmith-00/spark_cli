@@ -1034,6 +1034,74 @@ def doctor_cmd() -> None:
                 "Optional fallback key",
             )
 
+    # 8. Active / Tuned Model, Safety, Allowlist, Schedule, Plugins & ~/.spark Disk Usage
+    from spark_cli.plugins.manager import list_plugins
+    from spark_cli.safety.paths import list_allowed_roots
+    from spark_cli.schedule.scheduler import load_schedules
+
+    tuned_matches = [m for m in local_models if "tuned" in m.lower()]
+    table.add_row(
+        "Active / Tuned Model",
+        "[bold green]✔ Ready[/bold green]" if tuned_matches else "[bold cyan]• Base[/bold cyan]",
+        f"active={cfg.model}; tuned={', '.join(tuned_matches) if tuned_matches else 'none'}",
+        "—" if tuned_matches else "Train via: spark train pack (or spark models import-gguf)",
+    )
+
+    safety_status = "[bold yellow]⚠ YOLO[/bold yellow]" if cfg.safety_mode == "yolo" else "[bold green]✔ Protected[/bold green]"
+    table.add_row(
+        "Safety Mode",
+        safety_status,
+        f"mode={cfg.safety_mode}",
+        "Run 'spark safety mode normal' for safer gating" if cfg.safety_mode == "yolo" else "—",
+    )
+
+    allowed_roots = list_allowed_roots()
+    table.add_row(
+        "Allowlisted Folders",
+        "[bold green]✔ Configured[/bold green]" if allowed_roots else "[bold yellow]⚠ Empty[/bold yellow]",
+        f"{len(allowed_roots)} folder(s)" + (f": {allowed_roots[0]}" if allowed_roots else ""),
+        "—" if allowed_roots else "Run: spark access add ~/Downloads",
+    )
+
+    scheds = load_schedules()
+    enabled_scheds = [s for s in scheds if getattr(s, "enabled", True)]
+    table.add_row(
+        "Schedules Installed",
+        "[bold green]✔ Active[/bold green]" if scheds else "[bold cyan]• None[/bold cyan]",
+        f"{len(enabled_scheds)} enabled / {len(scheds)} total",
+        "Add recurring jobs with: spark schedule add ..." if not scheds else "—",
+    )
+
+    plugins = list_plugins()
+    enabled_plugins = [p for p in plugins if p.get("enabled")]
+    table.add_row(
+        "Plugins Enabled",
+        "[bold green]✔ Active[/bold green]" if enabled_plugins else "[bold cyan]• None[/bold cyan]",
+        f"{len(enabled_plugins)} enabled / {len(plugins)} installed",
+        "—",
+    )
+
+    def _calc_dir_bytes(path: Path) -> int:
+        total = 0
+        if not path.exists():
+            return 0
+        for p in path.rglob("*"):
+            if p.is_file():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    disk_bytes = _calc_dir_bytes(spark_home)
+    disk_mb = disk_bytes / (1024 * 1024)
+    table.add_row(
+        "~/.spark Disk Use",
+        "[bold green]✔ Healthy[/bold green]" if disk_mb < 1024 else "[bold yellow]⚠ Large[/bold yellow]",
+        f"{disk_mb:.1f} MB ({spark_home})",
+        "—" if disk_mb < 1024 else "Prune old runs/snapshots cleanly if disk space is tight",
+    )
+
     console.print(table)
 
     if not all_core_passed:
@@ -1054,11 +1122,16 @@ def doctor_cmd() -> None:
 
 
 @app.command(name="setup")
-def setup_cmd() -> None:
-    """Guided first-run setup: verifies Ollama, RAM, pulls models, and runs test prompt."""
-    print_banner()
+def setup_cmd(
+    non_interactive: bool = typer.Option(False, "--non-interactive", help="Skip optional interactive prompts and run selftest cleanly."),
+) -> None:
+    """Guided first-run onboarding: Ollama/RAM check, profile setup, allowlist folders, login hint, and selftest."""
+    from spark_cli.docs.profile import load_user_profile, run_profile_setup
+    from spark_cli.safety.paths import add_allowed_root, list_allowed_roots
+    from spark_cli.selftest import run_selftest
 
-    console.print("[bold cyan]🚀 Running Spark CLI Guided Setup...[/bold cyan]\n")
+    print_banner()
+    console.print("[bold cyan]🚀 Running Spark CLI Guided First-Run Setup...[/bold cyan]\n")
 
     # 1. RAM Assessment & Recommendation
     ram_gb, rec_model = get_recommended_model()
@@ -1071,75 +1144,89 @@ def setup_cmd() -> None:
     else:
         console.print("  [dim]RAM > 16GB: qwen2.5:14b-instruct provides maximum reasoning power.[/dim]")
 
-    # 2. Check Ollama Binary
+    # 2. Check Ollama Binary & Server
+    cfg = load_config()
     ollama_path = shutil.which("ollama")
+    ollama_ready = False
     if not ollama_path:
         console.print(
-            "\n[bold red]✘ Ollama is not installed.[/bold red]\n"
-            "Install Ollama by running:\n"
-            "  [cyan]curl -fsSL https://ollama.com/install.sh | sh[/cyan]\n"
-            "Then run [cyan]spark setup[/cyan] again."
+            "\n[bold yellow]⚠ Ollama CLI not found.[/bold yellow] Install later via:\n"
+            "  [cyan]curl -fsSL https://ollama.com/install.sh | sh[/cyan]"
         )
-        raise typer.Exit(code=1)
-    console.print("✔ Ollama binary found.")
-
-    # 3. Check Ollama Server
-    cfg = load_config()
-    try:
-        resp = httpx.get(f"{cfg.ollama_host.rstrip('/')}/api/tags", timeout=3.0)
-        resp.raise_for_status()
-    except Exception:
-        console.print(
-            f"\n[bold red]✘ Ollama server is not running at {cfg.ollama_host}.[/bold red]\n"
-            "Start the server in another terminal window:\n"
-            "  [cyan]ollama serve[/cyan]\n\n"
-            "Then re-run [cyan]spark setup[/cyan]."
-        )
-        raise typer.Exit(code=1)
-    console.print("✔ Ollama server is running.")
-
-    # 4. Check & Pull Embedding Model (nomic-embed-text)
-    local_models = get_local_ollama_models(cfg.ollama_host)
-    embed_target = cfg.embed_model
-    if not any(embed_target in m for m in local_models):
-        console.print(f"\n[cyan]==> Pulling required embedding model '{embed_target}'...[/cyan]")
-        subprocess.run(["ollama", "pull", embed_target], check=True)
     else:
-        console.print(f"✔ Embedding model '{embed_target}' is ready.")
-
-    # 5. Check & Pull Chat Model
-    target_chat = rec_model
-    if not any(target_chat in m for m in local_models):
-        console.print(f"\n[cyan]==> Pulling recommended chat model '{target_chat}'...[/cyan]")
-        subprocess.run(["ollama", "pull", target_chat], check=True)
-    else:
-        console.print(f"✔ Chat model '{target_chat}' is ready.")
-
-    # Save chosen model in configuration
-    set_config_value("model", target_chat)
-    set_config_value("provider", "ollama")
-
-    # 6. Run Test Prompt
-    console.print("\n[cyan]==> Running test prompt through local brain...[/cyan]")
-    try:
-        provider = get_provider()
-        response = provider.chat([
-            {"role": "user", "content": "Respond with 'Spark local brain is online!'"}
-        ])
-        console.print(
-            Panel(
-                Text(response.strip(), style="bold green"),
-                title="[bold cyan]⚡ Test Prompt Response[/bold cyan]",
-                border_style="green",
+        console.print("✔ Ollama binary found.")
+        try:
+            resp = httpx.get(f"{cfg.ollama_host.rstrip('/')}/api/tags", timeout=3.0)
+            resp.raise_for_status()
+            ollama_ready = True
+            console.print("✔ Ollama server is running.")
+        except Exception:
+            console.print(
+                f"[bold yellow]⚠ Ollama server not reachable at {cfg.ollama_host}.[/bold yellow]\n"
+                "Start it in another terminal with: [cyan]ollama serve[/cyan]\n"
+                f"Then pull recommended model: [cyan]ollama pull {rec_model} && ollama pull {cfg.embed_model}[/cyan]"
             )
-        )
-    except Exception as err:
-        console.print(f"[bold red]✘ Test prompt failed:[/bold red] {err}")
+
+    if ollama_ready:
+        local_models = get_local_ollama_models(cfg.ollama_host)
+        embed_target = cfg.embed_model
+        if not any(embed_target in m for m in local_models):
+            console.print(f"\n[cyan]==> Pulling required embedding model '{embed_target}'...[/cyan]")
+            subprocess.run(["ollama", "pull", embed_target], check=True)
+        else:
+            console.print(f"✔ Embedding model '{embed_target}' is ready.")
+
+        if not any(rec_model in m for m in local_models):
+            console.print(f"\n[cyan]==> Pulling recommended chat model '{rec_model}'...[/cyan]")
+            subprocess.run(["ollama", "pull", rec_model], check=True)
+        else:
+            console.print(f"✔ Chat model '{rec_model}' is ready.")
+
+        set_config_value("model", rec_model)
+        set_config_value("provider", "ollama")
+
+    # 3. Local Sender Profile Setup (~/.spark/user_profile.yaml)
+    console.print("\n[bold cyan]Step 2: Local Profile (~/.spark/user_profile.yaml)[/bold cyan]")
+    prof = load_user_profile()
+    if prof.is_populated():
+        console.print("✔ Local user profile already configured.")
+    elif not non_interactive and sys.stdin.isatty():
+        if typer.confirm("Set up your local sender profile for letters/docs now?", default=False):
+            run_profile_setup(console=console)
+    else:
+        console.print("[dim]Skipped interactive profile setup (run `spark profile setup` anytime).[/dim]")
+
+    # 4. Allowlisted Folder Suggestions (`spark access add`)
+    console.print("\n[bold cyan]Step 3: Safe Filesystem Roots (`spark access add`)[/bold cyan]")
+    current_roots = list_allowed_roots()
+    console.print(f"• Current allowlisted roots: {', '.join(current_roots) or '(none)'}")
+    suggested = [p for p in (Path.home() / "Downloads", Path.home() / "Documents") if p.exists() and str(p.resolve()) not in current_roots]
+    if suggested:
+        console.print("• Suggested folders you can allowlist:")
+        for sp in suggested:
+            console.print(f"  [cyan]spark access add {sp}[/cyan]")
+        if not non_interactive and sys.stdin.isatty():
+            if typer.confirm("Add Downloads/Documents to allowed roots now?", default=True):
+                for sp in suggested:
+                    add_allowed_root(str(sp))
+                console.print("[green]✔ Suggested folders allowlisted.[/green]")
+
+    # 5. Optional Google Login Guidance
+    console.print("\n[bold cyan]Step 4: Optional Google Browser Session[/bold cyan]")
+    console.print(
+        "[dim]If you plan to use Google Forms/Docs/Classroom/Gmail recipes, sign in once via:[/dim]\n"
+        "  [cyan]spark login google[/cyan]"
+    )
+
+    # 6. Offline Selftest Verification
+    console.print("\n[bold cyan]Step 5: Running Offline Selftest (`spark selftest`)...[/bold cyan]")
+    self_rep = _run_async(run_selftest(config=load_config(), console=console))
+    if not self_rep.passed:
+        console.print("[bold red]✘ Setup finished with selftest failures above.[/bold red]")
         raise typer.Exit(code=1)
 
     console.print(
-        "\n[bold green]✔ Spark local brain setup completed successfully![/bold green]\n"
-        "You can now run tasks with [cyan]spark <url> \"<task>\"[/cyan] or search knowledge with [cyan]spark ask \"<question>\"[/cyan]."
+        "\n[bold green]✔ Spark guided setup & selftest complete! Ready for tasks.[/bold green]"
     )
 
 
@@ -7018,6 +7105,27 @@ def audit_repo_cmd(
             ht.add_row(f.location, f.category, f.detail)
         console.print(ht)
 
+    if not rep.passed:
+        raise typer.Exit(code=1)
+
+
+# ============================================================================
+# Stage 10B Command: Fast Offline Diagnostic (`spark selftest`)
+# ============================================================================
+
+
+@app.command(name="selftest")
+def selftest_cmd() -> None:
+    """Run fast offline diagnostic (<60s) across config, safety, browser, queue, index, office, and Ollama."""
+    from spark_cli.selftest import run_selftest
+
+    print_banner()
+    rep = _run_async(run_selftest(console=console))
+    console.print(
+        f"\n[{'bold green' if rep.passed else 'bold red'}]"
+        f"{'✔ Selftest PASSED' if rep.passed else '✘ Selftest FAILED'} "
+        f"({rep.total_duration_s:.2f}s)[/{'bold green' if rep.passed else 'bold red'}]"
+    )
     if not rep.passed:
         raise typer.Exit(code=1)
 

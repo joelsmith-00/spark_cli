@@ -4,12 +4,25 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spark_cli"
-version = "0.1.0"
-description = "Autonomous Browser Agent CLI"
+version = "1.0.0"
+description = "Local-first autonomous browser, document, file index, mail, and fine-tuning CLI assistant"
 readme = "README.md"
 requires-python = ">=3.11"
+license = { text = "MIT" }
 authors = [
-    { name = "Joel Smith" }
+    { name = "Spark CLI Contributors" }
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Utilities",
 ]
 dependencies = [
     "typer>=0.9.0",
@@ -30,17 +43,49 @@ dependencies = [
     "pyyaml>=6.0",
 ]
 
+[project.urls]
+Homepage = "https://example.invalid/spark-cli"
+Repository = "https://example.invalid/spark-cli"
+Issues = "https://example.invalid/spark-cli/issues"
+
 [project.optional-dependencies]
+docs = [
+    "pypdf>=3.0.0",
+    "python-docx>=1.0.0",
+    "openpyxl>=3.1.0",
+    "python-pptx>=1.0.0",
+    "reportlab>=4.0.0",
+]
+train = [
+    "transformers>=4.46.0",
+    "peft>=0.13.0",
+    "trl>=0.12.0",
+    "bitsandbytes>=0.44.0",
+    "accelerate>=1.0.0",
+    "datasets>=3.0.0",
+    "nbformat>=5.10.0",
+]
 dev = [
     "pytest>=7.0.0",
+    "pytest-anyio>=0.0.0",
 ]
 
 [project.scripts]
 spark = "spark_cli.main:app"
 
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["spark_cli*"]
+
+[tool.setuptools.package-data]
+spark_cli = [
+    "safety/rules.yaml",
+    "train/kit/colab_train.ipynb",
+    "train/kit/requirements.txt",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
