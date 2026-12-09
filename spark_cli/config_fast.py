@@ -51,6 +51,9 @@ class FastSparkConfig:
     history_steps: int = 3
     action_num_predict: int = 200
     num_ctx: int = 3072
+    max_workers: int = 2
+    parallel_model_slots: int = 1
+    min_free_ram_mb: int = 1200
 
 
 def load_config_fast() -> FastSparkConfig:

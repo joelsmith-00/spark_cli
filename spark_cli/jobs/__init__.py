@@ -1,0 +1,41 @@
+"""Background multitasking job manager package (Stage 12)."""
+
+from spark_cli.jobs.manager import (
+    DEFAULT_MAX_WORKERS,
+    DEFAULT_MIN_FREE_RAM_MB,
+    EXCLUSIVE_RECIPES,
+    HARD_MAX_WORKERS,
+    Job,
+    JobManager,
+    JobStatus,
+    ModelQueue,
+    QueuedProvider,
+    ResourceLockRegistry,
+    TabBrowserAdapter,
+    default_free_ram_mb,
+    extract_lock_keys,
+    get_jobs_dir,
+    get_jobs_json_path,
+    infer_job_domain,
+    is_exclusive_job,
+)
+
+__all__ = [
+    "DEFAULT_MAX_WORKERS",
+    "DEFAULT_MIN_FREE_RAM_MB",
+    "EXCLUSIVE_RECIPES",
+    "HARD_MAX_WORKERS",
+    "Job",
+    "JobManager",
+    "JobStatus",
+    "ModelQueue",
+    "QueuedProvider",
+    "ResourceLockRegistry",
+    "TabBrowserAdapter",
+    "default_free_ram_mb",
+    "extract_lock_keys",
+    "get_jobs_dir",
+    "get_jobs_json_path",
+    "infer_job_domain",
+    "is_exclusive_job",
+]

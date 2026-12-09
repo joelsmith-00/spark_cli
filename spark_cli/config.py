@@ -148,6 +148,23 @@ class SparkConfig(BaseModel):
         ge=1024,
         description="Default Ollama context window size for agent action calls.",
     )
+    max_workers: int = Field(
+        default=2,
+        ge=1,
+        le=3,
+        description="Maximum concurrent background jobs (hard cap 3).",
+    )
+    parallel_model_slots: int = Field(
+        default=1,
+        ge=1,
+        le=2,
+        description="Concurrent LLM generation slots across jobs (1 shared, 2 only with fast_model).",
+    )
+    min_free_ram_mb: int = Field(
+        default=1200,
+        ge=256,
+        description="Minimum available RAM in MB required per additional background worker.",
+    )
 
     REQUIRED_SUBDIRECTORIES: ClassVar[tuple[str, ...]] = (
         "runs",
@@ -163,6 +180,7 @@ class SparkConfig(BaseModel):
         "outputs",
         "reports",
         "chats",
+        "jobs",
         "index",
         "train",
         "eval",
