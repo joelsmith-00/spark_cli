@@ -44,6 +44,7 @@ class FastSparkConfig:
     auto_report: bool = False
     theme: str = "dark"
     animation: bool = True
+    logo: str = "full"
     fast_model: str = ""
     keep_alive: str = "30m"
     snapshot_max_tokens: int = 1200

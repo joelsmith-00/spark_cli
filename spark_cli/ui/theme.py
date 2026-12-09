@@ -20,7 +20,6 @@ PURPLE = "#8A5CFF"
 PINK = "#FF4FD8"
 YELLOW = "#FFD500"
 ORANGE = "#FF8A00"
-SHADOW_ORANGE = "#B35F00"
 GREEN = "#3DDC84"
 RED = "#FF5252"
 DIM_GRAY = "#7A7F8C"
@@ -28,6 +27,13 @@ DIM_GRAY = "#7A7F8C"
 TITLE_GRADIENT: tuple[str, ...] = (CYAN, BLUE, PURPLE, PINK)
 LOGO_GRADIENT: tuple[str, ...] = (YELLOW, ORANGE)
 BOLT_GRADIENT: tuple[str, ...] = (YELLOW, ORANGE)
+LOGO_LETTER_COLORS: tuple[str, str, str, str, str] = (
+    "#FFD500",
+    "#FFC200",
+    "#FFAE00",
+    "#FF9A00",
+    "#FF8A00",
+)
 
 
 @dataclass(frozen=True)
@@ -41,11 +47,12 @@ class ThemePalette:
     pink: str
     yellow: str
     orange: str
-    shadow_orange: str
     green: str
     red: str
     dim_gray: str
     logo_gradient: tuple[str, ...]
+    logo_letter_colors: tuple[str, str, str, str, str]
+    logo_bolt_color: str
     title_gradient: tuple[str, ...]
     bolt_gradient: tuple[str, ...]
     menu_bg: str
@@ -63,11 +70,12 @@ THEMES: dict[str, ThemePalette] = {
         pink=PINK,
         yellow=YELLOW,
         orange=ORANGE,
-        shadow_orange=SHADOW_ORANGE,
         green=GREEN,
         red=RED,
         dim_gray=DIM_GRAY,
         logo_gradient=(YELLOW, ORANGE),
+        logo_letter_colors=LOGO_LETTER_COLORS,
+        logo_bolt_color=YELLOW,
         title_gradient=(CYAN, BLUE, PURPLE, PINK),
         bolt_gradient=(YELLOW, ORANGE),
         menu_bg="#161822",
@@ -81,15 +89,16 @@ THEMES: dict[str, ThemePalette] = {
         blue="#1D4ED8",
         purple="#6D28D9",
         pink="#BE185D",
-        yellow="#B45309",
-        orange="#C2410C",
-        shadow_orange="#7C2D12",
+        yellow="#CC6A00",
+        orange="#CC6A00",
         green="#15803D",
         red="#B91C1C",
         dim_gray="#475569",
-        logo_gradient=("#B45309", "#C2410C"),
+        logo_gradient=("#CC6A00", "#CC6A00"),
+        logo_letter_colors=("#CC6A00", "#CC6A00", "#CC6A00", "#CC6A00", "#CC6A00"),
+        logo_bolt_color="#CC6A00",
         title_gradient=("#0369A1", "#1D4ED8", "#6D28D9", "#BE185D"),
-        bolt_gradient=("#B45309", "#C2410C"),
+        bolt_gradient=("#CC6A00", "#CC6A00"),
         menu_bg="#F1F5F9",
         menu_fg="#0F172A",
         toolbar_bg="#E2E8F0",
@@ -103,11 +112,12 @@ THEMES: dict[str, ThemePalette] = {
         pink="#D4D4D8",
         yellow="#FFFFFF",
         orange="#D4D4D8",
-        shadow_orange="#52525B",
         green="#E4E4E7",
         red="#FFFFFF",
         dim_gray="#71717A",
-        logo_gradient=("#FFFFFF", "#A1A1AA"),
+        logo_gradient=("#FFFFFF", "#D4D4D8"),
+        logo_letter_colors=("#FFFFFF", "#E4E4E7", "#D4D4D8", "#E4E4E7", "#FFFFFF"),
+        logo_bolt_color="#FFFFFF",
         title_gradient=("#FFFFFF", "#D4D4D8", "#A1A1AA"),
         bolt_gradient=("#FFFFFF", "#A1A1AA"),
         menu_bg="#18181B",

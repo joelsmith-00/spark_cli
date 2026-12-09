@@ -77,7 +77,7 @@ def test_terminal_variants_never_crash(
     )
     assert p_wel.returncode == 0, f"{label} welcome failed: {p_wel.stderr}"
     assert "Traceback" not in p_wel.stderr
-    assert "Welcome to Spark" in _strip_ansi(p_wel.stdout)
+    assert "Local-first browser agent" in _strip_ansi(p_wel.stdout)
 
     p_st = subprocess.run(
         _spark_cmd("status"),
@@ -154,7 +154,9 @@ def test_pty_interactive_slash_commands_and_signals(tmp_path: Path) -> None:
             ("/theme light\r", "Theme set to 'light'"),
             ("/theme mono\r", "Theme set to 'mono'"),
             ("/theme dark\r", "Theme set to 'dark'"),
-            ("/compact on\r", "⚡ SPARK"),
+            ("/compact on\r", "▀▀"),
+            ("/logo line\r", "⚡ SPARK"),
+            ("/logo full\r", "Tips:"),
             ("/compact off\r", "Tips:"),
             ("/shortcuts\r", "Prompt Shortcuts"),
             ("/anim off\r", "Animation set to 'off'"),

@@ -51,12 +51,19 @@ def test_v11_header_logo_tips_and_using_at_widths(
     collapsed = " ".join(out.replace("│", " ").split())
     assert f"Spark v{__version__}" in collapsed
     assert "~/demo_proj" in collapsed
-    assert "git:(main) 2 files changed" in collapsed
-    assert "Using:" in collapsed
+    assert "git:(main)" in collapsed
+    assert "Local-first browser agent" in collapsed
+    assert "Model:" in collapsed
     assert "qwen2.5:3b-instruct" in collapsed
-    assert "safety: normal" in collapsed
+    assert "Safety:" in collapsed
+    assert "on (normal)" in collapsed
+    assert "Profile:" in collapsed
+    assert "Features:" in collapsed
     assert "Tips:" in collapsed
-    assert "@path/to/file" in collapsed
+    assert "@path" in collapsed
+    # Borderless welcome panel has no outer rounded box border characters
+    for bch in ("╭", "╮", "╰", "╯"):
+        assert bch not in out
 
     if width < 80:
         assert "⚡ SPARK" in out
@@ -103,6 +110,8 @@ def test_color_gradient_truecolor_and_no_color(
     c_con = create_console(width=100, file=c_buf)
     c_con.print(build_welcome_panel(config=SparkConfig(), width=100, ollama_connected=True))
     assert "\x1b[38;2;" in c_buf.getvalue()
+    # Shadow hex #B35F00 (RGB 179;95;0) must never appear anywhere
+    assert "179;95;0" not in c_buf.getvalue()
 
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     monkeypatch.setenv("NO_COLOR", "1")
@@ -255,7 +264,17 @@ def test_help_grouped_searchable_shortcuts_compact_and_hints(
     buf.truncate(0)
     buf.seek(0)
     assert sess.handle_line("/compact on") is True
+    assert "▀▀" in buf.getvalue() or "██" in buf.getvalue()
+
+    buf.truncate(0)
+    buf.seek(0)
+    assert sess.handle_line("/logo line") is True
     assert "⚡ SPARK" in buf.getvalue()
+
+    buf.truncate(0)
+    buf.seek(0)
+    assert sess.handle_line("/logo full") is True
+    assert "████████  ████████" in buf.getvalue()
 
 
 def test_friendly_error_panel_redacts_secrets_and_logs(

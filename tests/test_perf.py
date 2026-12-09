@@ -113,7 +113,7 @@ def test_welcome_and_toolbar_non_blocking_on_main_thread(
         panel = build_welcome_panel(config=SparkConfig(), width=100, non_blocking=True)
         con = Console(file=StringIO(), width=100, record=True, force_terminal=False)
         con.print(panel)
-        assert "Welcome to Spark" in con.export_text()
+        assert "Local-first browser agent" in con.export_text()
 
         sess = InteractiveSession(console=Console(file=StringIO(), width=100, no_color=True))
         bar = sess.render_bottom_toolbar(width=100)

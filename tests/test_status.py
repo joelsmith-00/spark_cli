@@ -115,7 +115,7 @@ def test_status_json_merge_and_welcome_cached_summary(
         panel = build_welcome_panel(config=SparkConfig(), width=100, ollama_connected=True)
         con.print(panel)
     out = con.export_text()
-    assert "Status:" in out
+    assert "Features:" in out
     assert "11 OK" in out
 
 

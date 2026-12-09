@@ -116,6 +116,10 @@ class SparkConfig(BaseModel):
         default=True,
         description="Enable subtle running animation on welcome, dashboard, and status bar (TTY only).",
     )
+    logo: Literal["full", "compact", "line"] = Field(
+        default="full",
+        description="Welcome logo style variant (full, compact, line).",
+    )
     fast_model: str = Field(
         default="",
         description="Optional smaller/faster Ollama model for planning, verification, and routing.",
@@ -354,6 +358,14 @@ def parse_and_cast_value(key: str, raw_value: str) -> Any:
         if lowered not in ("dark", "light", "mono"):
             raise ValueError(
                 f"Invalid theme '{raw_value}'. Use 'dark', 'light', or 'mono'."
+            )
+        return lowered
+
+    if key == "logo":
+        lowered = cleaned.lower()
+        if lowered not in ("full", "compact", "line"):
+            raise ValueError(
+                f"Invalid logo '{raw_value}'. Use 'full', 'compact', or 'line'."
             )
         return lowered
 

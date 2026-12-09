@@ -55,6 +55,7 @@ SLASH_COMMANDS: dict[str, str] = {
     "/setup": "Interactive setup wizard (folders, Ollama model & safety)",
     "/theme": "Switch color theme (/theme dark | light | mono)",
     "/compact": "Toggle compact welcome banner (/compact [on|off])",
+    "/logo": "Set welcome logo variant (/logo full | compact | line)",
     "/anim": "Toggle running animation (/anim on | off)",
     "/shortcuts": "Show keyboard & prompt shortcuts",
     "/doctor": "Check Python, Playwright, Chromium, Ollama & models",
@@ -94,6 +95,11 @@ SUBCOMMANDS: dict[str, dict[str, str]] = {
     "/compact": {
         "on": "Use compact one-line welcome header",
         "off": "Restore full ASCII art + bolt welcome panel",
+    },
+    "/logo": {
+        "full": "Full 5-row solid SPARK letters + lightning bolt",
+        "compact": "3-row half-block SPARK letters without bolt",
+        "line": "Single-line ⚡ SPARK header",
     },
     "/anim": {
         "on": "Enable running bolt pulse and spinner animation",
@@ -693,7 +699,7 @@ class InteractiveSession:
         q = (query or "").strip().lower()
 
         groups: tuple[tuple[str, tuple[str, ...]], ...] = (
-                ("Session & UI", ("/help", "/status", "/perf", "/setup", "/theme", "/compact", "/anim", "/shortcuts", "/clear", "/exit")),
+            ("Session & UI", ("/help", "/status", "/perf", "/setup", "/theme", "/compact", "/logo", "/anim", "/shortcuts", "/clear", "/exit")),
             (
                 "Diagnostics & Config",
                 ("/doctor", "/models", "/config", "/rag", "/ask"),
@@ -871,6 +877,29 @@ class InteractiveSession:
                 self._compact_mode = not self._compact_mode
             cfg_now = self._explicit_config or load_config_fast()
             self.console.print(build_welcome_panel(config=cfg_now, width=self.console.width, compact=self._compact_mode))
+            return True
+
+        if cmd == "/logo":
+            from spark_cli.config import set_config_value
+            from spark_cli.ui.welcome import build_welcome_panel
+
+            cfg_now = self._explicit_config or load_config_fast()
+            pal = get_theme_palette(config=cfg_now)
+            if not args:
+                cur_logo = getattr(cfg_now, "logo", "full")
+                self.console.print(
+                    f"Active logo variant: [bold {pal.cyan}]{cur_logo}[/] (available: full, compact, line · change via `/logo <variant>`)"
+                )
+                return True
+            target_logo = args[0].strip().lower()
+            if target_logo not in ("full", "compact", "line"):
+                self.console.print("[bold red]✘ Invalid logo variant.[/bold red] Use `/logo full`, `/logo compact`, or `/logo line`.")
+                return True
+            updated_cfg, typed_logo = set_config_value("logo", target_logo)
+            if self._explicit_config is not None:
+                self._explicit_config = updated_cfg
+            self.console.print(f"[{pal.green}]✔ Logo variant set to '{typed_logo}' and saved to config.toml[/{pal.green}]")
+            self.console.print(build_welcome_panel(config=updated_cfg, width=self.console.width, logo=typed_logo))
             return True
 
         if cmd == "/anim":

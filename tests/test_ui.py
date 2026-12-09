@@ -42,26 +42,23 @@ def test_welcome_renders_at_widths(
         show_welcome(console=console, no_anim=True, config=cfg)
 
     output = buf.getvalue()
-    assert "Welcome to Spark" in output
-    assert "Spark CLI v1.0.0" in output
-    assert "Commit" in output
-    assert "Describe a task or paste a URL" in output
-    assert "check for mistakes." in output
-    assert "Local brain: Ollama (qwen2.5:3b-instruct) connected" in output
-    assert "Browser profile: default" in output
-    assert "Safe mode: on" in output
-    assert "Tip: paste a URL and describe what to do" in output
+    assert "Spark v1.0.0" in output
+    assert "Local-first browser agent" in output
+    assert "Model: qwen2.5:3b-instruct (connected)" in output
+    assert "Profile: default" in output
+    assert "Safety: on (normal)" in output
+    assert "Features:" in output
+    assert "Tips:" in output
 
     if width < 80:
-        # Compact banner drops the bolt and large pixel logo
+        # Narrow terminals automatically switch to single-line ⚡ SPARK
         assert "⚡ SPARK" in output
         assert "████████  ████████" not in output
-        assert "██████████████" not in output
     else:
-        # Full layout shows solid 5-row block title and 2x-scaled lightning bolt (no box-drawing chars)
+        # Full layout shows solid 5-row block title and 7-row bolt (no box-drawing or panel borders)
         assert "████████  ████████" in output
-        assert "██████████████" in output
-        assert "╗" not in output and "╔" not in output and "═" not in output
+        for ch in ("╗", "╔", "═", "╭", "╮", "╰", "╯"):
+            assert ch not in output
 
 
 def test_welcome_forced_color_contains_ansi_and_no_color_strips_ansi(
@@ -91,7 +88,7 @@ def test_welcome_forced_color_contains_ansi_and_no_color_strips_ansi(
     with patch("spark_cli.ui.welcome.check_ollama_connected", return_value=True):
         show_welcome(console=plain_console, no_anim=True, config=cfg)
     assert "\x1b[" not in buf_plain.getvalue()
-    assert "Welcome to Spark" in buf_plain.getvalue()
+    assert "Local-first browser agent" in buf_plain.getvalue()
 
 
 def test_gradient_text_per_character_styles() -> None:
@@ -113,7 +110,7 @@ def test_welcome_cli_respects_no_color(
 
     assert result.exit_code == 0
     assert "\x1b[" not in result.stdout
-    assert "Welcome to Spark" in result.stdout
+    assert "Local-first browser agent" in result.stdout
     assert "not running" in result.stdout
 
 
@@ -134,9 +131,9 @@ def test_welcome_ollama_down_does_not_crash(
         show_welcome(console=console, no_anim=True, config=SparkConfig(safe_mode=False))
 
     output = buf.getvalue()
-    assert "Welcome to Spark" in output
+    assert "Local-first browser agent" in output
     assert "not running" in output
-    assert "Safe mode: off" in output
+    assert "Safety: off" in output
 
 
 # ============================================================================
