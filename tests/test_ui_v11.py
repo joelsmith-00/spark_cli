@@ -153,9 +153,12 @@ def test_at_file_completer_and_resolution_enforce_allowlist(
 
 
 def test_slash_dropdown_includes_dynamic_cli_commands() -> None:
-    """Slash completer exposes registry CLI commands with descriptions automatically."""
-    comps = {c.text: str(c.display_meta) for c in SlashCommandCompleter().get_completions(Document("/"), None)}
+    """Slash completer exposes registry CLI commands with descriptions automatically (capped at 50)."""
+    completer = SlashCommandCompleter()
+    all_slash = list(completer.get_completions(Document("/"), None))
+    assert len(all_slash) <= 50
     for cmd in ("/help", "/selftest", "/audit-repo", "/dataset", "/train", "/eval", "/mail", "/classroom", "/office"):
+        comps = {c.text: str(c.display_meta) for c in completer.get_completions(Document(cmd[:4]), None)}
         assert cmd in comps, f"Missing {cmd} from slash completions"
         assert comps[cmd].strip() != ""
 

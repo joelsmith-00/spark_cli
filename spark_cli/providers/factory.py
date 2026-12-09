@@ -88,3 +88,18 @@ def get_provider(
         embed_model=cfg.embed_model,
         host=cfg.ollama_host,
     )
+
+
+def get_fast_provider(
+    config: Optional[SparkConfig] = None,
+    fallback: Optional[BaseProvider] = None,
+) -> Optional[BaseProvider]:
+    """Return a fast provider for planning/verification/routing when ``fast_model`` is configured."""
+    cfg = config or load_config()
+    fast_name = str(getattr(cfg, "fast_model", "") or "").strip()
+    if not fast_name:
+        return fallback
+    if fallback is not None and getattr(fallback, "name", "") != "ollama":
+        return fallback
+    fast_cfg = cfg.model_copy(update={"model": fast_name})
+    return get_provider(fast_cfg, warn_on_fallback=False)

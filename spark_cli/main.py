@@ -7320,5 +7320,47 @@ def status_cmd(
     render_status_report(report, console=console)
 
 
+# ============================================================================
+# Stage 11D-2 Command: Latency Benchmark (`spark perf`)
+# ============================================================================
+
+
+@app.command(name="perf")
+def perf_cmd(
+    compare_models: bool = typer.Option(
+        False,
+        "--compare-models",
+        help="Benchmark installed Ollama chat models side by side.",
+    ),
+    skip_llm: bool = typer.Option(
+        False,
+        "--skip-llm",
+        help="Skip live Ollama streaming latency probes.",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Output machine-readable PerfReport JSON.",
+    ),
+) -> None:
+    """Measure startup, UI completion, Ollama throughput, and mock agent step latencies."""
+    from spark_cli.perf import compare_models_benchmark, render_perf_report, run_perf_suite
+
+    if compare_models:
+        if not json_output:
+            print_banner()
+        rows = compare_models_benchmark(console=console)
+        if json_output:
+            typer.echo(json.dumps(rows, indent=2))
+        return
+
+    rep = run_perf_suite(skip_llm=skip_llm)
+    if json_output:
+        typer.echo(rep.model_dump_json(indent=2))
+        return
+    print_banner()
+    render_perf_report(rep, console=console)
+
+
 if __name__ == "__main__":
     app()

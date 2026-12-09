@@ -67,8 +67,8 @@ class OllamaProvider(BaseProvider):
         json_schema: Optional[dict[str, Any]] = None,
         max_retries: int = 3,
         temperature: float = 0.1,
-        num_ctx: int = 4096,
-        keep_alive: str = "10m",
+        num_ctx: int = 3072,
+        keep_alive: str = "30m",
         max_tokens: Optional[int] = None,
     ) -> str:
         """Execute chat completion with optional JSON schema enforcement and retry logic.
@@ -163,6 +163,8 @@ class OllamaProvider(BaseProvider):
         schema: dict[str, Any],
         temperature: float = 0.1,
         max_tokens: Optional[int] = None,
+        num_ctx: int = 3072,
+        keep_alive: str = "30m",
     ) -> str:
         """Execute structured JSON chat completion using Ollama's ``format`` parameter."""
         return self.chat(
@@ -170,10 +172,28 @@ class OllamaProvider(BaseProvider):
             json_schema=schema,
             max_retries=3,
             temperature=temperature,
-            num_ctx=4096,
-            keep_alive="10m",
+            num_ctx=num_ctx,
+            keep_alive=keep_alive,
             max_tokens=max_tokens,
         )
+
+    def warmup(self, keep_alive: str = "30m", timeout: float = 5.0) -> bool:
+        """Send a minimal request to keep the model hot in memory; returns True on success."""
+        try:
+            with httpx.Client(base_url=self.host, timeout=timeout) as client:
+                resp = client.post(
+                    "/api/chat",
+                    json={
+                        "model": self.model,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": False,
+                        "keep_alive": keep_alive,
+                        "options": {"num_predict": 1, "num_ctx": 512},
+                    },
+                )
+                return resp.status_code == 200
+        except Exception:
+            return False
 
     def chat_stream(
         self,

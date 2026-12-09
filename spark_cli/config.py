@@ -116,6 +116,34 @@ class SparkConfig(BaseModel):
         default=True,
         description="Enable subtle running animation on welcome, dashboard, and status bar (TTY only).",
     )
+    fast_model: str = Field(
+        default="",
+        description="Optional smaller/faster Ollama model for planning, verification, and routing.",
+    )
+    keep_alive: str = Field(
+        default="30m",
+        description="Duration Ollama keeps loaded models warm in memory between requests.",
+    )
+    snapshot_max_tokens: int = Field(
+        default=1200,
+        ge=200,
+        description="Default maximum token budget for page snapshot in step prompts.",
+    )
+    history_steps: int = Field(
+        default=3,
+        ge=0,
+        description="Number of recent action steps included in step prompts.",
+    )
+    action_num_predict: int = Field(
+        default=200,
+        ge=32,
+        description="Maximum tokens generated per browser action step.",
+    )
+    num_ctx: int = Field(
+        default=3072,
+        ge=1024,
+        description="Default Ollama context window size for agent action calls.",
+    )
 
     REQUIRED_SUBDIRECTORIES: ClassVar[tuple[str, ...]] = (
         "runs",

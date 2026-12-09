@@ -68,7 +68,7 @@ from spark_cli.browser import (
 )
 from spark_cli.config import SparkConfig, load_config
 from spark_cli.providers.base import BaseProvider
-from spark_cli.providers.factory import get_provider
+from spark_cli.providers.factory import get_fast_provider, get_provider
 from spark_cli.safety.audit import is_stop_requested, log_audit_event
 from spark_cli.safety.confirm import ask_action_confirmation
 from spark_cli.safety.injection import check_domain_consistency, detect_and_strip_injection
@@ -245,12 +245,16 @@ async def run_task(
     no_dashboard: bool = False,
     extra_hints: Optional[list[str]] = None,
     skip_url_prompt: bool = False,
+    fast_provider: Optional[BaseProvider] = None,
 ) -> RunResult:
     """Run the autonomous browser agent loop until finish, max_steps, or abort."""
+    import inspect
+
     start_time = time.monotonic()
     cfg = config or load_config()
     out_console = ui or create_console()
     active_provider = provider or get_provider(cfg)
+    helper_provider = fast_provider or get_fast_provider(cfg, fallback=active_provider) or active_provider
     effective_max_steps = max_steps if max_steps is not None else cfg.max_steps
     effective_headless = cfg.headless if headless is None else headless
     active_profile = profile or cfg.profile
@@ -262,8 +266,8 @@ async def run_task(
     if extra_hints:
         hints = [*extra_hints, *hints]
 
-    # 2. Generate numbered plan (1 LLM call, skipped for <12 words)
-    plan = await create_plan(task, url=url, provider=active_provider, hints=hints)
+    # 2. Generate numbered plan (1 LLM call, skipped for <12 words; uses fast_model if set)
+    plan = await create_plan(task, url=url, provider=helper_provider, hints=hints)
 
     if dry_run:
         _print_plan(plan, out_console)
@@ -467,7 +471,7 @@ async def run_task(
                             if await verify_subgoal(
                                 cur_sub,
                                 post_ff_snap,
-                                active_provider,
+                                helper_provider,
                                 done_so_far=guard.done_so_far_items(),
                             ):
                                 plan.mark_done(plan.current_index + 1)
@@ -578,6 +582,8 @@ async def run_task(
                 hints=hints,
                 done_so_far=guard.done_so_far_items(),
                 no_effect_warning=no_effect_warning,
+                snapshot_max_tokens=int(getattr(cfg, "snapshot_max_tokens", 1200)),
+                history_steps=int(getattr(cfg, "history_steps", 3)),
             )
             warning = None
 
@@ -592,6 +598,18 @@ async def run_task(
             step_temp = next_temp
             next_temp = 0.1
 
+            chat_json_kwargs: dict[str, Any] = {}
+            try:
+                sig_params = inspect.signature(active_provider.chat_json).parameters
+                if "max_tokens" in sig_params:
+                    chat_json_kwargs["max_tokens"] = int(getattr(cfg, "action_num_predict", 200))
+                if "num_ctx" in sig_params:
+                    chat_json_kwargs["num_ctx"] = int(getattr(cfg, "num_ctx", 3072))
+                if "keep_alive" in sig_params:
+                    chat_json_kwargs["keep_alive"] = str(getattr(cfg, "keep_alive", "30m"))
+            except Exception:
+                pass
+
             dashboard.begin_step(step_num, "Choosing action...")
             for attempt in range(1, 4):
                 try:
@@ -600,6 +618,7 @@ async def run_task(
                         conv,
                         ACTION_JSON_SCHEMA,
                         step_temp,
+                        **chat_json_kwargs,
                     )
                 except Exception as exc:
                     last_err = str(exc)
@@ -899,14 +918,21 @@ async def run_task(
                     out_console.print(f"[{CYAN}][{step_num}][/] {icon} {desc} [{GREEN}]✔[/]")
                 continue
 
-            # FinishAction + silent finish guard
+            # FinishAction + silent finish guard (skip LLM verify when clear page confirmation exists)
             if isinstance(parsed_action, FinishAction):
-                if parsed_action.success and guard.finish_rejections < 2:
+                snap_low = (snapshot.visible_text or "").lower()
+                url_low = (snapshot.url or "").lower()
+                clear_outcome = (
+                    "/formresponse" in url_low
+                    or "your response has been recorded" in snap_low
+                    or "form submitted" in snap_low
+                )
+                if parsed_action.success and guard.finish_rejections < 2 and not clear_outcome:
                     is_done, why = await verify_finish(
                         task,
                         snapshot,
                         parsed_action.result,
-                        active_provider,
+                        helper_provider,
                         done_so_far=guard.done_so_far_items(),
                     )
                     if not is_done:
@@ -1071,30 +1097,32 @@ async def run_task(
                 active_session.page, include_screenshot=True
             )
 
-            # Loop-owned sub-goal verification (max 60 tokens, temp 0)
+            # Loop-owned sub-goal verification (skip extra LLM call on clear URL advance or unchanged step)
             if (
                 len(plan.subgoals) > 1
                 and plan.current_index < len(plan.subgoals) - 1
-                and (
+            ):
+                if res.ok and res.changed and after_snap.url != snapshot.url:
+                    plan.mark_done(plan.current_index + 1)
+                    dashboard.set_plan(plan)
+                elif res.changed and (
                     (step_num % 2 == 0)
                     or noop_res is not None
                     or (
                         res.ok
-                        and res.changed
                         and isinstance(
                             parsed_action, (TypeAction, SelectAction, ClickAction)
                         )
                     )
-                )
-            ):
-                if await verify_subgoal(
-                    plan.current_subgoal(),
-                    after_snap,
-                    active_provider,
-                    done_so_far=guard.done_so_far_items(),
                 ):
-                    plan.mark_done(plan.current_index + 1)
-                    dashboard.set_plan(plan)
+                    if await verify_subgoal(
+                        plan.current_subgoal(),
+                        after_snap,
+                        helper_provider,
+                        done_so_far=guard.done_so_far_items(),
+                    ):
+                        plan.mark_done(plan.current_index + 1)
+                        dashboard.set_plan(plan)
 
             # Error page auto-recovery
             if is_error_page(after_snap.url, after_snap.title, after_snap.visible_text):

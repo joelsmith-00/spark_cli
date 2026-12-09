@@ -49,12 +49,14 @@ def build_step_prompt(
     hints: Sequence[str] = (),
     done_so_far: Sequence[str] = (),
     no_effect_warning: Optional[str] = None,
-    max_total_tokens: int = 2400,
+    max_total_tokens: int = 2000,
+    snapshot_max_tokens: int = 1200,
+    history_steps: int = 3,
 ) -> str:
-    """Build a compact per-step USER prompt bounded strictly under ~2500 tokens.
+    """Build a compact per-step USER prompt bounded strictly under token budget.
 
-    Places CURRENT SUB-GOAL and DONE SO FAR at the top above the snapshot, and
-    trims action history first, then hints, then snapshot TEXT if needed.
+    Places CURRENT SUB-GOAL and DONE SO FAR at the top above the snapshot, keeps
+    history short (default 3 steps) and snapshot text capped (~1200 tokens).
     """
     max_chars = max_total_tokens * 4
     current_goal = plan.current_subgoal() or task
@@ -85,9 +87,9 @@ def build_step_prompt(
         sections.append(snap_prompt)
         return "\n\n".join(sections)
 
-    hist_slice = list(recent_actions[-5:])
+    hist_slice = list(recent_actions[-history_steps:]) if history_steps > 0 else []
     hint_slice = list(hints[:3])
-    snap_budget = 5600
+    snap_budget = max(1200, snapshot_max_tokens * 4)
     prompt = _assemble(hist_slice, hint_slice, snapshot.to_prompt(max_prompt_chars=snap_budget))
 
     # 1. Trim action history first

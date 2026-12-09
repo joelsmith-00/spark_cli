@@ -19,7 +19,6 @@ from rich.panel import Panel
 from rich.table import Table
 
 from spark_cli.config import SparkConfig, get_spark_home, load_config
-from spark_cli.safety.secrets import redact_secrets
 from spark_cli.ui.theme import BLUE, CYAN, DIM_GRAY, GREEN, ORANGE, RED, YELLOW, create_console
 
 FeatureState = Literal["ok", "unverified", "failing", "not_set_up"]
@@ -150,6 +149,8 @@ def _read_status_file() -> dict[str, Any]:
 
 
 def _write_status_file(payload: dict[str, Any]) -> None:
+    from spark_cli.safety.secrets import redact_secrets
+
     path = get_status_json_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = redact_secrets(json.dumps(payload, indent=2))
@@ -177,6 +178,8 @@ def save_cached_status_report(report: StatusReport, *, update_live: bool = False
         live_map = {}
 
     if update_live:
+        from spark_cli.safety.secrets import redact_secrets
+
         for feat in report.features:
             if feat.source == "live" and feat.id in LIVE_PROBE_URLS:
                 live_map[feat.id] = {
@@ -663,6 +666,8 @@ async def _probe_single_feature(
     except asyncio.TimeoutError:
         return "failing", f"Timed out after {timeout_s:.0f}s during read-only check", "Check network or run spark login google"
     except Exception as exc:
+        from spark_cli.safety.secrets import redact_secrets
+
         msg = redact_secrets(str(exc)).splitlines()[0][:120]
         return "failing", f"Probe failed: {msg}", "Run spark doctor to inspect browser state"
 

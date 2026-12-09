@@ -128,12 +128,11 @@ def get_theme_name(config: Any = None) -> str:
         if val in THEMES:
             return val
     try:
-        from spark_cli.config import get_config_path, load_config
+        from spark_cli.config_fast import load_config_fast
 
-        if get_config_path().is_file():
-            val = str(getattr(load_config(), "theme", "dark")).strip().lower()
-            if val in THEMES:
-                return val
+        val = str(getattr(load_config_fast(), "theme", "dark")).strip().lower()
+        if val in THEMES:
+            return val
     except Exception:
         pass
     return "dark"

@@ -15,33 +15,22 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
-from prompt_toolkit import PromptSession
-from prompt_toolkit.completion import Completer, Completion
-from prompt_toolkit.document import Document
-from prompt_toolkit.filters import Condition, has_completions
-from prompt_toolkit.formatted_text import FormattedText
-from prompt_toolkit.history import FileHistory
-from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
-from prompt_toolkit.layout.containers import (
-    ConditionalContainer,
-    FloatContainer,
-    HSplit,
-    Window,
-)
-from prompt_toolkit.output import ColorDepth
-from prompt_toolkit.styles import Style
-from prompt_toolkit.widgets import Frame
-from prompt_toolkit.widgets.base import Border
 from rich import box
+
+if TYPE_CHECKING:
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.completion import Completion
+    from prompt_toolkit.document import Document
+    from prompt_toolkit.formatted_text import FormattedText
+    from spark_cli.config import SparkConfig
 from rich.console import Console
 from rich.style import Style as RichStyle
 from rich.table import Table
 import typer
 
-from spark_cli.config import SparkConfig, ensure_spark_home, get_spark_home, load_config, set_config_value
-from spark_cli.safety.paths import check_path, list_allowed_roots
+from spark_cli.config_fast import get_spark_home_fast, load_config_fast
 from spark_cli.ui.anim import RunningAnimator
 from spark_cli.ui.theme import (
     BLUE,
@@ -63,6 +52,7 @@ _DEFAULT_RAG_COLLECTIONS: tuple[str, ...] = ("documents", "notes", "web", "code"
 SLASH_COMMANDS: dict[str, str] = {
     "/help": "Show grouped commands or search (/help [keyword])",
     "/status": "Show feature status screen (/status [--live] [--json])",
+    "/perf": "Measure startup, UI, Ollama & step latencies (/perf [--compare-models])",
     "/setup": "Interactive setup wizard (folders, Ollama model & safety)",
     "/theme": "Switch color theme (/theme dark | light | mono)",
     "/compact": "Toggle compact welcome banner (/compact [on|off])",
@@ -152,8 +142,17 @@ SUBCOMMANDS: dict[str, dict[str, str]] = {
 }
 
 
-def get_registered_slash_commands() -> dict[str, str]:
-    """Return slash commands merged dynamically with top-level CLI command descriptions."""
+_SLASH_CACHE_LOCK = threading.Lock()
+_SLASH_COMMANDS_CACHE: Optional[dict[str, str]] = None
+
+
+def get_registered_slash_commands(*, use_cache: bool = True) -> dict[str, str]:
+    """Return slash commands merged dynamically with top-level CLI command descriptions (cached)."""
+    global _SLASH_COMMANDS_CACHE
+    with _SLASH_CACHE_LOCK:
+        if use_cache and _SLASH_COMMANDS_CACHE is not None:
+            return _SLASH_COMMANDS_CACHE
+
     merged = dict(SLASH_COMMANDS)
     try:
         import click
@@ -175,16 +174,36 @@ def get_registered_slash_commands() -> dict[str, str]:
                     merged[slash_name] = raw_help or f"Run `spark {cname}`"
     except Exception:
         pass
+    with _SLASH_CACHE_LOCK:
+        _SLASH_COMMANDS_CACHE = merged
     return merged
 
 
-class SlashCommandCompleter(Completer):
-    """Autocomplete slash commands (from registry) and their subcommands with descriptions."""
+def refresh_slash_cache_async() -> None:
+    """Warm dynamic slash command cache in a background daemon thread without blocking startup."""
+    with _SLASH_CACHE_LOCK:
+        if _SLASH_COMMANDS_CACHE is not None:
+            return
+    t = threading.Thread(
+        target=lambda: get_registered_slash_commands(use_cache=False),
+        daemon=True,
+        name="spark-slash-cache",
+    )
+    t.start()
+
+
+class SlashCommandCompleter:
+    """Autocomplete slash commands (from registry cache, cap 50) and their subcommands."""
+
+    def __init__(self, max_results: int = 50) -> None:
+        self.max_results = min(max(1, max_results), 50)
 
     def get_completions(
-        self, document: Document, complete_event: object
-    ) -> Iterable[Completion]:
-        """Yield completions when the input begins with '/'."""
+        self, document: "Document", complete_event: object
+    ) -> Iterable["Completion"]:
+        """Yield up to 50 completions when the input begins with '/'."""
+        from prompt_toolkit.completion import Completion
+
         text = document.text_before_cursor
         stripped = text.lstrip()
         if not stripped.startswith("/"):
@@ -195,7 +214,8 @@ class SlashCommandCompleter(Completer):
         # Completing top-level slash command (no space yet)
         if len(parts) == 1:
             prefix = parts[0].lower()
-            commands = get_registered_slash_commands()
+            commands = get_registered_slash_commands(use_cache=True)
+            yielded = 0
             for cmd in sorted(commands):
                 if cmd.startswith(prefix):
                     yield Completion(
@@ -203,6 +223,9 @@ class SlashCommandCompleter(Completer):
                         start_position=-len(parts[0]),
                         display_meta=commands[cmd],
                     )
+                    yielded += 1
+                    if yielded >= self.max_results:
+                        break
             return
 
         cmd = parts[0].lower()
@@ -212,6 +235,9 @@ class SlashCommandCompleter(Completer):
             sub = parts[1].lower()
             cur = parts[2].lower()
             if cmd == "/config" and sub == "set":
+                from spark_cli.config import SparkConfig
+
+                yielded = 0
                 for key in sorted(SparkConfig.model_fields.keys()):
                     if key.startswith(cur):
                         yield Completion(
@@ -219,6 +245,9 @@ class SlashCommandCompleter(Completer):
                             start_position=-len(parts[2]),
                             display_meta="config key",
                         )
+                        yielded += 1
+                        if yielded >= self.max_results:
+                            break
             elif cmd == "/rag" and sub == "clear":
                 for col in (*_DEFAULT_RAG_COLLECTIONS, "all"):
                     if col.startswith(cur):
@@ -258,29 +287,41 @@ def _fuzzy_score(query: str, text: str) -> Optional[int]:
     return 100 + pos
 
 
-class AtFileCompleter(Completer):
-    """Autocomplete `@path` mentions from Stage 8I index or allowlisted directories only."""
+class AllowlistedFileCache:
+    """In-memory cache of allowlisted file Paths refreshed asynchronously with 150ms debounce."""
 
-    def __init__(self, max_results: int = 20) -> None:
-        self.max_results = max_results
+    def __init__(self, debounce_s: float = 0.15, ttl_s: float = 15.0) -> None:
+        self.debounce_s = debounce_s
+        self.ttl_s = ttl_s
+        self._lock = threading.Lock()
+        self._cache_key: Optional[tuple[str, int]] = None
+        self._files: list[Path] = []
+        self._loaded_at: float = 0.0
+        self._timer: Optional[threading.Timer] = None
 
-    def _collect_allowlisted_candidates(self, fragment: str) -> list[Path]:
-        """Return candidate allowlisted Paths matching ``fragment`` via index DB or shallow root walk."""
+    @staticmethod
+    def _access_mtime_ns(spark_home: str) -> int:
+        p = Path(spark_home) / "access.toml"
+        try:
+            return p.stat().st_mtime_ns
+        except OSError:
+            return -1
+
+    @staticmethod
+    def _scan_now(roots_tuple: tuple[str, ...]) -> list[Path]:
+        root_paths: list[Path] = []
+        for r in roots_tuple:
+            try:
+                root_paths.append(Path(r).expanduser().resolve())
+            except OSError:
+                continue
+
         candidates: list[Path] = []
         seen: set[str] = set()
 
-        def _try_add(p: Path) -> None:
-            try:
-                resolved = check_path(p, mode="read")
-            except PermissionError:
-                return
-            if resolved.is_file() and not resolved.name.startswith("."):
-                s = str(resolved)
-                if s not in seen:
-                    seen.add(s)
-                    candidates.append(resolved)
+        def _is_under_roots(resolved: Path) -> bool:
+            return any(resolved == rt or resolved.is_relative_to(rt) for rt in root_paths)
 
-        # 1. Try Stage 8I local SQLite index first (fast, zero-LLM)
         try:
             from spark_cli.index.store import IndexStore, get_index_db_path
 
@@ -288,30 +329,107 @@ class AtFileCompleter(Completer):
             if dbp.exists():
                 with IndexStore(dbp) as store:
                     rows = store._conn.execute(
-                        "SELECT path FROM files ORDER BY modified DESC LIMIT 250"
+                        "SELECT path FROM files ORDER BY modified DESC LIMIT 1000"
                     ).fetchall()
                 for row in rows:
-                    _try_add(Path(str(row[0])))
+                    p = Path(str(row[0]))
+                    name = p.name
+                    if not name or name.startswith("."):
+                        continue
+                    try:
+                        rp = p.resolve()
+                    except OSError:
+                        continue
+                    if _is_under_roots(rp):
+                        s = str(rp)
+                        if s not in seen:
+                            seen.add(s)
+                            candidates.append(rp)
         except Exception:
             pass
 
-        # 2. Fallback / supplement: walk allowlisted roots directly (bounded for speed)
-        if len(candidates) < self.max_results:
-            for root_str in list_allowed_roots():
-                root = Path(root_str).expanduser()
+        if len(candidates) < 250:
+            for root in root_paths:
                 if not root.exists() or not root.is_dir():
                     continue
                 for dirpath, dirnames, filenames in os.walk(root):
-                    dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in ("node_modules", ".git", ".venv", "__pycache__")]
+                    dirnames[:] = [
+                        d
+                        for d in dirnames
+                        if not d.startswith(".") and d not in ("node_modules", ".git", ".venv", "__pycache__")
+                    ]
                     for fname in filenames:
                         if fname.startswith("."):
                             continue
-                        _try_add(Path(dirpath) / fname)
-                        if len(candidates) >= 250:
+                        p = Path(dirpath) / fname
+                        s = str(p)
+                        if s not in seen:
+                            seen.add(s)
+                            candidates.append(p)
+                        if len(candidates) >= 1000:
                             break
-                    if len(candidates) >= 250:
+                    if len(candidates) >= 1000:
                         break
+        return candidates
 
+    def refresh_now(self) -> list[Path]:
+        """Synchronously rebuild the in-memory allowlisted file snapshot once."""
+        from spark_cli.safety.paths import list_allowed_roots
+
+        spark_home = str(get_spark_home_fast())
+        mtime_ns = self._access_mtime_ns(spark_home)
+        roots = tuple(sorted(list_allowed_roots()))
+        items = self._scan_now(roots)
+        with self._lock:
+            self._cache_key = (spark_home, mtime_ns)
+            self._files = items
+            self._loaded_at = time.monotonic()
+            return list(items)
+
+    def schedule_refresh(self) -> None:
+        """Schedule a 150ms-debounced background refresh without blocking keystrokes."""
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+
+            def _bg() -> None:
+                try:
+                    self.refresh_now()
+                except Exception:
+                    pass
+
+            self._timer = threading.Timer(self.debounce_s, _bg)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def get_candidates(self) -> list[Path]:
+        """Return cached files immediately on keystrokes; only prime synchronously on cold miss."""
+        spark_home = str(get_spark_home_fast())
+        mtime_ns = self._access_mtime_ns(spark_home)
+        key = (spark_home, mtime_ns)
+        with self._lock:
+            if self._cache_key == key:
+                stale = (time.monotonic() - self._loaded_at) > self.ttl_s
+                snap = list(self._files)
+                if stale:
+                    self.schedule_refresh()
+                return snap
+        return self.refresh_now()
+
+
+_GLOBAL_FILE_CACHE = AllowlistedFileCache(debounce_s=0.15, ttl_s=15.0)
+
+
+class AtFileCompleter:
+    """Autocomplete `@path` mentions strictly from cached allowlisted files (cap 50, zero keystroke I/O)."""
+
+    def __init__(self, max_results: int = 50, file_cache: Optional[AllowlistedFileCache] = None) -> None:
+        self.max_results = min(max(1, max_results), 50)
+        self._cache = file_cache or _GLOBAL_FILE_CACHE
+
+    def _collect_allowlisted_candidates(self, fragment: str) -> list[Path]:
+        """Filter cached allowlisted file paths in memory (never hits disk or DB on keystroke)."""
+        candidates = self._cache.get_candidates()
         if not fragment.strip():
             return candidates[: self.max_results]
 
@@ -324,9 +442,11 @@ class AtFileCompleter(Completer):
         return [p for _, p in scored[: self.max_results]]
 
     def get_completions(
-        self, document: Document, complete_event: object
-    ) -> Iterable[Completion]:
+        self, document: "Document", complete_event: object
+    ) -> Iterable["Completion"]:
         """Yield `@/abs/path` completions when current token begins with '@'."""
+        from prompt_toolkit.completion import Completion
+
         before = document.text_before_cursor
         m = re.search(r"(?:^|\s)(@[^\s]*)$", before)
         if not m:
@@ -348,7 +468,7 @@ class AtFileCompleter(Completer):
             )
 
 
-class SparkCompleter(Completer):
+class SparkCompleter:
     """Unified completer dispatching `@` file mentions and `/` registry commands."""
 
     def __init__(self) -> None:
@@ -356,8 +476,8 @@ class SparkCompleter(Completer):
         self._at = AtFileCompleter()
 
     def get_completions(
-        self, document: Document, complete_event: object
-    ) -> Iterable[Completion]:
+        self, document: "Document", complete_event: object
+    ) -> Iterable["Completion"]:
         text = document.text_before_cursor
         if text.lstrip().startswith("/"):
             yield from self._slash.get_completions(document, complete_event)
@@ -367,6 +487,8 @@ class SparkCompleter(Completer):
 
 def resolve_at_file_mentions(line: str, console: Console) -> tuple[str, bool]:
     """Expand ``@path`` mentions to allowlisted absolute paths; refuse disallowed paths safely."""
+    from spark_cli.safety.paths import check_path
+
     pattern = re.compile(r'(?:(?<=^)|(?<=\s))@("[^"]+"|\S+)')
     matches = list(pattern.finditer(line))
     if not matches:
@@ -395,28 +517,58 @@ def resolve_at_file_mentions(line: str, console: Console) -> tuple[str, bool]:
 
 
 class ToolbarStatusCache:
-    """Non-blocking background status cache for Ollama connectivity and git branch/dirty state."""
+    """Non-blocking background status cache for Ollama, git, queue/schedule counts, and warm-up."""
 
     def __init__(self, host: str = "http://localhost:11434", interval_s: float = 15.0) -> None:
         self.host = host
         self.interval_s = interval_s
         self.ollama_ok: bool = False
         self.git_label: str = ""
+        self.queue_cnt: int = 0
+        self.sched_cnt: int = 0
+        self.warmup_status: str = ""  # "", "warming", "ready"
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._started = False
 
+    def set_warmup_status(self, status: str) -> None:
+        with self._lock:
+            self.warmup_status = status
+
     def _poll_once(self) -> None:
         from spark_cli.ui.welcome import check_ollama_connected, format_cwd_tilde, get_git_status_summary
 
-        ok = check_ollama_connected(self.host, timeout=0.8)
+        ok = check_ollama_connected(self.host, timeout=0.6)
         cwd_txt = format_cwd_tilde()
         branch, changed = get_git_status_summary()
         git_str = f"{cwd_txt} ({branch}{'*' if changed > 0 else ''})" if branch else cwd_txt
+
+        spark_home = get_spark_home_fast()
+        q_cnt = 0
+        q_dir = spark_home / "queues"
+        if q_dir.is_dir():
+            try:
+                q_cnt = sum(1 for p in q_dir.iterdir() if p.is_dir())
+            except OSError:
+                q_cnt = 0
+
+        s_cnt = 0
+        sched_file = spark_home / "schedule.toml"
+        if sched_file.is_file():
+            try:
+                import tomllib
+
+                sdata = tomllib.loads(sched_file.read_text(encoding="utf-8"))
+                s_cnt = sum(1 for s in (sdata.get("schedules") or []) if s.get("enabled", True))
+            except Exception:
+                s_cnt = 0
+
         with self._lock:
             self.ollama_ok = ok
             self.git_label = git_str
+            self.queue_cnt = q_cnt
+            self.sched_cnt = s_cnt
 
     def start(self) -> None:
         if self._started:
@@ -437,9 +589,9 @@ class ToolbarStatusCache:
     def stop(self) -> None:
         self._stop_event.set()
 
-    def snapshot(self) -> tuple[bool, str]:
+    def snapshot(self) -> tuple[bool, str, int, int, str]:
         with self._lock:
-            return self.ollama_ok, self.git_label
+            return self.ollama_ok, self.git_label, self.queue_cnt, self.sched_cnt, self.warmup_status
 
 
 def _get_console() -> Console:
@@ -458,46 +610,51 @@ def _split_tokens(text: str) -> list[str]:
 class InteractiveSession:
     """Stateful controller for Spark's interactive CLI prompt."""
 
-    def __init__(self, console: Optional[Console] = None, *, config: Optional[SparkConfig] = None) -> None:
+    def __init__(self, console: Optional[Console] = None, *, config: Optional["SparkConfig"] = None) -> None:
         """Initialize session helpers and non-blocking toolbar status cache."""
-        ensure_spark_home()
+        home = get_spark_home_fast()
+        home.mkdir(parents=True, exist_ok=True)
         self.console = console or _get_console()
-        self.history_path: Path = get_spark_home() / "history.txt"
-        self._explicit_config: Optional[SparkConfig] = config
+        self.history_path: Path = home / "history.txt"
+        self._explicit_config: Optional[Any] = config
         self._compact_mode: bool = False
-        cfg = config or load_config()
+        cfg = config or load_config_fast()
         self._toolbar_cache = ToolbarStatusCache(host=cfg.ollama_host, interval_s=15.0)
         anim_on = bool(getattr(cfg, "animation", True)) and sys.stdin.isatty() and sys.stdout.isatty()
         self._animator = RunningAnimator(enabled=anim_on, fps=6.0)
 
-    def render_bottom_toolbar(self, *, width: Optional[int] = None) -> FormattedText:
-        """Build the live status bar strictly from non-blocking cached state (<5ms)."""
+    def start_model_warmup(self) -> None:
+        """Warm the configured Ollama model in a background thread (silent on failure)."""
+        cfg = self._explicit_config or load_config_fast()
+        if (cfg.provider or "ollama").lower().strip() != "ollama":
+            return
+        self._toolbar_cache.set_warmup_status("warming")
+
+        def _bg_warmup() -> None:
+            try:
+                from spark_cli.providers.ollama import OllamaProvider
+
+                prov = OllamaProvider(
+                    model=cfg.model,
+                    embed_model=cfg.embed_model,
+                    host=cfg.ollama_host,
+                )
+                ok = prov.warmup(keep_alive=getattr(cfg, "keep_alive", "30m"), timeout=6.0)
+                self._toolbar_cache.set_warmup_status("ready" if ok else "")
+            except Exception:
+                self._toolbar_cache.set_warmup_status("")
+
+        t = threading.Thread(target=_bg_warmup, daemon=True, name="spark-model-warmup")
+        t.start()
+
+    def render_bottom_toolbar(self, *, width: Optional[int] = None) -> "FormattedText":
+        """Build the live status bar strictly from non-blocking cached state (<1ms)."""
+        from prompt_toolkit.formatted_text import FormattedText
         from spark_cli.ui.welcome import format_cwd_tilde
 
-        ollama_ok, cached_git = self._toolbar_cache.snapshot()
+        ollama_ok, cached_git, queue_cnt, sched_cnt, warmup_st = self._toolbar_cache.snapshot()
         left = cached_git or format_cwd_tilde()
-        cfg = self._explicit_config or load_config()
-
-        # Fast local queue/schedule counts without heavy module imports
-        spark_home = get_spark_home()
-        q_dir = spark_home / "queues"
-        queue_cnt = 0
-        if q_dir.exists():
-            try:
-                queue_cnt = sum(1 for p in q_dir.iterdir() if p.is_dir())
-            except OSError:
-                queue_cnt = 0
-
-        sched_cnt = 0
-        sched_file = spark_home / "schedule.toml"
-        if sched_file.exists():
-            try:
-                import tomllib
-
-                sdata = tomllib.loads(sched_file.read_text(encoding="utf-8"))
-                sched_cnt = sum(1 for s in (sdata.get("schedules") or []) if s.get("enabled", True))
-            except Exception:
-                sched_cnt = 0
+        cfg = self._explicit_config or load_config_fast()
 
         eff_width = width or self.console.width
         dot_style = f"fg:{GREEN}" if ollama_ok else f"fg:{RED}"
@@ -510,6 +667,9 @@ class InteractiveSession:
             sym_style = f"fg:{anim_frame.color}" if anim_frame.color else "class:toolbar.mid"
             spin_part = f" {anim_frame.spinner}" if anim_frame.spinner else ""
             fragments.append((sym_style, f"{anim_frame.symbol}{spin_part} {anim_frame.label}  "))
+            fragments.append(("class:toolbar.sep", "│  "))
+        elif warmup_st == "warming":
+            fragments.append(("class:toolbar.right", "model warming up...  "))
             fragments.append(("class:toolbar.sep", "│  "))
 
         right = (
@@ -529,15 +689,12 @@ class InteractiveSession:
 
     def print_help(self, query: Optional[str] = None) -> None:
         """Display grouped slash commands (optionally filtered by search ``query``)."""
-        cfg = self._explicit_config or load_config()
+        cfg = self._explicit_config or load_config_fast()
         palette = get_theme_palette(config=cfg)
         q = (query or "").strip().lower()
 
         groups: tuple[tuple[str, tuple[str, ...]], ...] = (
-            (
-                "Session & UI",
-                ("/help", "/status", "/setup", "/theme", "/compact", "/anim", "/shortcuts", "/clear", "/exit"),
-            ),
+                ("Session & UI", ("/help", "/status", "/perf", "/setup", "/theme", "/compact", "/anim", "/shortcuts", "/clear", "/exit")),
             (
                 "Diagnostics & Config",
                 ("/doctor", "/models", "/config", "/rag", "/ask"),
@@ -601,7 +758,7 @@ class InteractiveSession:
 
     def print_shortcuts(self) -> None:
         """Render concise interactive keyboard & prompt shortcuts cheat sheet."""
-        cfg = self._explicit_config or load_config()
+        cfg = self._explicit_config or load_config_fast()
         palette = get_theme_palette(config=cfg)
         tbl = Table(
             title=f"[bold {palette.cyan}]Spark Prompt Shortcuts[/]",
@@ -684,7 +841,7 @@ class InteractiveSession:
             return True
 
         if cmd == "/theme":
-            cfg_now = self._explicit_config or load_config()
+            cfg_now = self._explicit_config or load_config_fast()
             if not args:
                 pal = get_theme_palette(config=cfg_now)
                 self.console.print(
@@ -693,6 +850,8 @@ class InteractiveSession:
                 return True
             target_theme = args[0].strip().lower()
             try:
+                from spark_cli.config import set_config_value
+
                 updated_cfg, _ = set_config_value("theme", target_theme)
                 if self._explicit_config is not None:
                     self._explicit_config = updated_cfg
@@ -711,12 +870,12 @@ class InteractiveSession:
                 self._compact_mode = False
             else:
                 self._compact_mode = not self._compact_mode
-            cfg_now = self._explicit_config or load_config()
+            cfg_now = self._explicit_config or load_config_fast()
             self.console.print(build_welcome_panel(config=cfg_now, width=self.console.width, compact=self._compact_mode))
             return True
 
         if cmd == "/anim":
-            cfg_now = self._explicit_config or load_config()
+            cfg_now = self._explicit_config or load_config_fast()
             pal = get_theme_palette(config=cfg_now)
             if not args:
                 state_str = "on" if getattr(cfg_now, "animation", True) else "off"
@@ -728,6 +887,8 @@ class InteractiveSession:
             if raw_val not in ("on", "off", "true", "false", "1", "0"):
                 self.console.print("[bold red]✘ Invalid animation setting.[/bold red] Use `/anim on` or `/anim off`.")
                 return True
+            from spark_cli.config import set_config_value
+
             updated_cfg, typed_val = set_config_value("animation", raw_val)
             if self._explicit_config is not None:
                 self._explicit_config = updated_cfg
@@ -740,6 +901,19 @@ class InteractiveSession:
             return True
 
         try:
+            if cmd == "/perf":
+                from spark_cli.perf import compare_models_benchmark, render_perf_report, run_perf_suite
+
+                if "--compare-models" in args:
+                    compare_models_benchmark(console=self.console)
+                    return True
+                rep = run_perf_suite(skip_llm="--skip-llm" in args)
+                if "--json" in args:
+                    self.console.print_json(rep.model_dump_json())
+                else:
+                    render_perf_report(rep, console=self.console)
+                return True
+
             if cmd == "/setup":
                 from spark_cli.main import setup_cmd
 
@@ -1424,8 +1598,32 @@ class InteractiveSession:
             return True
         return self.handle_task_input(expanded)
 
-    def create_prompt_session(self) -> PromptSession[str]:
+    def create_prompt_session(self) -> "PromptSession[str]":
         """Build a configured multiline prompt_toolkit PromptSession with rounded blue box and toolbar."""
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.completion import Completer, ThreadedCompleter
+        from prompt_toolkit.filters import has_completions
+        from prompt_toolkit.formatted_text import FormattedText
+        from prompt_toolkit.history import FileHistory
+        from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+        from prompt_toolkit.layout.containers import (
+            ConditionalContainer,
+            FloatContainer,
+            HSplit,
+            Window,
+        )
+        from prompt_toolkit.output import ColorDepth
+        from prompt_toolkit.styles import Style
+        from prompt_toolkit.widgets import Frame
+        from prompt_toolkit.widgets.base import Border
+
+        class _PTCompleterAdapter(Completer):
+            def __init__(self, inner: SparkCompleter) -> None:
+                self._inner = inner
+
+            def get_completions(self, document: Any, complete_event: Any) -> Iterable[Any]:
+                return self._inner.get_completions(document, complete_event)
+
         kb = KeyBindings()
 
         @kb.add("c-c")
@@ -1501,7 +1699,7 @@ class InteractiveSession:
             placeholder=placeholder,
             multiline=True,
             history=FileHistory(str(self.history_path)),
-            completer=SparkCompleter(),
+            completer=ThreadedCompleter(_PTCompleterAdapter(SparkCompleter())),
             complete_while_typing=True,
             reserve_space_for_menu=0,
             key_bindings=kb,
@@ -1549,6 +1747,9 @@ class InteractiveSession:
             prompt_fn: Optional callable returning the next input line (used for testing).
         """
         if prompt_fn is None:
+            refresh_slash_cache_async()
+            _GLOBAL_FILE_CACHE.schedule_refresh()
+            self.start_model_warmup()
             if sys.stdin.isatty():
                 pt_session = self.create_prompt_session()
                 prompt_fn = pt_session.prompt

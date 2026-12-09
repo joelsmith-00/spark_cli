@@ -12,19 +12,22 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
+from urllib.parse import urlparse
 
-import httpx
 from rich import box
 from rich.console import Console
-from rich.live import Live
 from rich.panel import Panel
 from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
 from spark_cli import __version__
-from spark_cli.config import SparkConfig, get_config_path, load_config
+from spark_cli.config_fast import (
+    get_config_path_fast,
+    get_spark_home_fast,
+    load_config_fast,
+)
 from spark_cli.ui.theme import (
     BOLT_GRADIENT,
     LOGO_GRADIENT,
@@ -121,19 +124,119 @@ def get_git_commit() -> str:
     return "dev"
 
 
-def check_ollama_connected(host: str, timeout: float = 1.0) -> bool:
+def _fast_git_branch(cwd: Optional[Path] = None) -> Optional[str]:
+    """Read current git branch directly from .git/HEAD without spawning a subprocess."""
+    cur = (cwd or Path.cwd()).expanduser().resolve()
+    for d in (cur, *cur.parents):
+        dot_git = d / ".git"
+        if dot_git.is_dir():
+            head = dot_git / "HEAD"
+            if head.is_file():
+                try:
+                    raw = head.read_text(encoding="utf-8", errors="ignore").strip()
+                    if raw.startswith("ref: "):
+                        return raw.rsplit("/", 1)[-1]
+                    return raw[:7] if raw else None
+                except OSError:
+                    return None
+        elif dot_git.is_file():
+            return None
+    return None
+
+
+def _fast_git_commit() -> str:
+    """Read short commit hash directly from .git without spawning subprocess, falling back to 'dev'."""
+    repo_root = Path(__file__).resolve().parents[2]
+    head = repo_root / ".git" / "HEAD"
+    if head.is_file():
+        try:
+            raw = head.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw.startswith("ref: "):
+                ref_path = repo_root / ".git" / raw[5:].strip()
+                if ref_path.is_file():
+                    sha = ref_path.read_text(encoding="utf-8", errors="ignore").strip()
+                    if sha:
+                        return sha[:7]
+            elif len(raw) >= 7:
+                return raw[:7]
+        except OSError:
+            pass
+    return "dev"
+
+
+def _count_recipes_fast() -> int:
+    """Count builtin recipes + user YAML recipes without importing heavy recipe modules."""
+    cnt = 19
+    rdir = get_spark_home_fast() / "recipes"
+    if rdir.is_dir():
+        try:
+            cnt += sum(1 for p in rdir.iterdir() if p.suffix.lower() in (".yaml", ".yml"))
+        except OSError:
+            pass
+    return cnt
+
+
+def _count_plugins_fast() -> int:
+    """Count enabled plugins cleanly from registry.json without heavy imports."""
+    import json
+
+    reg = get_spark_home_fast() / "plugins" / "registry.json"
+    if not reg.is_file():
+        return 0
+    try:
+        data = json.loads(reg.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return sum(1 for v in data.values() if isinstance(v, dict) and v.get("enabled"))
+    except Exception:
+        pass
+    return 0
+
+
+def __getattr__(name: str) -> Any:
+    if name == "httpx":
+        import httpx as _httpx
+
+        globals()["httpx"] = _httpx
+        return _httpx
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def check_ollama_connected(host: str, timeout: float = 0.25) -> bool:
     """Check whether the local Ollama server is reachable within timeout.
 
     Args:
         host: Base URL of the Ollama server.
-        timeout: HTTP timeout in seconds (default 1.0s).
+        timeout: HTTP timeout in seconds (default 0.25s).
 
     Returns:
         True if Ollama responds with HTTP 200, False otherwise.
     """
+    if "httpx" in globals() or "httpx" in sys.modules:
+        mod = globals().get("httpx") or sys.modules["httpx"]
+        try:
+            resp = mod.get(f"{host.rstrip('/')}/api/tags", timeout=timeout)
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    import http.client
+
     try:
-        resp = httpx.get(f"{host.rstrip('/')}/api/tags", timeout=timeout)
-        return resp.status_code == 200
+        parsed = urlparse(host)
+        conn_cls = (
+            http.client.HTTPSConnection
+            if parsed.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        netloc = parsed.netloc or "localhost:11434"
+        conn = conn_cls(netloc, timeout=timeout)
+        try:
+            conn.request("GET", "/api/tags")
+            resp = conn.getresponse()
+            resp.read(64)
+            return resp.status == 200
+        finally:
+            conn.close()
     except Exception:
         return False
 
@@ -235,29 +338,36 @@ def _status_line(dot_color: str, label: str, value: str, dim_color: str) -> Text
 
 
 def build_welcome_panel(
-    config: Optional[SparkConfig] = None,
+    config: Optional[Any] = None,
     width: Optional[int] = None,
     ollama_connected: Optional[bool] = None,
     commit_hash: Optional[str] = None,
     cwd: Optional[Path] = None,
-    title_visible_lines: int = len(SPARK_TITLE_ART),
+    title_visible_lines: int = len(SPARK_LETTERS_GRID),
     bolt_colors: Optional[Sequence[str]] = None,
     shadow_color: Optional[str] = None,
     compact: Optional[bool] = None,
+    non_blocking: bool = False,
 ) -> Panel:
     """Construct the rounded Spark v11 welcome screen panel (compact under 80 columns)."""
-    first_run = not get_config_path().is_file()
-    cfg = config or load_config()
+    first_run = not get_config_path_fast().is_file()
+    cfg = config or load_config_fast()
     palette: ThemePalette = get_theme_palette(config=cfg)
     effective_width = width if width is not None else create_console().width
     use_compact = bool(compact) if compact is not None else (effective_width < 80)
 
     if ollama_connected is None:
-        ollama_connected = check_ollama_connected(cfg.ollama_host, timeout=1.0)
+        if non_blocking:
+            ollama_connected = False
+        else:
+            ollama_connected = check_ollama_connected(cfg.ollama_host, timeout=0.25)
 
-    commit = commit_hash if commit_hash is not None else get_git_commit()
+    commit = commit_hash if commit_hash is not None else (_fast_git_commit() if non_blocking else get_git_commit())
     cwd_display = format_cwd_tilde(cwd)
-    branch, changed_count = get_git_status_summary(cwd)
+    if non_blocking:
+        branch, changed_count = _fast_git_branch(cwd), 0
+    else:
+        branch, changed_count = get_git_status_summary(cwd)
 
     content = Table.grid(expand=True)
 
@@ -313,17 +423,8 @@ def build_welcome_panel(
     safe_dot = palette.green if cfg.safe_mode else palette.yellow
     content.add_row(_status_line(safe_dot, "Safe mode", safe_str, palette.dim_gray))
 
-    # Counts for "Using:" metadata line (fast, non-blocking)
-    try:
-        from spark_cli.recipes.registry import list_all_recipes
-        recipes_cnt = len(list_all_recipes())
-    except Exception:
-        recipes_cnt = 0
-    try:
-        from spark_cli.plugins.manager import list_plugins
-        plugins_enabled_cnt = sum(1 for p in list_plugins() if p.get("enabled"))
-    except Exception:
-        plugins_enabled_cnt = 0
+    recipes_cnt = _count_recipes_fast()
+    plugins_enabled_cnt = _count_plugins_fast()
 
     using_line = Text()
     using_line.append("Using: ", style=Style(color=palette.dim_gray, bold=True))
@@ -333,12 +434,23 @@ def build_welcome_panel(
     )
     content.add_row(using_line)
 
-    try:
-        from spark_cli.status import get_cached_status_summary
+    cached_status = "19 features tracked · run /status"
+    if "spark_cli.status" in sys.modules:
+        try:
+            cached_status = sys.modules["spark_cli.status"].get_cached_status_summary()
+        except Exception:
+            pass
+    else:
+        import json
 
-        cached_status = get_cached_status_summary()
-    except Exception:
-        cached_status = "19 features tracked · run /status"
+        st_path = get_spark_home_fast() / "status.json"
+        if st_path.is_file():
+            try:
+                st_data = json.loads(st_path.read_text(encoding="utf-8"))
+                if isinstance(st_data, dict) and st_data.get("last_summary"):
+                    cached_status = str(st_data["last_summary"]).strip()
+            except Exception:
+                pass
     status_summary_line = Text()
     status_summary_line.append("Status: ", style=Style(color=palette.dim_gray, bold=True))
     status_summary_line.append(cached_status, style=Style(color=palette.cyan))
@@ -375,8 +487,9 @@ def build_welcome_panel(
 def show_welcome(
     console: Optional[Console] = None,
     no_anim: bool = False,
-    config: Optional[SparkConfig] = None,
+    config: Optional[Any] = None,
     compact: Optional[bool] = None,
+    non_blocking: bool = False,
 ) -> None:
     """Display the Spark welcome screen with optional ~0.5s TTY intro animation.
 
@@ -385,12 +498,12 @@ def show_welcome(
     """
     no_color_env = is_no_color()
     target_console = console or create_console()
-    first_run = not get_config_path().is_file()
-    cfg = config or load_config()
+    first_run = not get_config_path_fast().is_file()
+    cfg = config or load_config_fast()
     palette = get_theme_palette(config=cfg)
 
-    ollama_ok = check_ollama_connected(cfg.ollama_host, timeout=1.0)
-    commit = get_git_commit()
+    ollama_ok: Optional[bool] = False if non_blocking else check_ollama_connected(cfg.ollama_host, timeout=0.25)
+    commit = _fast_git_commit() if non_blocking else get_git_commit()
     width = target_console.width
     use_compact = bool(compact) if compact is not None else (width < 80)
 
@@ -423,6 +536,8 @@ def show_welcome(
         return
 
     # ~0.5s intro: bolt flashes yellow -> white -> yellow -> orange
+    from rich.live import Live
+
     bolt_frames = [
         ((palette.yellow, palette.orange), palette.shadow_orange, 0.12),
         (("#FFFFFF", "#FFFFFF"), palette.yellow, 0.12),
