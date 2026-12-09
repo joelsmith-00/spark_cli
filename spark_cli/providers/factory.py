@@ -7,7 +7,6 @@ fallback to local Ollama when cloud API keys are missing.
 from __future__ import annotations
 
 import os
-import warnings
 from typing import Optional
 from rich.console import Console
 

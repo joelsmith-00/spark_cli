@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import re
 import shlex
-import shutil
 import sys
 import threading
 import time
@@ -917,7 +916,7 @@ class InteractiveSession:
             if cmd == "/setup":
                 from spark_cli.main import setup_cmd
 
-                setup_cmd()
+                setup_cmd(non_interactive=False)
                 return True
 
             if cmd == "/status":
@@ -1129,7 +1128,14 @@ class InteractiveSession:
 
             if cmd == "/runs":
                 if not args:
-                    list_runs_cmd(ctx=None)
+                    list_runs_cmd(
+                        ctx=None,
+                        success=None,
+                        since=None,
+                        recipe=None,
+                        search=None,
+                        limit=20,
+                    )
                 elif args[0].lower() == "show" and len(args) >= 2:
                     show_run_cmd(run_id=args[1])
                 else:
@@ -1313,7 +1319,15 @@ class InteractiveSession:
                             i += 2
                         else:
                             i += 1
-                    files_find_cmd(path=target_p, ext=ext_v, min_size=min_v, glob_pat=glob_v)
+                    files_find_cmd(
+                        path=target_p,
+                        ext=ext_v,
+                        min_size=min_v,
+                        max_size=None,
+                        name=None,
+                        glob_pat=glob_v,
+                        no_recursive=False,
+                    )
                 elif sub == "trash" and rest:
                     yes_v = "--yes" in rest or "-y" in rest
                     p_list = [r for r in rest if r not in ("--yes", "-y")]
@@ -1461,7 +1475,13 @@ class InteractiveSession:
         except (typer.Exit, SystemExit):
             # Existing CLI commands exit with typer.Exit on errors; keep interactive session alive.
             return True
+        except KeyboardInterrupt:
+            self.console.print("[yellow]Cancelled.[/yellow]")
+            return True
         except Exception as exc:
+            if type(exc).__name__ == "Abort":
+                self.console.print("[yellow]Cancelled.[/yellow]")
+                return True
             render_friendly_error(
                 self.console,
                 exc,
@@ -1654,7 +1674,7 @@ class InteractiveSession:
             pass
 
         no_color = is_no_color()
-        cfg_now = self._explicit_config or load_config()
+        cfg_now = self._explicit_config or load_config_fast()
         pal = get_theme_palette(config=cfg_now)
         style = (
             Style.from_dict({})
