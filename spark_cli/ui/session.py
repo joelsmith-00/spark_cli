@@ -51,6 +51,7 @@ _DEFAULT_RAG_COLLECTIONS: tuple[str, ...] = ("documents", "notes", "web", "code"
 SLASH_COMMANDS: dict[str, str] = {
     "/help": "Show grouped commands or search (/help [keyword])",
     "/status": "Show feature status screen (/status [--live] [--json])",
+    "/verify": "Run one-by-one feature verification (/verify [--only <feature>] [--list])",
     "/perf": "Measure startup, UI, Ollama & step latencies (/perf [--compare-models])",
     "/setup": "Interactive setup wizard (folders, Ollama model & safety)",
     "/theme": "Switch color theme (/theme dark | light | mono)",
@@ -699,7 +700,7 @@ class InteractiveSession:
         q = (query or "").strip().lower()
 
         groups: tuple[tuple[str, tuple[str, ...]], ...] = (
-            ("Session & UI", ("/help", "/status", "/perf", "/setup", "/theme", "/compact", "/logo", "/anim", "/shortcuts", "/clear", "/exit")),
+                ("Session & UI", ("/help", "/status", "/verify", "/perf", "/setup", "/theme", "/compact", "/logo", "/anim", "/shortcuts", "/clear", "/exit")),
             (
                 "Diagnostics & Config",
                 ("/doctor", "/models", "/config", "/rag", "/ask"),
@@ -989,6 +990,35 @@ class InteractiveSession:
                     self.console.print_json(rep.model_dump_json())
                 else:
                     render_status_report(rep, console=self.console)
+                return True
+
+            if cmd == "/verify":
+                from spark_cli.main import _run_async
+                from spark_cli.verify_all import render_verify_list, run_verify_all
+
+                if "--list" in args:
+                    render_verify_list(console=self.console)
+                    return True
+                only_list: list[str] = []
+                i = 0
+                while i < len(args):
+                    tok = args[i]
+                    if tok == "--only" and i + 1 < len(args):
+                        only_list.append(args[i + 1])
+                        i += 2
+                        continue
+                    if not tok.startswith("-"):
+                        only_list.append(tok)
+                    i += 1
+                try:
+                    _run_async(
+                        run_verify_all(
+                            only=only_list or None,
+                            console=self.console,
+                        )
+                    )
+                except ValueError as err:
+                    self.console.print(f"[bold red]✘ {err}[/bold red]")
                 return True
 
             if cmd == "/doctor":

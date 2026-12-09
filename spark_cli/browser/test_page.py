@@ -1348,7 +1348,14 @@ def _render_mock_studio_content_html(server: ThreadingHTTPServer) -> str:
 def _build_mock_classroom_file_bytes(fname: str) -> bytes:
     low = fname.lower()
     if low.endswith(".pdf"):
-        return b"%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n"
+        import io as _io
+        from pypdf import PdfWriter as _PdfWriter
+
+        w = _PdfWriter()
+        w.add_blank_page(width=200, height=200)
+        buf = _io.BytesIO()
+        w.write(buf)
+        return buf.getvalue()
     if low.endswith(".docx"):
         import io as _io
         from docx import Document as _Doc
@@ -1973,7 +1980,7 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
         elif self.path.startswith("/docs/download/pdf"):
-            payload = b"%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n"
+            payload = _build_mock_classroom_file_bytes("doc.pdf")
             title = str(getattr(self.server, "_mock_doc_state", {}).get("title") or "document")
             self.send_response(200)
             self.send_header("Content-Type", "application/pdf")

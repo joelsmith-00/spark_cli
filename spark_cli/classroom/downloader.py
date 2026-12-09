@@ -624,10 +624,21 @@ async def _process_single_attachment(
         if is_executable_filename(suggested):
             log_audit_event("classroom", f"blocked_exec({suggested})", "BLOCKED", "blocked", "Executable download blocked")
             return "blocked_executable", "", ""
-        tmp_path = await dl.path()
-        if tmp_path is None:
-            return "download failed", "", ""
-        raw_bytes = Path(tmp_path).read_bytes()
+        import tempfile as _tmp
+
+        with _tmp.NamedTemporaryFile(dir=str(topic_dir), prefix=".dl_", delete=False) as tf:
+            tmp_dl_path = Path(tf.name)
+        try:
+            try:
+                await dl.save_as(str(tmp_dl_path))
+                raw_bytes = tmp_dl_path.read_bytes()
+            except Exception:
+                tmp_path = await dl.path()
+                if tmp_path is None:
+                    return "download failed", "", ""
+                raw_bytes = Path(tmp_path).read_bytes()
+        finally:
+            tmp_dl_path.unlink(missing_ok=True)
         if is_executable_bytes(raw_bytes):
             log_audit_event("classroom", f"blocked_exec_bytes({suggested})", "BLOCKED", "blocked", "Executable magic bytes blocked")
             return "blocked_executable", "", ""

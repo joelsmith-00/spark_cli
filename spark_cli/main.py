@@ -7380,5 +7380,44 @@ def perf_cmd(
     render_perf_report(rep, console=console)
 
 
+# ============================================================================
+# Stage 11G Command: Live One-by-One Verification (`spark verify-all`)
+# ============================================================================
+
+
+@app.command(name="verify-all")
+def verify_all_cmd(
+    only: Optional[list[str]] = typer.Option(
+        None,
+        "--only",
+        help="Run only specified check IDs or aliases (repeatable or comma-separated).",
+    ),
+    list_checks: bool = typer.Option(
+        False,
+        "--list",
+        help="List all 16 checks without executing them.",
+    ),
+) -> None:
+    """Run one-by-one end-to-end feature verification after displaying plan and YES confirmation."""
+    from spark_cli.verify_all import render_verify_list, resolve_verify_targets, run_verify_all
+
+    if list_checks:
+        render_verify_list(console=console)
+        return
+
+    try:
+        resolve_verify_targets(only)
+    except ValueError as err:
+        console.print(f"[bold red]✘ {err}[/bold red]")
+        raise typer.Exit(code=1) from err
+
+    print_banner()
+    report = _run_async(run_verify_all(only=only, list_only=False, console=console))
+    if report is None:
+        raise typer.Exit(code=1)
+    if report.counts.get("FAIL", 0) > 0:
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()
