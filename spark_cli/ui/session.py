@@ -55,7 +55,7 @@ SLASH_COMMANDS: dict[str, str] = {
     "/setup": "Interactive setup wizard (folders, Ollama model & safety)",
     "/theme": "Switch color theme (/theme dark | light | mono)",
     "/compact": "Toggle compact welcome banner (/compact [on|off])",
-    "/logo": "Set welcome logo variant (/logo full | compact | line)",
+    "/logo": "Set welcome logo variant (/logo big | slim | line)",
     "/anim": "Toggle running animation (/anim on | off)",
     "/shortcuts": "Show keyboard & prompt shortcuts",
     "/doctor": "Check Python, Playwright, Chromium, Ollama & models",
@@ -93,13 +93,13 @@ SUBCOMMANDS: dict[str, dict[str, str]] = {
         "mono": "Monochrome palette with minimal color",
     },
     "/compact": {
-        "on": "Use compact one-line welcome header",
-        "off": "Restore full ASCII art + bolt welcome panel",
+        "on": "Use slim 3-row welcome logo",
+        "off": "Restore big 6-row welcome logo",
     },
     "/logo": {
-        "full": "Full 5-row solid SPARK letters + lightning bolt",
-        "compact": "3-row half-block SPARK letters without bolt",
-        "line": "Single-line ⚡ SPARK header",
+        "big": "Big 6-row block SPARK letters with horizontal gradient",
+        "slim": "Slim 3-row block SPARK letters with horizontal gradient",
+        "line": "Single-line bold SPARK header with version",
     },
     "/anim": {
         "on": "Enable running bolt pulse and spinner animation",
@@ -886,14 +886,14 @@ class InteractiveSession:
             cfg_now = self._explicit_config or load_config_fast()
             pal = get_theme_palette(config=cfg_now)
             if not args:
-                cur_logo = getattr(cfg_now, "logo", "full")
+                cur_logo = getattr(cfg_now, "logo", "big")
                 self.console.print(
-                    f"Active logo variant: [bold {pal.cyan}]{cur_logo}[/] (available: full, compact, line · change via `/logo <variant>`)"
+                    f"Active logo variant: [bold {pal.cyan}]{cur_logo}[/] (available: big, slim, line · change via `/logo <variant>`)"
                 )
                 return True
             target_logo = args[0].strip().lower()
-            if target_logo not in ("full", "compact", "line"):
-                self.console.print("[bold red]✘ Invalid logo variant.[/bold red] Use `/logo full`, `/logo compact`, or `/logo line`.")
+            if target_logo not in ("big", "slim", "line"):
+                self.console.print("[bold red]✘ Invalid logo variant.[/bold red] Use `/logo big`, `/logo slim`, or `/logo line`.")
                 return True
             updated_cfg, typed_logo = set_config_value("logo", target_logo)
             if self._explicit_config is not None:

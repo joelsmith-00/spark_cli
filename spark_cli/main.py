@@ -333,19 +333,19 @@ def welcome_cmd(
     logo: Optional[str] = typer.Option(
         None,
         "--logo",
-        help="Logo variant: full, compact, or line.",
+        help="Logo variant: big, slim, or line.",
     ),
     preview: bool = typer.Option(
         False,
         "--preview",
-        help="Preview all three logo variants (full, compact, line).",
+        help="Preview all three logo variants (big, slim, line).",
     ),
 ) -> None:
     """Display the Spark welcome screen."""
     from spark_cli.ui.welcome import render_logo_preview, show_welcome
 
-    if logo is not None and logo not in {"full", "compact", "line"}:
-        typer.echo("Error: --logo must be one of: full, compact, line", err=True)
+    if logo is not None and logo not in {"big", "slim", "line"}:
+        typer.echo("Error: --logo must be one of: big, slim, line", err=True)
         raise typer.Exit(code=1)
 
     if preview:

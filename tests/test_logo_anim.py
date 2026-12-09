@@ -15,9 +15,8 @@ from spark_cli.ui.anim import PULSE_COLORS, RunningAnimator, render_static_frame
 from spark_cli.ui.dashboard import SparkDashboard
 from spark_cli.ui.session import InteractiveSession
 from spark_cli.ui.welcome import (
-    BOLT_GRID,
-    COMPACT_LETTERS_GRID,
-    SPARK_LETTERS_GRID,
+    SPARK_BIG_ART,
+    SPARK_SLIM_ART,
     SPARK_TITLE_ART,
     build_welcome_panel,
     render_logo_block,
@@ -25,133 +24,110 @@ from spark_cli.ui.welcome import (
 )
 
 
-def test_solid_logo_has_no_box_drawing_chars_and_equal_row_widths() -> None:
-    """SPARK full/compact letters have zero box-drawing characters and uniform row widths."""
-    assert len(SPARK_LETTERS_GRID) == 5
-    assert len(SPARK_TITLE_ART) == 5
-    assert len(COMPACT_LETTERS_GRID) == 3
-    forbidden = set("╔╗╚╝═║╭╮╰╯─│")
-    for line in SPARK_TITLE_ART:
-        assert not (set(line) & forbidden), f"Unexpected box-drawing char in logo: {line!r}"
-        assert set(line) <= {"█", " "}
+def test_big_and_slim_logos_exact_art_and_equal_row_widths() -> None:
+    """SPARK big (6 rows) and slim (3 rows) render exact block art without bolt and equal row widths."""
+    expected_big = (
+        "███████╗██████╗  █████╗ ██████╗ ██╗  ██╗",
+        "██╔════╝██╔══██╗██╔══██╗██╔══██╗██║ ██╔╝",
+        "███████╗██████╔╝███████║██████╔╝█████╔╝ ",
+        "╚════██║██╔═══╝ ██╔══██║██╔══██╗██╔═██╗ ",
+        "███████║██║     ██║  ██║██║  ██║██║  ██╗",
+        "╚══════╝╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝",
+    )
+    expected_slim = (
+        "╔═╗╔═╗╔═╗╦═╗╦╔═",
+        "╚═╗╠═╝╠═╣╠╦╝╠╩╗",
+        "╚═╝╩  ╩ ╩╩╚═╩ ╩",
+    )
+    assert SPARK_BIG_ART == expected_big
+    assert SPARK_TITLE_ART == expected_big
+    assert SPARK_SLIM_ART == expected_slim
 
-    for variant in ("full", "compact", "line"):
+    for variant in ("big", "slim", "line"):
         rendered = render_logo_block(variant, no_color=False)  # type: ignore[arg-type]
+        assert "⚡" not in rendered.plain
         plain_lines = rendered.plain.splitlines()
         widths = {len(ln) for ln in plain_lines}
         assert len(widths) == 1, f"Logo rows unequal width for {variant}: {[len(x) for x in plain_lines]}"
-        assert not (set(rendered.plain) & forbidden)
 
 
-def test_bolt_exact_7_row_grid_and_flat_single_color() -> None:
-    """Bolt renders exact 7-row zigzag pattern in flat #FFD500 with zero shadow or second color."""
-    expected_grid = (
-        "......##",
-        ".....##.",
-        "....##..",
-        "..######",
-        "....##..",
-        "...##...",
-        "..#.....",
-    )
-    assert BOLT_GRID == expected_grid
-
-    rendered = render_logo_block("full", no_color=False)
-    colors_used = [
-        str(span.style.color.name).upper()
-        for span in rendered.spans
-        if span.style and span.style.color is not None
-    ]
-    assert "#B35F00" not in colors_used
-    assert set(colors_used) == {"#FFD500", "#FFC200", "#FFAE00", "#FF9A00", "#FF8A00"}
-
-    # Check each of the 5 letters (columns 0..3, 5..8, 10..13, 15..18, 20..23) has a single flat color,
-    # and the bolt on the right uses only #FFD500.
-    plain_lines = rendered.plain.splitlines()
-    assert len(plain_lines) == 7
-    expected_letter_colors = ("#FFD500", "#FFC200", "#FFAE00", "#FF9A00", "#FF8A00")
-    for letter_idx, expected_hex in enumerate(expected_letter_colors):
-        col_start = 2 + letter_idx * 10  # 2-space margin + 5 cols * 2 chars per letter slot
-        col_end = col_start + 8
-        span_colors = set()
-        for span in rendered.spans:
-            if not (span.style and span.style.color):
+def test_logo_horizontal_gradient_consistent_per_column() -> None:
+    """Gradient runs smoothly #FFD500 (left) -> #FF8A00 (right), identical across columns on all rows."""
+    for variant, expected_left, expected_right in (
+        ("big", "#FFD500", "#FF8A00"),
+        ("slim", "#FFD500", "#FF8A00"),
+    ):
+        rendered = render_logo_block(variant, no_color=False)  # type: ignore[arg-type]
+        lines = rendered.plain.splitlines()
+        col_to_colors: dict[int, set[str]] = {}
+        for sp in rendered.spans:
+            if not (sp.style and sp.style.color):
                 continue
-            # Check if span falls strictly inside this letter column band on any line
-            seg = rendered.plain[span.start : span.end]
-            if seg != "██":
-                continue
-            line_start = rendered.plain.rfind("\n", 0, span.start) + 1
-            col_in_line = span.start - line_start
-            if col_start <= col_in_line < col_end:
-                span_colors.add(str(span.style.color.name).upper())
-        assert span_colors == {expected_hex}, f"Letter {letter_idx} had colors {span_colors}"
+            color_hex = str(sp.style.color.name).upper()
+            for pos in range(sp.start, sp.end):
+                ch = rendered.plain[pos]
+                if ch in ("\n", " "):
+                    continue
+                line_start = rendered.plain.rfind("\n", 0, pos) + 1
+                col = pos - line_start
+                col_to_colors.setdefault(col, set()).add(color_hex)
 
-    # Verify bolt region (>= col 50) uses ONLY #FFD500 and matches exact 7-row grid
-    bolt_region_start = 2 + len(SPARK_LETTERS_GRID[0]) * 2 + 4
-    bolt_colors = set()
-    for r_idx, line in enumerate(plain_lines):
-        bolt_slice = line[bolt_region_start:]
-        expected_slice = "".join("██" if ch == "#" else "  " for ch in expected_grid[r_idx])
-        assert bolt_slice == expected_slice
-    for span in rendered.spans:
-        if not (span.style and span.style.color):
-            continue
-        line_start = rendered.plain.rfind("\n", 0, span.start) + 1
-        col_in_line = span.start - line_start
-        if col_in_line >= bolt_region_start:
-            bolt_colors.add(str(span.style.color.name).upper())
-    assert bolt_colors == {"#FFD500"}
+        # Every non-space character in column `c` must share the exact same color across all rows
+        for col, hex_set in col_to_colors.items():
+            assert len(hex_set) == 1, f"{variant} col {col} had inconsistent colors: {hex_set}"
+
+        first_col = min(col_to_colors)
+        last_col = max(col_to_colors)
+        assert col_to_colors[first_col] == {expected_left}
+        assert col_to_colors[last_col] == {expected_right}
+        assert len(lines[0]) >= last_col
 
 
 def test_logo_variants_preview_and_light_theme(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Preview prints full, compact, line variants; light theme uses #CC6A00; NO_COLOR preserves shape."""
+    """Preview prints big, slim, line without bolt; light theme uses #CC6A00 -> #B34700; NO_COLOR preserves shape."""
     monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
     monkeypatch.delenv("NO_COLOR", raising=False)
     ensure_spark_home()
 
-    plain_shape = render_logo_block("full", no_color=True).plain
-    colored_shape = render_logo_block("full", no_color=False).plain
-    assert plain_shape == colored_shape
+    for variant in ("big", "slim", "line"):
+        plain_shape = render_logo_block(variant, no_color=True).plain  # type: ignore[arg-type]
+        colored_shape = render_logo_block(variant, no_color=False).plain  # type: ignore[arg-type]
+        assert plain_shape == colored_shape
+        assert "⚡" not in plain_shape
 
     buf = StringIO()
     con = Console(file=buf, width=100, no_color=True)
     render_logo_preview(console=con, config=SparkConfig())
     preview_txt = buf.getvalue()
-    assert "full" in preview_txt
-    assert "compact" in preview_txt
-    assert "line" in preview_txt
-    assert "⚡ SPARK" in preview_txt
+    assert "[big]" in preview_txt
+    assert "[slim]" in preview_txt
+    assert "[line]" in preview_txt
+    assert "⚡" not in preview_txt
+    assert "███████╗" in preview_txt
+    assert "╔═╗╔═╗╔═╗" in preview_txt
+    assert "SPARK v" in preview_txt
 
-    # Light theme uses darker orange #CC6A00 and no #FFD500
-    light_con = Console(file=StringIO(), width=100, record=True, force_terminal=False)
-    panel = build_welcome_panel(config=SparkConfig(theme="light"), width=100, ollama_connected=True)
-    light_con.print(panel)
-    # Check render_logo_block directly with light theme colors
     from spark_cli.ui.theme import get_theme_palette
 
     pal_light = get_theme_palette(config=SparkConfig(theme="light"))
-    light_logo = render_logo_block(
-        "full",
-        letter_colors=pal_light.logo_letter_colors,
-        bolt_color=pal_light.logo_bolt_color,
-        no_color=False,
-    )
-    light_hexes = {
+    assert pal_light.logo_gradient == ("#CC6A00", "#B34700")
+    light_logo = render_logo_block("big", gradient=pal_light.logo_gradient, no_color=False)
+    light_hexes = [
         str(s.style.color.name).upper()
         for s in light_logo.spans
         if s.style and s.style.color is not None
-    }
-    assert light_hexes == {"#CC6A00"}
+    ]
+    assert light_hexes[0] == "#CC6A00"
+    assert light_hexes[-1] == "#B34700"
 
 
-@pytest.mark.parametrize("width", [60, 80, 100, 120])
-def test_welcome_renders_solid_logo_and_bolt_across_widths(
+@pytest.mark.parametrize("width", [30, 40, 60, 80, 100, 120])
+def test_welcome_renders_responsive_logos_without_bolt_across_widths(
     width: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Welcome is borderless across widths 60/80/100/120 with no shadow colors and clean variants."""
+    """Welcome selects line (<40), slim (40..79), big (>=80), always borderless and without bolt."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
     monkeypatch.delenv("NO_COLOR", raising=False)
@@ -162,13 +138,19 @@ def test_welcome_renders_solid_logo_and_bolt_across_widths(
     con.print(panel)
     out = con.export_text()
 
-    for ch in ("╔", "╗", "╚", "╝", "═", "║", "╭", "╮", "╰", "╯"):
+    assert "⚡" not in out
+    for ch in ("╭", "╮", "╰", "╯"):
         assert ch not in out
 
-    if width < 80:
-        assert "⚡ SPARK" in out
+    if width < 40:
+        assert "SPARK v" in out
+        assert "╔═╗╔═╗╔═╗" not in out
+        assert "███████╗" not in out
+    elif width < 80:
+        assert "╔═╗╔═╗╔═╗" in out
+        assert "███████╗" not in out
     else:
-        assert "████████  ████████" in out
+        assert "███████╗██████╗" in out
 
 
 def test_no_color_and_animation_off_yield_static_output(

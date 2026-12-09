@@ -1,4 +1,4 @@
-"""Welcome screen for Spark CLI (Stage 11E: neat borderless layout & flat-colored solid logo)."""
+"""Welcome screen for Spark CLI (Stage 11F: clean gradient block logos without bolt)."""
 
 from __future__ import annotations
 
@@ -21,53 +21,34 @@ from spark_cli.config_fast import (
     load_config_fast,
 )
 from spark_cli.ui.theme import (
-    LOGO_LETTER_COLORS,
+    LOGO_GRADIENT,
     ThemePalette,
     create_console,
     get_theme_palette,
+    gradient_text,
     is_no_color,
 )
 
-LogoVariant = Literal["full", "compact", "line"]
+LogoVariant = Literal["big", "slim", "line"]
 
-# 5-row solid pixel font (4 cols per letter + 1 empty col separator = 24 cols; rendered 2 chars wide)
-SPARK_LETTERS_GRID: tuple[str, ...] = (
-    "####.####..##..###..#..#",
-    "#....#..#.#..#.#..#.#.#.",
-    "####.####.####.###..##..",
-    "...#.#....#..#.#.#..#.#.",
-    "####.#....#..#.#..#.#..#",
+# Exact 6-row block font (40 chars wide on every row, zero shadows or extra layers)
+SPARK_BIG_ART: tuple[str, ...] = (
+    "███████╗██████╗  █████╗ ██████╗ ██╗  ██╗",
+    "██╔════╝██╔══██╗██╔══██╗██╔══██╗██║ ██╔╝",
+    "███████╗██████╔╝███████║██████╔╝█████╔╝ ",
+    "╚════██║██╔═══╝ ██╔══██║██╔══██╗██╔═██╗ ",
+    "███████║██║     ██║  ██║██║  ██║██║  ██╗",
+    "╚══════╝╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝",
 )
 
-SPARK_TITLE_ART: tuple[str, ...] = tuple(
-    "".join("██" if ch == "#" else "  " for ch in row) for row in SPARK_LETTERS_GRID
-)
+SPARK_TITLE_ART: tuple[str, ...] = SPARK_BIG_ART
 
-# 3-row compact half-block pixel font (same 24-col horizontal geometry, no bolt)
-COMPACT_LETTERS_GRID: tuple[str, ...] = (
-    "█▀▀▀.█▀▀█.▄▀▀▄.█▀▀▄.█.▄▀",
-    "▀▀▀█.█▀▀▀.█▀▀█.█▀█..██..",
-    "▄▄▄█.█....█..█.█..█.█.▀▄",
+# Exact 3-row slim block font (15 chars wide on every row)
+SPARK_SLIM_ART: tuple[str, ...] = (
+    "╔═╗╔═╗╔═╗╦═╗╦╔═",
+    "╚═╗╠═╝╠═╣╠╦╝╠╩╗",
+    "╚═╝╩  ╩ ╩╩╚═╩ ╩",
 )
-
-# Exact 7-row zigzag bolt (# rendered as two █, . rendered as two spaces)
-BOLT_GRID: tuple[str, ...] = (
-    "......##",
-    ".....##.",
-    "....##..",
-    "..######",
-    "....##..",
-    "...##...",
-    "..#.....",
-)
-
-_CELL_MAP_2WIDE: dict[str, str] = {
-    "█": "██",
-    "▀": "▀▀",
-    "▄": "▄▄",
-    ".": "  ",
-    " ": "  ",
-}
 
 
 def format_cwd_tilde(cwd: Optional[Path] = None) -> str:
@@ -207,91 +188,62 @@ def check_ollama_connected(host: str, timeout: float = 0.25) -> bool:
         return False
 
 
-def _letter_index_for_col(col: int) -> int:
-    """Map grid col (0..23) to letter index (0=S, 1=P, 2=A, 3=R, 4=K), -1 for spacer cols."""
-    if col % 5 == 4:
-        return -1
-    return col // 5
-
-
 def render_logo_block(
-    variant: LogoVariant = "full",
+    variant: LogoVariant = "big",
     *,
-    letter_colors: Sequence[str] = LOGO_LETTER_COLORS,
-    bolt_color: str = "#FFD500",
+    gradient: Sequence[str] = LOGO_GRADIENT,
     dim_color: str = "#7A7F8C",
     left_margin: str = "  ",
     no_color: Optional[bool] = None,
 ) -> Text:
-    """Render clean flat-colored SPARK logo variant ('full', 'compact', or 'line').
+    """Render clean horizontal-gradient SPARK logo variant ('big', 'slim', or 'line') without bolt.
 
-    All rows within a block share the exact same character width with zero shadows
-    and zero box-drawing characters.
+    All rows within a multiline block share equal width and use identical per-column
+    horizontal gradient stops across every row.
     """
     strip_colors = is_no_color() if no_color is None else no_color
 
     if variant == "line":
         t = Text()
         t.append(left_margin)
-        t.append("⚡ ", style=None if strip_colors else Style(color=bolt_color, bold=True))
-        for idx, ch in enumerate("SPARK"):
-            col_hex = letter_colors[idx % len(letter_colors)]
-            t.append(ch, style=Style(bold=True) if strip_colors else Style(color=col_hex, bold=True))
-        t.append(f" v{__version__}", style=None if strip_colors else Style(color=dim_color))
+        if strip_colors:
+            t.append("SPARK", style=Style(bold=True))
+            t.append(f" v{__version__}")
+        else:
+            t.append_text(gradient_text(["SPARK"], gradient, bold=True))
+            t.append(f" v{__version__}", style=Style(color=dim_color))
         return t
 
-    if variant == "compact":
+    art = SPARK_SLIM_ART if variant == "slim" else SPARK_BIG_ART
+    if strip_colors:
         out = Text()
-        rows = len(COMPACT_LETTERS_GRID)
-        cols = len(COMPACT_LETTERS_GRID[0])
-        for r in range(rows):
-            out.append(left_margin)
-            row_str = COMPACT_LETTERS_GRID[r]
-            for c in range(cols):
-                cell = row_str[c]
-                glyph = _CELL_MAP_2WIDE.get(cell, "  ")
-                l_idx = _letter_index_for_col(c)
-                if glyph.strip() and l_idx >= 0 and not strip_colors:
-                    out.append(glyph, style=Style(color=letter_colors[l_idx % len(letter_colors)]))
-                else:
-                    out.append(glyph)
-            if r < rows - 1:
+        for r_idx, row_str in enumerate(art):
+            out.append(left_margin + row_str)
+            if r_idx < len(art) - 1:
                 out.append("\n")
         return out
 
-    # variant == "full": 5-row solid letters + 4 spaces + 7-row flat zigzag bolt (vertically centered)
-    letter_rows = len(SPARK_LETTERS_GRID)
-    letter_cols = len(SPARK_LETTERS_GRID[0])
-    bolt_rows = len(BOLT_GRID)
-    bolt_cols = len(BOLT_GRID[0])
-    canvas_rows = max(letter_rows, bolt_rows)  # 7 rows (1 above + 5 letters + 1 below)
-    letter_pad_top = (canvas_rows - letter_rows) // 2
-
     out = Text()
-    for r in range(canvas_rows):
+    colored = gradient_text(art, gradient, bold=False)
+    lines_plain = colored.plain.splitlines()
+    row_offsets: list[int] = []
+    pos = 0
+    for ln in lines_plain:
+        row_offsets.append(pos)
+        pos += len(ln) + 1
+
+    spans_by_pos: dict[int, Any] = {}
+    for sp in colored.spans:
+        for idx in range(sp.start, sp.end):
+            spans_by_pos[idx] = sp.style
+
+    for r_idx, ln in enumerate(art):
         out.append(left_margin)
-        lr = r - letter_pad_top
-        for c in range(letter_cols):
-            is_fg = 0 <= lr < letter_rows and SPARK_LETTERS_GRID[lr][c] == "#"
-            if is_fg:
-                l_idx = _letter_index_for_col(c)
-                if l_idx >= 0 and not strip_colors:
-                    out.append("██", style=Style(color=letter_colors[l_idx % len(letter_colors)]))
-                else:
-                    out.append("██")
-            else:
-                out.append("  ")
-
-        out.append("    ")
-
-        for c in range(bolt_cols):
-            is_bolt = r < bolt_rows and BOLT_GRID[r][c] == "#"
-            if is_bolt:
-                out.append("██", style=None if strip_colors else Style(color=bolt_color))
-            else:
-                out.append("  ")
-
-        if r < canvas_rows - 1:
+        row_start = row_offsets[r_idx]
+        for c_idx, ch in enumerate(ln):
+            st = spans_by_pos.get(row_start + c_idx)
+            out.append(ch, style=st)
+        if r_idx < len(art) - 1:
             out.append("\n")
     return out
 
@@ -302,14 +254,18 @@ def _resolve_logo_variant(
     logo: Optional[str] = None,
     compact: Optional[bool] = None,
 ) -> LogoVariant:
-    if width < 80:
+    if width < 40:
         return "line"
-    if compact is True:
-        return "compact"
-    raw = (logo or getattr(cfg, "logo", "full") or "full").strip().lower()
-    if raw in ("full", "compact", "line"):
+    if logo is not None:
+        cleaned = logo.strip().lower()
+        if cleaned in ("big", "slim", "line"):
+            return cleaned  # type: ignore[return-value]
+    if width < 80 or compact is True:
+        return "slim"
+    raw = str(getattr(cfg, "logo", "big") or "big").strip().lower()
+    if raw in ("big", "slim", "line"):
         return raw  # type: ignore[return-value]
-    return "full"
+    return "big"
 
 
 def _read_cached_features_summary() -> str:
@@ -378,8 +334,7 @@ def build_welcome_panel(
     container.add_row(
         render_logo_block(
             variant,
-            letter_colors=palette.logo_letter_colors,
-            bolt_color=palette.logo_bolt_color,
+            gradient=palette.logo_gradient,
             dim_color=palette.dim_gray,
             left_margin="  ",
             no_color=strip_colors,
@@ -442,7 +397,7 @@ def build_welcome_panel(
     tip_style = None if strip_colors else Style(color=palette.dim_gray)
     container.add_row(Text("  Tips:", style=tip_style))
     container.add_row(Text("    • Paste a URL, describe a task, or @path to attach allowlisted files", style=tip_style))
-    container.add_row(Text("    • Type / for commands · /shortcuts for keybindings · /logo full|compact|line", style=tip_style))
+    container.add_row(Text("    • Type / for commands · /shortcuts for keybindings · /logo big|slim|line", style=tip_style))
     container.add_row(Text("    • Shift+Enter or Alt+Enter for newline · Ctrl+D to exit", style=tip_style))
 
     return container
@@ -452,13 +407,13 @@ def render_logo_preview(
     console: Optional[Console] = None,
     config: Optional[Any] = None,
 ) -> None:
-    """Print all three welcome logo variants (full, compact, line) for easy visual selection."""
+    """Print all three welcome logo variants (big, slim, line) for easy visual selection."""
     con = console or create_console()
     cfg = config or load_config_fast()
     pal = get_theme_palette(config=cfg)
     strip_colors = is_no_color() or con.no_color
 
-    for idx, variant in enumerate(("full", "compact", "line")):
+    for idx, variant in enumerate(("big", "slim", "line")):
         if idx > 0:
             con.print("")
         con.print(
@@ -470,8 +425,7 @@ def render_logo_preview(
         con.print(
             render_logo_block(
                 variant,  # type: ignore[arg-type]
-                letter_colors=pal.logo_letter_colors,
-                bolt_color=pal.logo_bolt_color,
+                gradient=pal.logo_gradient,
                 dim_color=pal.dim_gray,
                 left_margin="  ",
                 no_color=strip_colors,

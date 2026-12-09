@@ -116,9 +116,9 @@ class SparkConfig(BaseModel):
         default=True,
         description="Enable subtle running animation on welcome, dashboard, and status bar (TTY only).",
     )
-    logo: Literal["full", "compact", "line"] = Field(
-        default="full",
-        description="Welcome logo style variant (full, compact, line).",
+    logo: Literal["big", "slim", "line"] = Field(
+        default="big",
+        description="Welcome logo style variant (big, slim, line).",
     )
     fast_model: str = Field(
         default="",
@@ -363,9 +363,9 @@ def parse_and_cast_value(key: str, raw_value: str) -> Any:
 
     if key == "logo":
         lowered = cleaned.lower()
-        if lowered not in ("full", "compact", "line"):
+        if lowered not in ("big", "slim", "line"):
             raise ValueError(
-                f"Invalid logo '{raw_value}'. Use 'full', 'compact', or 'line'."
+                f"Invalid logo '{raw_value}'. Use 'big', 'slim', or 'line'."
             )
         return lowered
 

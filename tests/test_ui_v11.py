@@ -62,15 +62,15 @@ def test_v11_header_logo_tips_and_using_at_widths(
     assert "Tips:" in collapsed
     assert "@path" in collapsed
     # Borderless welcome panel has no outer rounded box border characters
+    assert "⚡" not in out
     for bch in ("╭", "╮", "╰", "╯"):
         assert bch not in out
 
     if width < 80:
-        assert "⚡ SPARK" in out
-        assert "████████  ████████" not in out
+        assert "╔═╗╔═╗╔═╗" in out
+        assert "███████╗" not in out
     else:
-        assert "████████  ████████" in out
-        assert "╗" not in out and "╔" not in out
+        assert "███████╗██████╗" in out
 
 
 def test_git_missing_and_no_repo_never_crash(tmp_path: Path) -> None:
@@ -264,17 +264,18 @@ def test_help_grouped_searchable_shortcuts_compact_and_hints(
     buf.truncate(0)
     buf.seek(0)
     assert sess.handle_line("/compact on") is True
-    assert "▀▀" in buf.getvalue() or "██" in buf.getvalue()
+    assert "╔═╗╔═╗╔═╗" in buf.getvalue()
 
     buf.truncate(0)
     buf.seek(0)
     assert sess.handle_line("/logo line") is True
-    assert "⚡ SPARK" in buf.getvalue()
+    assert "SPARK v" in buf.getvalue()
+    assert "⚡" not in buf.getvalue()
 
     buf.truncate(0)
     buf.seek(0)
-    assert sess.handle_line("/logo full") is True
-    assert "████████  ████████" in buf.getvalue()
+    assert sess.handle_line("/logo big") is True
+    assert "███████╗██████╗" in buf.getvalue()
 
 
 def test_friendly_error_panel_redacts_secrets_and_logs(

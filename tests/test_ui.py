@@ -49,15 +49,16 @@ def test_welcome_renders_at_widths(
     assert "Safety: on (normal)" in output
     assert "Features:" in output
     assert "Tips:" in output
+    assert "⚡" not in output
 
     if width < 80:
-        # Narrow terminals automatically switch to single-line ⚡ SPARK
-        assert "⚡ SPARK" in output
-        assert "████████  ████████" not in output
+        # 40..79 terminals automatically switch to slim 3-row logo
+        assert "╔═╗╔═╗╔═╗" in output
+        assert "███████╗" not in output
     else:
-        # Full layout shows solid 5-row block title and 7-row bolt (no box-drawing or panel borders)
-        assert "████████  ████████" in output
-        for ch in ("╗", "╔", "═", "╭", "╮", "╰", "╯"):
+        # >= 80 terminals use big 6-row logo (no panel borders)
+        assert "███████╗██████╗" in output
+        for ch in ("╭", "╮", "╰", "╯"):
             assert ch not in output
 
 

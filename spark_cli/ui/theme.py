@@ -26,14 +26,6 @@ DIM_GRAY = "#7A7F8C"
 
 TITLE_GRADIENT: tuple[str, ...] = (CYAN, BLUE, PURPLE, PINK)
 LOGO_GRADIENT: tuple[str, ...] = (YELLOW, ORANGE)
-BOLT_GRADIENT: tuple[str, ...] = (YELLOW, ORANGE)
-LOGO_LETTER_COLORS: tuple[str, str, str, str, str] = (
-    "#FFD500",
-    "#FFC200",
-    "#FFAE00",
-    "#FF9A00",
-    "#FF8A00",
-)
 
 
 @dataclass(frozen=True)
@@ -51,10 +43,7 @@ class ThemePalette:
     red: str
     dim_gray: str
     logo_gradient: tuple[str, ...]
-    logo_letter_colors: tuple[str, str, str, str, str]
-    logo_bolt_color: str
     title_gradient: tuple[str, ...]
-    bolt_gradient: tuple[str, ...]
     menu_bg: str
     menu_fg: str
     toolbar_bg: str
@@ -74,10 +63,7 @@ THEMES: dict[str, ThemePalette] = {
         red=RED,
         dim_gray=DIM_GRAY,
         logo_gradient=(YELLOW, ORANGE),
-        logo_letter_colors=LOGO_LETTER_COLORS,
-        logo_bolt_color=YELLOW,
         title_gradient=(CYAN, BLUE, PURPLE, PINK),
-        bolt_gradient=(YELLOW, ORANGE),
         menu_bg="#161822",
         menu_fg="#E6E8F0",
         toolbar_bg="#11131B",
@@ -90,15 +76,12 @@ THEMES: dict[str, ThemePalette] = {
         purple="#6D28D9",
         pink="#BE185D",
         yellow="#CC6A00",
-        orange="#CC6A00",
+        orange="#B34700",
         green="#15803D",
         red="#B91C1C",
         dim_gray="#475569",
-        logo_gradient=("#CC6A00", "#CC6A00"),
-        logo_letter_colors=("#CC6A00", "#CC6A00", "#CC6A00", "#CC6A00", "#CC6A00"),
-        logo_bolt_color="#CC6A00",
+        logo_gradient=("#CC6A00", "#B34700"),
         title_gradient=("#0369A1", "#1D4ED8", "#6D28D9", "#BE185D"),
-        bolt_gradient=("#CC6A00", "#CC6A00"),
         menu_bg="#F1F5F9",
         menu_fg="#0F172A",
         toolbar_bg="#E2E8F0",
@@ -116,10 +99,7 @@ THEMES: dict[str, ThemePalette] = {
         red="#FFFFFF",
         dim_gray="#71717A",
         logo_gradient=("#FFFFFF", "#D4D4D8"),
-        logo_letter_colors=("#FFFFFF", "#E4E4E7", "#D4D4D8", "#E4E4E7", "#FFFFFF"),
-        logo_bolt_color="#FFFFFF",
         title_gradient=("#FFFFFF", "#D4D4D8", "#A1A1AA"),
-        bolt_gradient=("#FFFFFF", "#A1A1AA"),
         menu_bg="#18181B",
         menu_fg="#F4F4F5",
         toolbar_bg="#27272A",
