@@ -1209,6 +1209,19 @@ def doctor_cmd() -> None:
         "—" if disk_mb < 1024 else "Prune old runs/snapshots cleanly if disk space is tight",
     )
 
+    from spark_cli.jobs.ui import count_jobs_by_activity, load_jobs_snapshot
+
+    all_jobs = load_jobs_snapshot()
+    j_run, j_wait = count_jobs_by_activity(all_jobs)
+    table.add_row(
+        "Background Jobs",
+        "[bold green]✔ Ready[/bold green]",
+        f"max_workers={cfg.max_workers} (cap 3), slots={cfg.parallel_model_slots}, "
+        f"min_ram={cfg.min_free_ram_mb}MB, actions/min={cfg.actions_per_minute} "
+        f"(active={j_run}, waiting={j_wait})",
+        "Use: spark bg \"<task>\" or spark jobs",
+    )
+
     console.print(table)
 
     if not all_core_passed:
@@ -7417,6 +7430,127 @@ def verify_all_cmd(
         raise typer.Exit(code=1)
     if report.counts.get("FAIL", 0) > 0:
         raise typer.Exit(code=1)
+
+
+# ============================================================================
+# Stage 12C Commands: Background Jobs (`spark bg`, `spark jobs`)
+# ============================================================================
+
+jobs_app = typer.Typer(
+    name="jobs",
+    help="Inspect and control parallel background jobs.",
+    invoke_without_command=True,
+    add_completion=False,
+)
+app.add_typer(jobs_app, name="jobs")
+
+
+@app.command(name="bg")
+def bg_cmd(
+    task: Optional[str] = typer.Argument(None, help="Task description to run in the background."),
+    recipe: Optional[str] = typer.Option(None, "--recipe", help="Recipe name to queue."),
+    arg: Optional[list[str]] = typer.Option(None, "--arg", help="Recipe key=value argument (repeatable)."),
+    url: Optional[str] = typer.Option(None, "--url", help="Optional starting URL."),
+    no_start: bool = typer.Option(False, "--no-start", help="Persist job without spawning detached worker."),
+) -> None:
+    """Queue a background task or recipe and return immediately with its job ID."""
+    from spark_cli.jobs import JobManager, spawn_detached_jobs_worker
+
+    parsed_inputs: dict[str, Any] = {}
+    for item in arg or []:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            parsed_inputs[k.strip()] = v.strip()
+
+    eff_task = (task or "").strip()
+    if not eff_task and recipe:
+        eff_task = f"recipe:{recipe}"
+    if not eff_task:
+        console.print("[bold red]✘ Provide a task description or --recipe.[/bold red]")
+        raise typer.Exit(code=1)
+
+    mgr = JobManager()
+    job = mgr.submit(eff_task, recipe=recipe, inputs=parsed_inputs, url=url)
+    if not no_start:
+        spawn_detached_jobs_worker()
+
+    console.print(f"[bold green]✔ Queued background job:[/bold green] [cyan]{job.id}[/cyan] — {job.task}")
+    if job.waiting_reason:
+        console.print(f"[dim]Note: {job.waiting_reason}[/dim]")
+
+
+@jobs_app.callback()
+def jobs_root(
+    ctx: typer.Context,
+    watch: bool = typer.Option(False, "--watch", help="Watch active background jobs live."),
+) -> None:
+    """List background jobs cleanly (or watch live with `--watch`)."""
+    if ctx.invoked_subcommand is not None:
+        return
+    from spark_cli.jobs import load_jobs_snapshot, render_jobs_table, watch_jobs_live
+
+    if watch:
+        watch_jobs_live(load_jobs_snapshot, console=console)
+        return
+    print_banner()
+    render_jobs_table(load_jobs_snapshot(), console=console)
+
+
+@jobs_app.command(name="clear")
+def jobs_clear_cmd() -> None:
+    """Remove finished jobs from ~/.spark/jobs/jobs.json (keeps queued/running/paused)."""
+    from spark_cli.jobs import JobManager
+
+    removed = JobManager().clear_finished()
+    console.print(f"[bold green]✔ Cleared {removed} finished job(s).[/bold green]")
+
+
+@jobs_app.command(name="show")
+def jobs_show_cmd(job_id: str = typer.Argument(..., help="Job ID to inspect.")) -> None:
+    """Show job metadata and isolated per-job step log."""
+    from spark_cli.jobs import load_jobs_snapshot, render_job_detail
+
+    job = next((j for j in load_jobs_snapshot() if j.id == job_id), None)
+    if job is None:
+        console.print(f"[bold red]✘ Job '{job_id}' not found.[/bold red]")
+        raise typer.Exit(code=1)
+    render_job_detail(job, console=console)
+
+
+@jobs_app.command(name="cancel")
+def jobs_cancel_cmd(job_id: str = typer.Argument(..., help="Job ID to cancel.")) -> None:
+    """Cancel a queued or running job by ID."""
+    from spark_cli.jobs import JobManager
+
+    ok = _run_async(JobManager().cancel_job(job_id))
+    if not ok:
+        console.print(f"[bold red]✘ Could not cancel '{job_id}' (not found or already finished).[/bold red]")
+        raise typer.Exit(code=1)
+    console.print(f"[bold yellow]⏹ Cancelled job {job_id}.[/bold yellow]")
+
+
+@jobs_app.command(name="pause")
+def jobs_pause_cmd(job_id: str = typer.Argument(..., help="Job ID to pause.")) -> None:
+    """Pause a queued or active job by ID."""
+    from spark_cli.jobs import JobManager
+
+    ok = JobManager().pause_job(job_id)
+    if not ok:
+        console.print(f"[bold red]✘ Could not pause '{job_id}'.[/bold red]")
+        raise typer.Exit(code=1)
+    console.print(f"[bold yellow]⏸ Paused job {job_id}.[/bold yellow]")
+
+
+@jobs_app.command(name="resume")
+def jobs_resume_cmd(job_id: str = typer.Argument(..., help="Job ID to resume.")) -> None:
+    """Resume a paused or interrupted job by ID."""
+    from spark_cli.jobs import JobManager
+
+    ok = _run_async(JobManager().resume_job(job_id))
+    if not ok:
+        console.print(f"[bold red]✘ Could not resume '{job_id}'.[/bold red]")
+        raise typer.Exit(code=1)
+    console.print(f"[bold green]▶ Resumed job {job_id}.[/bold green]")
 
 
 if __name__ == "__main__":

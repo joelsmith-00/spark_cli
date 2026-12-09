@@ -33,7 +33,21 @@ from spark_cli.jobs.safety import (
     read_job_step_log,
 )
 
+from spark_cli.jobs.ui import (
+    BackgroundJobRunner,
+    build_jobs_table,
+    count_jobs_by_activity,
+    load_jobs_snapshot,
+    parse_bg_command_string,
+    parse_bg_command_tokens,
+    render_job_detail,
+    render_jobs_table,
+    spawn_detached_jobs_worker,
+    watch_jobs_live,
+)
+
 __all__ = [
+    "BackgroundJobRunner",
     "ConfirmationQueue",
     "DEFAULT_MAX_WORKERS",
     "DEFAULT_MIN_FREE_RAM_MB",
@@ -50,7 +64,9 @@ __all__ = [
     "ResourceLockRegistry",
     "TabBrowserAdapter",
     "append_job_step_log",
+    "build_jobs_table",
     "confirm_ctrl_c_stop_all",
+    "count_jobs_by_activity",
     "default_free_ram_mb",
     "detect_rate_limit_or_block",
     "extract_lock_keys",
@@ -60,5 +76,12 @@ __all__ = [
     "get_jobs_json_path",
     "infer_job_domain",
     "is_exclusive_job",
+    "load_jobs_snapshot",
+    "parse_bg_command_string",
+    "parse_bg_command_tokens",
     "read_job_step_log",
+    "render_job_detail",
+    "render_jobs_table",
+    "spawn_detached_jobs_worker",
+    "watch_jobs_live",
 ]

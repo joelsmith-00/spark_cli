@@ -144,6 +144,30 @@ spark models use previous                    # Instant safe rollback
 
 ---
 
+## Running Tasks in the Background
+
+Queue tasks or recipes in the background and check progress without leaving your session:
+
+```bash
+spark bg "Summarize https://example.com"
+spark bg --recipe page-summarizer --arg url=https://example.com
+spark jobs                  # table: ID, task, status, step, elapsed, tab, waiting reason
+spark jobs --watch          # live updating table
+spark jobs show <job_id>    # inspect job status + ~/.spark/jobs/<job_id>/steps.log
+spark jobs pause <job_id>
+spark jobs resume <job_id>
+spark jobs cancel <job_id>
+spark jobs clear            # removes finished jobs only
+```
+
+Inside interactive `spark`, use `/bg <task>` or append ` &` to any prompt (`summarize https://example.com &`), then inspect with `/jobs`, `/jobs --watch`, `/job <id>`, `/pause <id>`, `/resume <id>`, `/cancel <id>`, and `/jobs clear`.
+
+- **Worker pool & RAM guard (`config.toml`):** `max_workers` (default `2`, hard cap `3`), `parallel_model_slots` (default `1`; `2` only when `fast_model` is set), `min_free_ram_mb` (default `1200`), and `actions_per_minute` (default `60`, plus `>= 1s` per-domain spacing).
+- **Safety:** Concurrent jobs share one confirmation queue (`[Job <id>]` one prompt at a time; timeout defaults to NO on that action only), per-job resource locks, separate tabs inside one browser profile, and `gmail-send-files` / `verify-all` / `DANGEROUS` recipes stay strictly exclusive.
+- **CPU / 6 GB RAM note:** On a CPU-only 6 GB machine the local model is shared through one queue, so parallel jobs help mainly with waiting-heavy tasks (downloads, uploads, page loads).
+
+---
+
 ## Privacy & Security
 
 - All personal data (`~/.spark/user_profile.yaml`, index SQLite DB, mail reads, class notes RAG) stays local and is never uploaded to cloud LLMs.

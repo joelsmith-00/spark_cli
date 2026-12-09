@@ -739,9 +739,16 @@ def render_status_report(report: StatusReport, console: Optional[Console] = None
         table.add_row(cat_cell, feat.name, status_cell, " ".join(detail_parts))
 
     con.print(table)
+    cfg_now = load_config()
+    limits_line = (
+        f"[bold]Background jobs:[/bold] max_workers={cfg_now.max_workers} (cap 3) · "
+        f"model_slots={cfg_now.parallel_model_slots} · min_free_ram={cfg_now.min_free_ram_mb} MB · "
+        f"actions/min={cfg_now.actions_per_minute}"
+    )
     con.print(
         Panel(
             f"[bold]Summary:[/bold] {report.summary_line}\n"
+            f"{limits_line}\n"
             f"[{DIM_GRAY}]Tip: pass `--live \\[feature ...]` for read-only browser verification "
             f"(saves 1 screenshot per check to ~/.spark/debug/status/; Canva & Gmail-send excluded).[/{DIM_GRAY}]",
             box=box.ROUNDED,

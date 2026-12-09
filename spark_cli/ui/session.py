@@ -72,6 +72,12 @@ SLASH_COMMANDS: dict[str, str] = {
     "/act": "Execute a JSON action on a URL once",
     "/playground": "Launch interactive no-LLM action playground",
     "/runs": "List recent agent runs or show details (show <id>)",
+    "/bg": "Queue a background task (/bg <task> | --recipe ... --arg k=v)",
+    "/jobs": "List or watch background jobs (/jobs [--watch | clear])",
+    "/job": "Show details and step log for one job (/job <id>)",
+    "/pause": "Pause a background job (/pause <id>)",
+    "/resume": "Resume a paused background job (/resume <id>)",
+    "/cancel": "Cancel a background job (/cancel <id>)",
     "/recipes": "List built-in and user recipes",
     "/form": "Create a Google Form from a topic (/form <topic> --questions N)",
     "/letter": "Write a formal letter (/letter <request> [--local] [--format both|docx|pdf] [--yes])",
@@ -124,6 +130,10 @@ SUBCOMMANDS: dict[str, dict[str, str]] = {
     },
     "/runs": {
         "show": "Inspect step log for a run ID",
+    },
+    "/jobs": {
+        "--watch": "Live updating background jobs table",
+        "clear": "Remove finished jobs only",
     },
     "/files": {
         "ls": "List folder entries",
@@ -221,8 +231,11 @@ class SlashCommandCompleter:
         if len(parts) == 1:
             prefix = parts[0].lower()
             commands = get_registered_slash_commands(use_cache=True)
+            ordered_cmds = sorted(c for c in commands if c in SLASH_COMMANDS) + sorted(
+                c for c in commands if c not in SLASH_COMMANDS
+            )
             yielded = 0
-            for cmd in sorted(commands):
+            for cmd in ordered_cmds:
                 if cmd.startswith(prefix):
                     yield Completion(
                         cmd,
@@ -532,11 +545,18 @@ class ToolbarStatusCache:
         self.git_label: str = ""
         self.queue_cnt: int = 0
         self.sched_cnt: int = 0
+        self.jobs_running: int = 0
+        self.jobs_waiting: int = 0
         self.warmup_status: str = ""  # "", "warming", "ready"
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._started = False
+
+    def set_job_counts(self, running: int, waiting: int) -> None:
+        with self._lock:
+            self.jobs_running = max(0, int(running))
+            self.jobs_waiting = max(0, int(waiting))
 
     def set_warmup_status(self, status: str) -> None:
         with self._lock:
@@ -570,11 +590,31 @@ class ToolbarStatusCache:
             except Exception:
                 s_cnt = 0
 
+        j_run = 0
+        j_wait = 0
+        jobs_file = spark_home / "jobs" / "jobs.json"
+        if jobs_file.is_file():
+            try:
+                import json
+
+                jdata = json.loads(jobs_file.read_text(encoding="utf-8"))
+                jlist = jdata.get("jobs") if isinstance(jdata, dict) else []
+                for item in jlist or []:
+                    st = item.get("status") if isinstance(item, dict) else None
+                    if st == "running":
+                        j_run += 1
+                    elif st in ("waiting-for-you", "paused"):
+                        j_wait += 1
+            except Exception:
+                pass
+
         with self._lock:
             self.ollama_ok = ok
             self.git_label = git_str
             self.queue_cnt = q_cnt
             self.sched_cnt = s_cnt
+            self.jobs_running = j_run
+            self.jobs_waiting = j_wait
 
     def start(self) -> None:
         if self._started:
@@ -595,9 +635,17 @@ class ToolbarStatusCache:
     def stop(self) -> None:
         self._stop_event.set()
 
-    def snapshot(self) -> tuple[bool, str, int, int, str]:
+    def snapshot(self) -> tuple[bool, str, int, int, str, int, int]:
         with self._lock:
-            return self.ollama_ok, self.git_label, self.queue_cnt, self.sched_cnt, self.warmup_status
+            return (
+                self.ollama_ok,
+                self.git_label,
+                self.queue_cnt,
+                self.sched_cnt,
+                self.warmup_status,
+                self.jobs_running,
+                self.jobs_waiting,
+            )
 
 
 def _get_console() -> Console:
@@ -624,6 +672,7 @@ class InteractiveSession:
         self.history_path: Path = home / "history.txt"
         self._explicit_config: Optional[Any] = config
         self._compact_mode: bool = False
+        self._bg_runner: Optional[Any] = None
         cfg = config or load_config_fast()
         self._toolbar_cache = ToolbarStatusCache(host=cfg.ollama_host, interval_s=15.0)
         anim_on = bool(getattr(cfg, "animation", True)) and sys.stdin.isatty() and sys.stdout.isatty()
@@ -658,7 +707,14 @@ class InteractiveSession:
         from prompt_toolkit.formatted_text import FormattedText
         from spark_cli.ui.welcome import format_cwd_tilde
 
-        ollama_ok, cached_git, queue_cnt, sched_cnt, warmup_st = self._toolbar_cache.snapshot()
+        ollama_ok, cached_git, queue_cnt, sched_cnt, warmup_st, j_run, j_wait = self._toolbar_cache.snapshot()
+        if self._bg_runner is not None:
+            try:
+                from spark_cli.jobs.ui import count_jobs_by_activity
+
+                j_run, j_wait = count_jobs_by_activity(self._bg_runner.list_jobs())
+            except Exception:
+                pass
         left = cached_git or format_cwd_tilde()
         cfg = self._explicit_config or load_config_fast()
 
@@ -676,6 +732,12 @@ class InteractiveSession:
             fragments.append(("class:toolbar.sep", "│  "))
         elif warmup_st == "warming":
             fragments.append(("class:toolbar.right", "model warming up...  "))
+            fragments.append(("class:toolbar.sep", "│  "))
+
+        if j_run > 0 or j_wait > 0:
+            fragments.append(("class:toolbar.mid", f"jobs: {j_run} running · {j_wait} waiting  "))
+            if j_wait > 0:
+                fragments.append((f"fg:{YELLOW} bold", f"⚠ {j_wait} need you  "))
             fragments.append(("class:toolbar.sep", "│  "))
 
         right = (
@@ -707,7 +769,7 @@ class InteractiveSession:
             ),
             (
                 "Browser & Agent",
-                ("/login", "/open", "/profiles", "/browser-test", "/inspect", "/act", "/playground", "/runs"),
+                ("/login", "/open", "/profiles", "/browser-test", "/inspect", "/act", "/playground", "/runs", "/bg", "/jobs", "/job", "/pause", "/resume", "/cancel"),
             ),
             (
                 "Recipes & Documents",
@@ -1077,6 +1139,96 @@ class InteractiveSession:
                     self.console.print("[yellow]Usage:[/yellow] /ask <question>")
                 else:
                     ask_cmd(question=" ".join(args), k=4)
+                return True
+
+            if cmd == "/bg":
+                raw_bg = line.strip()[3:].strip()
+                if not raw_bg:
+                    self.console.print('[yellow]Usage:[/yellow] /bg "<task>" | /bg --recipe <name> --arg k=v')
+                    return True
+                self._queue_bg_task(raw_bg)
+                return True
+
+            if cmd == "/jobs":
+                from spark_cli.jobs.ui import load_jobs_snapshot, render_jobs_table, watch_jobs_live
+
+                if args and args[0].lower() == "clear":
+                    if self._bg_runner is not None:
+                        cleared = self._bg_runner.clear_finished()
+                    else:
+                        from spark_cli.jobs import JobManager
+
+                        cleared = JobManager(config=self._explicit_config).clear_finished()
+                    self.console.print(f"[green]✔ Cleared {cleared} finished job(s).[/green]")
+                    return True
+                if "--watch" in args:
+                    jobs_fn = (
+                        self._bg_runner.list_jobs
+                        if self._bg_runner is not None
+                        else load_jobs_snapshot
+                    )
+                    watch_jobs_live(jobs_fn, console=self.console)
+                    return True
+                jobs_list = (
+                    self._bg_runner.list_jobs()
+                    if self._bg_runner is not None
+                    else load_jobs_snapshot()
+                )
+                render_jobs_table(jobs_list, console=self.console)
+                return True
+
+            if cmd == "/job":
+                from spark_cli.jobs.ui import load_jobs_snapshot, render_job_detail
+
+                if not args:
+                    self.console.print("[yellow]Usage:[/yellow] /job <id>")
+                    return True
+                jid = args[0].strip()
+                job_obj = (
+                    self._bg_runner.get_job(jid)
+                    if self._bg_runner is not None
+                    else next((j for j in load_jobs_snapshot() if j.id == jid), None)
+                )
+                if job_obj is None:
+                    self.console.print(f"[bold red]✘ Job '{jid}' not found.[/bold red]")
+                    return True
+                render_job_detail(job_obj, console=self.console)
+                return True
+
+            if cmd == "/pause":
+                if not args:
+                    self.console.print("[yellow]Usage:[/yellow] /pause <id>")
+                    return True
+                jid = args[0].strip()
+                runner = self._ensure_bg_runner()
+                if runner.pause(jid):
+                    self.console.print(f"[yellow]⏸ Paused job {jid}.[/yellow]")
+                else:
+                    self.console.print(f"[bold red]✘ Could not pause '{jid}'.[/bold red]")
+                return True
+
+            if cmd == "/resume":
+                if not args:
+                    self.console.print("[yellow]Usage:[/yellow] /resume <id>")
+                    return True
+                jid = args[0].strip()
+                runner = self._ensure_bg_runner()
+                if runner.resume(jid):
+                    self.console.print(f"[green]▶ Resumed job {jid}.[/green]")
+                else:
+                    self.console.print(f"[bold red]✘ Could not resume '{jid}'.[/bold red]")
+                return True
+
+            if cmd == "/cancel":
+                if not args:
+                    self.console.print("[yellow]Usage:[/yellow] /cancel <id>")
+                    return True
+                jid = args[0].strip()
+                runner = self._ensure_bg_runner()
+                if runner.cancel(jid):
+                    self.console.print(f"[yellow]⏹ Cancelled job {jid}.[/yellow]")
+                else:
+                    self.console.print(f"[bold red]✘ Could not cancel '{jid}'.[/bold red]")
                 return True
 
             if cmd == "/login":
@@ -1550,14 +1702,39 @@ class InteractiveSession:
             )
             return True
 
-    def handle_task_input(self, line: str) -> bool:
-        """Treat non-slash input as a browser task or URL + task.
+    def _ensure_bg_runner(self) -> Any:
+        if self._bg_runner is None:
+            from spark_cli.jobs.ui import BackgroundJobRunner
 
-        Reuses ``run_task`` from ``spark_cli.main``.
-        """
+            cfg_now = self._explicit_config or load_config_fast()
+            self._bg_runner = BackgroundJobRunner(config=cfg_now, console=self.console)
+        return self._bg_runner
+
+    def _queue_bg_task(self, raw_text: str) -> None:
+        from spark_cli.jobs.ui import count_jobs_by_activity, parse_bg_command_string
+
+        task, recipe, inputs, url = parse_bg_command_string(raw_text)
+        if not task:
+            self.console.print("[yellow]Usage:[/yellow] /bg <task> or <task> &")
+            return
+        runner = self._ensure_bg_runner()
+        job = runner.submit(task, recipe=recipe, inputs=inputs, url=url)
+        r_cnt, w_cnt = count_jobs_by_activity(runner.list_jobs())
+        self._toolbar_cache.set_job_counts(r_cnt, w_cnt)
+        self.console.print(f"[bold green]✔ Queued background job:[/bold green] [cyan]{job.id}[/cyan] — {job.task}")
+
+    def handle_task_input(self, line: str) -> bool:
+        """Treat non-slash input as a browser task or URL + task (supports trailing ` &` for background)."""
         from spark_cli.main import run_task
 
-        tokens = _split_tokens(line.strip())
+        raw_stripped = line.strip()
+        if raw_stripped.endswith(" &") or raw_stripped == "&":
+            bg_body = raw_stripped[:-2].strip() if raw_stripped.endswith(" &") else ""
+            if bg_body:
+                self._queue_bg_task(bg_body)
+                return True
+
+        tokens = _split_tokens(raw_stripped)
         if not tokens:
             return True
 
@@ -1847,7 +2024,13 @@ class InteractiveSession:
                 try:
                     line = prompt_fn()
                 except KeyboardInterrupt:
-                    # Ctrl+C clears current line and keeps session active
+                    # Ctrl+C clears current line; only stops background jobs if user explicitly confirms
+                    if self._bg_runner is not None:
+                        from spark_cli.jobs.safety import confirm_ctrl_c_stop_all
+
+                        if confirm_ctrl_c_stop_all(self._bg_runner.manager, console=self.console):
+                            stopped = self._bg_runner.stop_all()
+                            self.console.print(f"[yellow]⏹ Stopped {stopped} background job(s).[/yellow]")
                     self.console.print("")
                     continue
                 except EOFError:
@@ -1858,6 +2041,11 @@ class InteractiveSession:
                 if not should_continue:
                     break
         finally:
+            if self._bg_runner is not None:
+                try:
+                    self._bg_runner.shutdown()
+                except Exception:
+                    pass
             self._animator.stop()
             self._toolbar_cache.stop()
 
