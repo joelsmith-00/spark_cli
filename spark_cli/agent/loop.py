@@ -69,11 +69,12 @@ from spark_cli.browser import (
 from spark_cli.config import SparkConfig, load_config
 from spark_cli.providers.base import BaseProvider
 from spark_cli.providers.factory import get_fast_provider, get_provider
-from spark_cli.safety.audit import is_stop_requested, log_audit_event
+from spark_cli.safety.audit import get_current_job_id, is_stop_requested, log_audit_event
 from spark_cli.safety.confirm import ask_action_confirmation
 from spark_cli.safety.injection import check_domain_consistency, detect_and_strip_injection
 from spark_cli.safety.policy import (
     evaluate_policy,
+    extract_host,
     is_denied_url,
     load_domain_policy,
     resolve_effective_mode,
@@ -520,6 +521,19 @@ async def run_task(
             dashboard.set_url(final_url)
             guard.mark_url_visited(final_url)
             before_sig = page_signature(snapshot)
+
+            cur_job_id = get_current_job_id()
+            if cur_job_id:
+                from spark_cli.jobs.safety import (
+                    RateLimitBlockedError,
+                    append_job_step_log,
+                    detect_rate_limit_or_block,
+                )
+
+                rl_reason = detect_rate_limit_or_block(final_url, snapshot.visible_text)
+                if rl_reason:
+                    append_job_step_log(cur_job_id, f"Step {step_num}: BLOCKED ({rl_reason})")
+                    raise RateLimitBlockedError(rl_reason)
 
             # First-visit notice for non-start / non-trusted hosts
             new_host = should_notify_first_visit(
@@ -1033,6 +1047,13 @@ async def run_task(
                 final_url = snapshot.url
             else:
                 # Execute standard browser action
+                if get_current_job_id():
+                    from spark_cli.jobs.safety import append_job_step_log, get_job_rate_limiter
+
+                    rl = get_job_rate_limiter()
+                    if rl is not None:
+                        await rl.wait_turn(extract_host(snapshot.url))
+                    append_job_step_log(get_current_job_id(), f"Step {step_num}: {desc}")
                 res = await execute(parsed_action, active_session, snapshot)
                 final_url = res.new_url or active_session.page.url
                 dashboard.set_url(final_url)

@@ -50,6 +50,25 @@ def reset_unattended_guard(token: contextvars.Token[Optional[frozenset[str]]]) -
     _UNATTENDED_APPROVED_KINDS.reset(token)
 
 
+_JOB_CONFIRM_HOOK: contextvars.ContextVar[Optional[Callable[..., ConfirmChoice]]] = (
+    contextvars.ContextVar("spark_job_confirm_hook", default=None)
+)
+
+
+def set_job_confirm_hook(
+    hook: Optional[Callable[..., ConfirmChoice]],
+) -> contextvars.Token[Optional[Callable[..., ConfirmChoice]]]:
+    """Attach a background-job ConfirmationQueue router for the current execution context."""
+    return _JOB_CONFIRM_HOOK.set(hook)
+
+
+def reset_job_confirm_hook(
+    token: contextvars.Token[Optional[Callable[..., ConfirmChoice]]],
+) -> None:
+    """Restore previous job confirmation hook."""
+    _JOB_CONFIRM_HOOK.reset(token)
+
+
 def _describe_plain_action(action: SparkAction, snapshot: Optional[Snapshot]) -> str:
     """Return a concise plain-English summary of what Spark wants to do."""
     from spark_cli.agent.actions import (
@@ -204,6 +223,7 @@ def ask_action_confirmation(
     console: Optional[Console] = None,
     timeout_s: float = 60.0,
     input_fn: Optional[Callable[[str], str]] = None,
+    job_label: Optional[str] = None,
 ) -> ConfirmChoice:
     """Display a colored Risk panel and prompt [y/a/n/s/e], defaulting to 'n'."""
     approved_kinds = _UNATTENDED_APPROVED_KINDS.get()
@@ -212,6 +232,20 @@ def ask_action_confirmation(
             return "y"
         raise UnattendedApprovalRequired(
             f"Needs human confirmation in unattended strict mode ({risk.level.value}: {risk.reason})."
+        )
+
+    hook = _JOB_CONFIRM_HOOK.get()
+    if hook is not None and job_label is None:
+        return hook(
+            risk,
+            action,
+            snapshot,
+            task=task,
+            url=url,
+            provider=provider,
+            console=console,
+            timeout_s=timeout_s,
+            input_fn=input_fn,
         )
 
     out_console = console or create_console()
@@ -227,8 +261,10 @@ def ask_action_confirmation(
         risk_color = CYAN
 
     while True:
+        header_lines = [f"[bold]Job:[/bold] [{CYAN}]{job_label}[/]"] if job_label else []
         body = "\n".join(
             [
+                *header_lines,
                 f"[bold]Action:[/bold] {action_desc}",
                 f"[bold]Element:[/bold] {el_label}",
                 f"[bold]Page URL:[/bold] [{CYAN}]{page_url}[/]",
@@ -241,10 +277,11 @@ def ask_action_confirmation(
                 "[bold]\\[e][/bold] explain[/dim]",
             ]
         )
+        title_prefix = f"[{job_label}] " if job_label else ""
         out_console.print(
             Panel(
                 body,
-                title=f"[bold {risk_color}]⚡ Safety Gate ({risk.level.value})[/]",
+                title=f"[bold {risk_color}]{title_prefix}⚡ Safety Gate ({risk.level.value})[/]",
                 border_style=PURPLE,
                 padding=(0, 2),
             )

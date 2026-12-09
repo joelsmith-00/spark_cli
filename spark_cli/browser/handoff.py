@@ -7,7 +7,8 @@ honest heuristics, and pauses in visible browser mode for user completion.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Optional, Union
+import contextvars
+from typing import TYPE_CHECKING, Awaitable, Callable, Optional, Union
 
 from playwright.async_api import Page
 from rich.console import Console
@@ -15,6 +16,24 @@ from rich.panel import Panel
 
 from spark_cli.browser.errors import SparkBrowserError
 from spark_cli.ui.theme import PURPLE, YELLOW, create_console
+
+_JOB_HANDOFF_HOOK: contextvars.ContextVar[Optional[Callable[[str], Awaitable[None]]]] = (
+    contextvars.ContextVar("spark_job_handoff_hook", default=None)
+)
+
+
+def set_job_handoff_hook(
+    hook: Optional[Callable[[str], Awaitable[None]]],
+) -> contextvars.Token[Optional[Callable[[str], Awaitable[None]]]]:
+    """Bind a background-job pause/notify handoff handler in the current context."""
+    return _JOB_HANDOFF_HOOK.set(hook)
+
+
+def reset_job_handoff_hook(
+    token: contextvars.Token[Optional[Callable[[str], Awaitable[None]]]],
+) -> None:
+    """Restore previous job handoff hook."""
+    _JOB_HANDOFF_HOOK.reset(token)
 
 if TYPE_CHECKING:
     from spark_cli.browser.session import BrowserSession
@@ -190,6 +209,11 @@ async def wait_for_human(
     else:
         page = target  # type: ignore[assignment]
         is_headless = bool(headless)
+
+    hook = _JOB_HANDOFF_HOOK.get()
+    if hook is not None:
+        await hook(reason)
+        return
 
     if is_headless:
         raise SparkBrowserError(

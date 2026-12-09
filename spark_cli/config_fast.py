@@ -54,6 +54,7 @@ class FastSparkConfig:
     max_workers: int = 2
     parallel_model_slots: int = 1
     min_free_ram_mb: int = 1200
+    actions_per_minute: int = 60
 
 
 def load_config_fast() -> FastSparkConfig:

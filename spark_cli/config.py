@@ -165,6 +165,11 @@ class SparkConfig(BaseModel):
         ge=256,
         description="Minimum available RAM in MB required per additional background worker.",
     )
+    actions_per_minute: int = Field(
+        default=60,
+        ge=1,
+        description="Global browser action rate limit per minute across background jobs.",
+    )
 
     REQUIRED_SUBDIRECTORIES: ClassVar[tuple[str, ...]] = (
         "runs",

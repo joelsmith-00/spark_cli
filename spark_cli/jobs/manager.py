@@ -16,8 +16,26 @@ import uuid
 
 from pydantic import BaseModel, Field
 
+from spark_cli.browser.handoff import reset_job_handoff_hook, set_job_handoff_hook
 from spark_cli.config import SparkConfig, ensure_spark_home, get_spark_home, load_config
+from spark_cli.jobs.safety import (
+    ConfirmationQueue,
+    DomainRateLimiter,
+    JobStoppedError,
+    RateLimitBlockedError,
+    append_job_step_log,
+    reset_job_rate_limiter,
+    set_job_rate_limiter,
+)
+from spark_cli.notify import maybe_notify_completion
 from spark_cli.providers.base import BaseProvider
+from spark_cli.safety.audit import (
+    is_stop_requested,
+    log_audit_event,
+    reset_current_job_id,
+    set_current_job_id,
+)
+from spark_cli.safety.confirm import reset_job_confirm_hook, set_job_confirm_hook
 from spark_cli.safety.policy import extract_host
 from spark_cli.safety.risk import RiskLevel
 from spark_cli.safety.secrets import redact_secrets
@@ -598,6 +616,11 @@ class JobManager:
         free_ram_mb_fn: Optional[Callable[[], int]] = None,
         runner_fn: Optional[JobRunnerFn] = None,
         headless: bool = True,
+        confirm_timeout_s: float = 60.0,
+        confirm_input_fn: Optional[Callable[[str], str]] = None,
+        domain_spacing_s: float = 1.0,
+        notify_fn: Optional[Callable[..., Any]] = None,
+        console: Optional[Any] = None,
     ) -> None:
         self.config: SparkConfig = config or load_config()
         self.jobs_path: Path = jobs_path or get_jobs_json_path()
@@ -619,12 +642,25 @@ class JobManager:
             on_wait_recorded=self._on_llm_wait,
         )
         self.locks = ResourceLockRegistry()
+        self.confirmation_queue = ConfirmationQueue(
+            timeout_s=confirm_timeout_s,
+            input_fn=confirm_input_fn,
+            console=console,
+            on_state_change=self._save_jobs_atomic,
+        )
+        self.rate_limiter = DomainRateLimiter(
+            domain_spacing_s=domain_spacing_s,
+            actions_per_minute=int(getattr(self.config, "actions_per_minute", 60)),
+        )
+        self._notify_fn = notify_fn or maybe_notify_completion
+        self._console = console
         self._runner_fn = runner_fn
         self._headless = headless
 
         self._file_lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._resume_events: dict[str, asyncio.Event] = {}
         self._tab_counter = 0
         self._shared_session: Optional[Any] = None
         self._browser_lock: Optional[asyncio.Lock] = None
@@ -866,9 +902,163 @@ class JobManager:
             "run_id": res.run_id,
         }
 
+    async def pause_for_human(self, job_id: str, reason: str) -> None:
+        """Pause one job cleanly (login/captcha/2FA/manual pause) and notify without stealing focus."""
+        job = self._jobs.get(job_id)
+        if job is None:
+            return
+        ev = self._resume_events.get(job_id)
+        if ev is None:
+            ev = asyncio.Event()
+            self._resume_events[job_id] = ev
+        else:
+            ev.clear()
+
+        job.status = "paused"
+        job.waiting_reason = f"needs human ({reason})"
+        self._save_jobs_atomic()
+        append_job_step_log(job_id, f"PAUSED: {job.waiting_reason}")
+        log_audit_event(
+            job.run_id or job.id,
+            f"needs_human:{reason}",
+            RiskLevel.CAUTION.value,
+            "paused",
+            job.waiting_reason,
+            url=job.url or "",
+            job_id=job.id,
+        )
+        try:
+            self._notify_fn(
+                job.task,
+                success=False,
+                message=f"Job {job.id} needs human: {reason}",
+                needs_human=True,
+                force=True,
+            )
+        except Exception:
+            pass
+        self._check_idle_signal()
+        await ev.wait()
+        if is_stop_requested() or job.status == "cancelled":
+            raise JobStoppedError("Stopped by STOP switch")
+        if job.status == "paused":
+            job.status = "running"
+            job.waiting_reason = None
+            self._save_jobs_atomic()
+            append_job_step_log(job_id, "RESUMED after human intervention")
+
+    def pause_job(self, job_id: str) -> bool:
+        """Request pause for a queued/running job by ID."""
+        job = self._jobs.get(job_id)
+        if job is None or job.status in ("done", "failed", "cancelled", "interrupted"):
+            return False
+        ev = self._resume_events.get(job_id)
+        if ev is None:
+            ev = asyncio.Event()
+            self._resume_events[job_id] = ev
+        else:
+            ev.clear()
+        job.status = "paused"
+        job.waiting_reason = "Paused by user (/pause)"
+        self._save_jobs_atomic()
+        append_job_step_log(job_id, "PAUSED by user")
+        self._check_idle_signal()
+        return True
+
+    async def wait_if_paused(self, job_id: str) -> None:
+        """Suspend inside a running job if paused manually or via needs-human."""
+        job = self._jobs.get(job_id)
+        if is_stop_requested():
+            raise JobStoppedError("Stopped by ~/.spark/STOP kill switch")
+        if job is not None and job.status == "paused":
+            ev = self._resume_events.get(job_id)
+            if ev is None:
+                ev = asyncio.Event()
+                self._resume_events[job_id] = ev
+            await ev.wait()
+            if is_stop_requested() or job.status == "cancelled":
+                raise JobStoppedError("Stopped by ~/.spark/STOP kill switch")
+            if job.status == "paused":
+                job.status = "running"
+                job.waiting_reason = None
+                self._save_jobs_atomic()
+
+    async def resume_job(self, job_id: str) -> bool:
+        """Resume a paused (or interrupted) job cleanly."""
+        job = self._jobs.get(job_id)
+        if job is None:
+            return False
+        if job.status == "paused":
+            if job_id in self._tasks:
+                job.status = "running"
+                job.waiting_reason = None
+                ev = self._resume_events.get(job_id)
+                if ev is not None:
+                    ev.set()
+                self._save_jobs_atomic()
+                return True
+            job.status = "queued"
+            job.waiting_reason = None
+            self._save_jobs_atomic()
+            await self.dispatch_ready()
+            return True
+        if job.status == "interrupted":
+            job.status = "queued"
+            job.waiting_reason = None
+            self._save_jobs_atomic()
+            await self.dispatch_ready()
+            return True
+        return False
+
+    async def cancel_job(self, job_id: str, *, reason: str = "Cancelled by user") -> bool:
+        """Cancel one job cleanly without disturbing other jobs."""
+        job = self._jobs.get(job_id)
+        if job is None or job.status in ("done", "failed", "cancelled"):
+            return False
+        task = self._tasks.get(job_id)
+        job.status = "cancelled"
+        job.waiting_reason = reason
+        job.finished_at = _utc_now_iso()
+        ev = self._resume_events.get(job_id)
+        if ev is not None:
+            ev.set()
+        if task is not None and not task.done():
+            task.cancel()
+        else:
+            self.locks.release(job_id)
+            self._save_jobs_atomic()
+            self._check_idle_signal()
+        append_job_step_log(job_id, f"CANCELLED: {reason}")
+        return True
+
+    async def stop_all_jobs(self, *, reason: str = "Stopped by STOP kill switch") -> int:
+        """Cancel all queued, paused, waiting, and running jobs cleanly."""
+        targets = [
+            j.id
+            for j in self._jobs.values()
+            if j.status in ("queued", "running", "waiting-for-you", "paused")
+        ]
+        for jid in targets:
+            await self.cancel_job(jid, reason=reason)
+        return len(targets)
+
     async def _execute_job(self, job: Job) -> None:
         adapter: Optional[TabBrowserAdapter] = None
+        tok_jid = set_current_job_id(job.id)
+        tok_conf = set_job_confirm_hook(
+            lambda risk, action, snapshot=None, **kw: self.confirmation_queue.ask_for_job(
+                job, risk, action, snapshot, **kw
+            )
+        )
+        tok_hand = set_job_handoff_hook(lambda reason: self.pause_for_human(job.id, reason))
+        tok_lim = set_job_rate_limiter(self.rate_limiter)
+        t_job_start = time.monotonic()
         try:
+            if is_stop_requested():
+                raise JobStoppedError("Stopped by ~/.spark/STOP kill switch")
+            await self.wait_if_paused(job.id)
+            append_job_step_log(job.id, f"START task='{job.task}' url='{job.url or ''}'")
+
             needs_browser = (
                 self._runner_fn is None
                 or bool(job.url)
@@ -879,6 +1069,9 @@ class JobManager:
 
             fn = self._runner_fn or self._default_run_job
             out = await fn(job, adapter, self)
+            if is_stop_requested() or job.status == "cancelled":
+                raise JobStoppedError("Stopped by ~/.spark/STOP kill switch")
+
             ok = bool(out.get("success", True))
             job.status = "done" if ok else "failed"
             job.result = redact_secrets(str(out.get("result") or ""))[:1000] if out.get("result") else None
@@ -886,14 +1079,55 @@ class JobManager:
             if not ok:
                 job.error = redact_secrets(str(out.get("error") or out.get("result") or "Job failed"))[:500]
             job.waiting_reason = None
-        except asyncio.CancelledError:
+            append_job_step_log(job.id, f"FINISH status={job.status} result={job.result or job.error or ''}")
+            try:
+                self._notify_fn(
+                    job.task,
+                    success=ok,
+                    duration_s=time.monotonic() - t_job_start,
+                    message=job.result or job.error or job.status,
+                    force=True,
+                )
+            except Exception:
+                pass
+        except (asyncio.CancelledError, JobStoppedError) as exc:
             job.status = "cancelled"
-            job.waiting_reason = "Cancelled"
+            job.waiting_reason = str(exc) or "Cancelled"
+            append_job_step_log(job.id, f"CANCELLED: {job.waiting_reason}")
+        except RateLimitBlockedError as exc:
+            job.status = "failed"
+            job.error = redact_secrets(str(exc))[:500]
+            job.waiting_reason = "rate limit / block detected"
+            append_job_step_log(job.id, f"STOPPED (rate-limit/block): {job.error}")
+            log_audit_event(
+                job.run_id or job.id,
+                "rate_limit_stop",
+                RiskLevel.BLOCKED.value,
+                "stopped",
+                job.error,
+                url=job.url or "",
+                job_id=job.id,
+            )
         except Exception as exc:
             job.status = "failed"
             job.error = redact_secrets(f"{type(exc).__name__}: {exc}")[:500]
             job.waiting_reason = None
+            append_job_step_log(job.id, f"ERROR: {job.error}")
+            try:
+                self._notify_fn(
+                    job.task,
+                    success=False,
+                    duration_s=time.monotonic() - t_job_start,
+                    message=job.error,
+                    force=True,
+                )
+            except Exception:
+                pass
         finally:
+            reset_job_rate_limiter(tok_lim)
+            reset_job_handoff_hook(tok_hand)
+            reset_job_confirm_hook(tok_conf)
+            reset_current_job_id(tok_jid)
             if adapter is not None:
                 try:
                     await adapter.close()
@@ -914,13 +1148,23 @@ class JobManager:
             for j in self._jobs.values()
             if j.status in ("queued", "running", "waiting-for-you")
         ]
-        if not pending and not self._tasks:
+        # Paused tasks sit idle on their resume_event until user calls resume_job
+        running_non_paused = [
+            jid
+            for jid in self._tasks
+            if (self._jobs.get(jid) is not None and self._jobs[jid].status != "paused")
+        ]
+        if not pending and not running_non_paused:
             self._idle_event.set()
 
     async def dispatch_ready(self) -> list[Job]:
-        """Start all eligible queued jobs subject to pool, RAM, domain, lock, and exclusive guards."""
+        """Start all eligible queued jobs subject to STOP, pool, RAM, domain, lock, and exclusive guards."""
         started: list[Job] = []
         if self._stopping:
+            return started
+
+        if is_stop_requested():
+            await self.stop_all_jobs(reason="Stopped by ~/.spark/STOP kill switch")
             return started
 
         queued = [j for j in self._jobs.values() if j.status == "queued"]
@@ -953,23 +1197,37 @@ class JobManager:
         return started
 
     async def wait_until_idle(self, *, timeout: Optional[float] = 60.0) -> None:
-        """Dispatch queued jobs repeatedly and wait until all queued/active jobs finish."""
+        """Dispatch queued jobs repeatedly and wait until non-paused queued/active jobs finish."""
         self._idle_event = asyncio.Event()
         await self.dispatch_ready()
 
         deadline = (time.monotonic() + timeout) if timeout is not None else None
         while True:
+            if is_stop_requested():
+                await self.stop_all_jobs(reason="Stopped by ~/.spark/STOP kill switch")
+                return
+
             pending = [
                 j
                 for j in self._jobs.values()
                 if j.status in ("queued", "running", "waiting-for-you")
             ]
-            if not pending and not self._tasks:
+            active_unpaused = [
+                jid
+                for jid in self._tasks
+                if (self._jobs.get(jid) is not None and self._jobs[jid].status != "paused")
+            ]
+            if not pending and not active_unpaused:
                 return
-            if not self._tasks:
+            if not active_unpaused:
                 # Pending queued jobs waiting on RAM / locks / external factor
                 await self.dispatch_ready()
-                if not self._tasks:
+                active_unpaused = [
+                    jid
+                    for jid in self._tasks
+                    if (self._jobs.get(jid) is not None and self._jobs[jid].status != "paused")
+                ]
+                if not active_unpaused:
                     await asyncio.sleep(0.05)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError("Timed out waiting for blocked/queued jobs.")
