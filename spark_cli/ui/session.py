@@ -42,6 +42,7 @@ import typer
 
 from spark_cli.config import SparkConfig, ensure_spark_home, get_spark_home, load_config, set_config_value
 from spark_cli.safety.paths import check_path, list_allowed_roots
+from spark_cli.ui.anim import RunningAnimator
 from spark_cli.ui.theme import (
     BLUE,
     CYAN,
@@ -65,6 +66,7 @@ SLASH_COMMANDS: dict[str, str] = {
     "/setup": "Interactive setup wizard (folders, Ollama model & safety)",
     "/theme": "Switch color theme (/theme dark | light | mono)",
     "/compact": "Toggle compact welcome banner (/compact [on|off])",
+    "/anim": "Toggle running animation (/anim on | off)",
     "/shortcuts": "Show keyboard & prompt shortcuts",
     "/doctor": "Check Python, Playwright, Chromium, Ollama & models",
     "/models": "List or manage local models (pull | use)",
@@ -103,6 +105,10 @@ SUBCOMMANDS: dict[str, dict[str, str]] = {
     "/compact": {
         "on": "Use compact one-line welcome header",
         "off": "Restore full ASCII art + bolt welcome panel",
+    },
+    "/anim": {
+        "on": "Enable running bolt pulse and spinner animation",
+        "off": "Show static bolt and indicators",
     },
     "/models": {
         "pull": "Download a model from Ollama",
@@ -461,6 +467,8 @@ class InteractiveSession:
         self._compact_mode: bool = False
         cfg = config or load_config()
         self._toolbar_cache = ToolbarStatusCache(host=cfg.ollama_host, interval_s=15.0)
+        anim_on = bool(getattr(cfg, "animation", True)) and sys.stdin.isatty() and sys.stdout.isatty()
+        self._animator = RunningAnimator(enabled=anim_on, fps=6.0)
 
     def render_bottom_toolbar(self, *, width: Optional[int] = None) -> FormattedText:
         """Build the live status bar strictly from non-blocking cached state (<5ms)."""
@@ -493,21 +501,31 @@ class InteractiveSession:
 
         eff_width = width or self.console.width
         dot_style = f"fg:{GREEN}" if ollama_ok else f"fg:{RED}"
+        anim_frame = self._animator.frame()
+        fragments: list[tuple[str, str]] = [
+            ("class:toolbar.left", f" {left}  "),
+            ("class:toolbar.sep", "│  "),
+        ]
+        if anim_frame.state != "idle":
+            sym_style = f"fg:{anim_frame.color}" if anim_frame.color else "class:toolbar.mid"
+            spin_part = f" {anim_frame.spinner}" if anim_frame.spinner else ""
+            fragments.append((sym_style, f"{anim_frame.symbol}{spin_part} {anim_frame.label}  "))
+            fragments.append(("class:toolbar.sep", "│  "))
+
         right = (
             f"{cfg.model} · profile {cfg.profile}"
             if eff_width < 80
             else f"{cfg.model} · profile {cfg.profile} · queue {queue_cnt} · schedule {sched_cnt}"
         )
-        return FormattedText(
+        fragments.extend(
             [
-                ("class:toolbar.left", f" {left}  "),
-                ("class:toolbar.sep", "│  "),
                 ("class:toolbar.mid", f"safety: {cfg.safety_mode} "),
                 (dot_style, "●"),
-                ("class:toolbar.mid", f" ollama  │  "),
+                ("class:toolbar.mid", " ollama  │  "),
                 ("class:toolbar.right", f"{right} "),
             ]
         )
+        return FormattedText(fragments)
 
     def print_help(self, query: Optional[str] = None) -> None:
         """Display grouped slash commands (optionally filtered by search ``query``)."""
@@ -518,7 +536,7 @@ class InteractiveSession:
         groups: tuple[tuple[str, tuple[str, ...]], ...] = (
             (
                 "Session & UI",
-                ("/help", "/status", "/setup", "/theme", "/compact", "/shortcuts", "/clear", "/exit"),
+                ("/help", "/status", "/setup", "/theme", "/compact", "/anim", "/shortcuts", "/clear", "/exit"),
             ),
             (
                 "Diagnostics & Config",
@@ -695,6 +713,30 @@ class InteractiveSession:
                 self._compact_mode = not self._compact_mode
             cfg_now = self._explicit_config or load_config()
             self.console.print(build_welcome_panel(config=cfg_now, width=self.console.width, compact=self._compact_mode))
+            return True
+
+        if cmd == "/anim":
+            cfg_now = self._explicit_config or load_config()
+            pal = get_theme_palette(config=cfg_now)
+            if not args:
+                state_str = "on" if getattr(cfg_now, "animation", True) else "off"
+                self.console.print(
+                    f"Animation is currently [bold {pal.cyan}]{state_str}[/]. Change with `/anim on` or `/anim off`."
+                )
+                return True
+            raw_val = args[0].strip().lower()
+            if raw_val not in ("on", "off", "true", "false", "1", "0"):
+                self.console.print("[bold red]✘ Invalid animation setting.[/bold red] Use `/anim on` or `/anim off`.")
+                return True
+            updated_cfg, typed_val = set_config_value("animation", raw_val)
+            if self._explicit_config is not None:
+                self._explicit_config = updated_cfg
+            self._animator.enabled = bool(typed_val) and sys.stdin.isatty() and sys.stdout.isatty() and not is_no_color()
+            if not typed_val:
+                self._animator.stop()
+            self.console.print(
+                f"[{pal.green}]✔ Animation set to '{'on' if typed_val else 'off'}' and saved to config.toml[/{pal.green}]"
+            )
             return True
 
         try:
@@ -1327,6 +1369,8 @@ class InteractiveSession:
         if not positional:
             return True
 
+        self._animator.set_state("running", reset_timer=True)
+        self._animator.start()
         try:
             run_task(
                 target_or_task=positional[0],
@@ -1345,9 +1389,13 @@ class InteractiveSession:
                 no_recipe=no_recipe,
                 yes=yes,
             )
+            self._animator.set_state("done")
         except (typer.Exit, SystemExit):
-            pass
+            self._animator.set_state("done")
+        except KeyboardInterrupt:
+            self._animator.set_state("idle")
         except Exception as exc:
+            self._animator.set_state("error")
             render_friendly_error(
                 self.console,
                 exc,
@@ -1355,6 +1403,8 @@ class InteractiveSession:
                 context="Task",
                 config=self._explicit_config,
             )
+        finally:
+            self._animator.stop()
 
         return True
 
@@ -1528,6 +1578,7 @@ class InteractiveSession:
                 if not should_continue:
                     break
         finally:
+            self._animator.stop()
             self._toolbar_cache.stop()
 
 

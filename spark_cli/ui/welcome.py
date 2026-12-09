@@ -37,25 +37,31 @@ from spark_cli.ui.theme import (
     is_no_color,
 )
 
-SPARK_TITLE_ART: tuple[str, ...] = (
-    "███████╗██████╗  █████╗ ██████╗ ██╗  ██╗",
-    "██╔════╝██╔══██╗██╔══██╗██╔══██╗██║ ██╔╝",
-    "███████╗██████╔╝███████║██████╔╝█████╔╝ ",
-    "╚════██║██╔═══╝ ██╔══██║██╔══██╗██╔═██╗ ",
-    "███████║██║     ██║  ██║██║  ██║██║  ██╗",
-    "╚══════╝╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝",
+SPARK_LETTERS_GRID: tuple[str, ...] = (
+    "####.####..##..###..#..#",
+    "#....#..#.#..#.#..#.#.#.",
+    "####.####.####.###..##..",
+    "...#.#....#..#.#.#..#.#.",
+    "####.#....#..#.#..#.#..#",
+)
+
+SPARK_TITLE_ART: tuple[str, ...] = tuple(
+    "".join("██" if ch == "#" else "  " for ch in row) for row in SPARK_LETTERS_GRID
 )
 
 BOLT_GRID: tuple[str, ...] = (
-    ".......####",
-    "......####.",
-    ".....####..",
-    "....#######",
-    "...#######.",
-    "......####.",
+    "......#####",
+    ".....#####.",
+    "....#####..",
+    "...#####...",
+    "..#########",
+    "..########.",
+    ".......###.",
+    "......###..",
     ".....###...",
-    "....##.....",
-    "...#.......",
+    "....###....",
+    "...##......",
+    "..#........",
 )
 
 
@@ -133,61 +139,82 @@ def check_ollama_connected(host: str, timeout: float = 1.0) -> bool:
 
 
 def _render_header_with_bolt(
-    title_visible_lines: int = len(SPARK_TITLE_ART),
-    bolt_colors: Sequence[str] = BOLT_GRADIENT,
+    title_visible_lines: int = len(SPARK_LETTERS_GRID),
+    bolt_colors: Optional[Sequence[str]] = None,
     shadow_color: str = SHADOW_ORANGE,
     logo_colors: Sequence[str] = LOGO_GRADIENT,
+    show_shadow: bool = False,
 ) -> Text:
-    """Render ANSI Shadow gradient title on the left and shadowed bolt on the right.
+    """Render 5-row solid block SPARK letters on the left and flat-colored zigzag bolt on the right."""
+    if show_shadow:
+        # Expand 1-cell inter-letter separators (cols 4, 9, 14, 19) to 2 cells so shadows stay crisp.
+        letters = tuple(
+            f"{r[0:4]}..{r[5:9]}..{r[10:14]}..{r[15:19]}..{r[20:24]}"
+            for r in SPARK_LETTERS_GRID
+        )
+    else:
+        letters = SPARK_LETTERS_GRID
 
-    The bolt is vertically centered next to the title with 4 spaces between them.
-    Each '#' in BOLT_GRID renders as two '█' characters; the shadow is shifted
-    1 cell right and 1 row down beneath the main bolt.
-    """
+    letter_rows = len(letters)
+    letter_cols = len(letters[0])
+    shadow_extra = 1 if show_shadow else 0
+
     bolt_rows = len(BOLT_GRID)
     bolt_cols = len(BOLT_GRID[0])
-    canvas_rows = bolt_rows + 1
-    canvas_cols = bolt_cols + 1
+    canvas_rows = max(letter_rows + shadow_extra, bolt_rows + shadow_extra)
+    letter_pad_top = (canvas_rows - letter_rows) // 2
 
-    title_rows = len(SPARK_TITLE_ART)
-    title_width = max(len(line) for line in SPARK_TITLE_ART)
-    title_pad_top = (canvas_rows - title_rows) // 2
-
-    # Precompute title lines with horizontal gradient
-    rendered_title_lines: list[Text] = []
-    for idx, line in enumerate(SPARK_TITLE_ART):
-        if idx < title_visible_lines:
-            rendered_title_lines.append(
-                gradient_text([line.ljust(title_width)], logo_colors)
-            )
-        else:
-            rendered_title_lines.append(Text(" " * title_width))
+    face_color = bolt_colors[0] if bolt_colors else "#FFD500"
+    edge_color = (
+        bolt_colors[1]
+        if bolt_colors and len(bolt_colors) > 1
+        else "#FF8A00"
+    )
 
     combined = Text()
     for r in range(canvas_rows):
-        tr = r - title_pad_top
-        if 0 <= tr < title_rows:
-            combined.append_text(rendered_title_lines[tr])
-        else:
-            combined.append(" " * title_width)
+        lr = r - letter_pad_top
+        for c in range(letter_cols + shadow_extra):
+            is_fg = (
+                0 <= lr < letter_rows
+                and lr < title_visible_lines
+                and c < letter_cols
+                and letters[lr][c] == "#"
+            )
+            is_sh = (
+                show_shadow
+                and 0 <= lr - 1 < letter_rows
+                and (lr - 1) < title_visible_lines
+                and c >= 1
+                and (c - 1) < letter_cols
+                and letters[lr - 1][c - 1] == "#"
+            )
+            if is_fg:
+                t = c / max(1, letter_cols - 1)
+                combined.append("██", style=Style(color=interpolate_hex(logo_colors, t)))
+            elif is_sh:
+                combined.append("██", style=Style(color=shadow_color))
+            else:
+                combined.append("  ")
 
         combined.append("    ")
 
-        row_t = min(r, bolt_rows - 1) / max(1, bolt_rows - 1)
-        main_color = interpolate_hex(bolt_colors, row_t)
-
-        for c in range(canvas_cols):
+        for c in range(bolt_cols + shadow_extra):
             is_main = r < bolt_rows and c < bolt_cols and BOLT_GRID[r][c] == "#"
-            is_shadow = (
-                r >= 1
+            is_sh = (
+                show_shadow
+                and r >= 1
                 and c >= 1
                 and (r - 1) < bolt_rows
                 and (c - 1) < bolt_cols
                 and BOLT_GRID[r - 1][c - 1] == "#"
             )
             if is_main:
-                combined.append("██", style=Style(color=main_color))
-            elif is_shadow:
+                is_right_edge = (c == bolt_cols - 1) or (BOLT_GRID[r][c + 1] != "#")
+                is_bottom_edge = (r == bolt_rows - 1) or (BOLT_GRID[r + 1][c] != "#")
+                cell_color = edge_color if (is_right_edge or is_bottom_edge) else face_color
+                combined.append("██", style=Style(color=cell_color))
+            elif is_sh:
                 combined.append("██", style=Style(color=shadow_color))
             else:
                 combined.append("  ")
@@ -254,6 +281,7 @@ def build_welcome_panel(
                 bolt_colors=bolt_colors or palette.bolt_gradient,
                 shadow_color=shadow_color or palette.shadow_orange,
                 logo_colors=palette.logo_gradient,
+                show_shadow=(effective_width >= 100 and not is_no_color()),
             )
         )
 
@@ -367,8 +395,10 @@ def show_welcome(
     use_compact = bool(compact) if compact is not None else (width < 80)
 
     is_real_tty = bool(target_console.is_terminal and sys.stdout.isatty())
+    anim_enabled = bool(getattr(cfg, "animation", True))
     should_animate = (
         is_real_tty
+        and anim_enabled
         and not no_anim
         and not use_compact
         and not no_color_env
@@ -392,11 +422,12 @@ def show_welcome(
             )
         return
 
-    # ~0.5s intro: bolt flashes white -> yellow -> orange, then title fades in line by line
+    # ~0.5s intro: bolt flashes yellow -> white -> yellow -> orange
     bolt_frames = [
-        (("#FFFFFF", "#FFFFFF"), palette.yellow, 0.11),
-        ((palette.yellow, palette.yellow), palette.shadow_orange, 0.11),
-        ((palette.orange, palette.orange), palette.shadow_orange, 0.11),
+        ((palette.yellow, palette.orange), palette.shadow_orange, 0.12),
+        (("#FFFFFF", "#FFFFFF"), palette.yellow, 0.12),
+        ((palette.yellow, palette.orange), palette.shadow_orange, 0.12),
+        ((palette.orange, palette.shadow_orange), palette.shadow_orange, 0.12),
     ]
 
     with Live(

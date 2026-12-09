@@ -53,14 +53,15 @@ def test_welcome_renders_at_widths(
     assert "Tip: paste a URL and describe what to do" in output
 
     if width < 80:
-        # Compact banner drops the bolt and large ANSI Shadow logo
+        # Compact banner drops the bolt and large pixel logo
         assert "⚡ SPARK" in output
-        assert "███████╗" not in output
+        assert "████████  ████████" not in output
         assert "██████████████" not in output
     else:
-        # Full layout shows ANSI Shadow title and 2x-scaled lightning bolt
-        assert "███████╗" in output
+        # Full layout shows solid 5-row block title and 2x-scaled lightning bolt (no box-drawing chars)
+        assert "████████  ████████" in output
         assert "██████████████" in output
+        assert "╗" not in output and "╔" not in output and "═" not in output
 
 
 def test_welcome_forced_color_contains_ansi_and_no_color_strips_ansi(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import time
-from typing import Any, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Optional, Sequence
 
 from rich import box
 from rich.console import Console, RenderableType
@@ -14,7 +14,10 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from spark_cli.agent.planner import Plan
+from spark_cli.ui.anim import AnimFrame, RunningAnimator
+
+if TYPE_CHECKING:
+    from spark_cli.agent.planner import Plan
 from spark_cli.ui.theme import (
     CYAN,
     DIM_GRAY,
@@ -45,6 +48,14 @@ class DashboardStep:
 
 
 @dataclass
+class _EmptyPlan:
+    subgoals: list[str] = field(default_factory=list)
+    completed: set[int] = field(default_factory=set)
+    current_index: int = 0
+    start_url: str = ""
+
+
+@dataclass
 class DashboardState:
     """Mutable state rendered into the live dashboard."""
 
@@ -54,7 +65,7 @@ class DashboardState:
     safety_mode: str = "normal"
     start_url: str = ""
     current_url: str = ""
-    plan: Plan = field(default_factory=Plan)
+    plan: Any = field(default_factory=_EmptyPlan)
     steps: list[DashboardStep] = field(default_factory=list)
     active_step: Optional[DashboardStep] = None
     thought: str = ""
@@ -92,9 +103,20 @@ class SparkDashboard:
         safety_mode: str = "normal",
         console: Optional[Console] = None,
         no_dashboard: bool = False,
+        animation: Optional[bool] = None,
     ) -> None:
         self.console = console or create_console()
         self.use_live: bool = bool(self.console.is_terminal and not no_dashboard)
+        if animation is None:
+            try:
+                from spark_cli.config import load_config
+
+                anim_cfg = bool(getattr(load_config(), "animation", True))
+            except Exception:
+                anim_cfg = True
+        else:
+            anim_cfg = bool(animation)
+        self._animate: bool = bool(anim_cfg and self.use_live and not is_no_color())
         self.state = DashboardState(
             task=task,
             max_steps=max_steps,
@@ -103,6 +125,20 @@ class SparkDashboard:
         )
         self._live: Optional[Live] = None
         self._paused: bool = False
+        self._animator = RunningAnimator(enabled=self._animate, fps=6.0, on_tick=self.refresh)
+
+    def _sync_animator(self) -> None:
+        st = self.state.status
+        if st == "running":
+            self._animator.set_state("running")
+            if self._live is not None and not self._paused:
+                self._animator.start()
+        elif st == "waiting":
+            self._animator.set_state("waiting")
+        elif st == "done":
+            self._animator.set_state("done")
+        else:
+            self._animator.set_state("error")
 
     def start(self) -> None:
         """Start the Rich Live display if running interactively in a TTY."""
@@ -117,9 +153,11 @@ class SparkDashboard:
         )
         self._live.start()
         self._paused = False
+        self._sync_animator()
 
     def stop(self) -> None:
-        """Stop the Rich Live display cleanly."""
+        """Stop the Rich Live display and background animation timer cleanly."""
+        self._animator.stop()
         if self._live is not None:
             try:
                 self._live.stop()
@@ -129,7 +167,8 @@ class SparkDashboard:
         self._paused = False
 
     def pause(self) -> None:
-        """Temporarily stop Rich Live so confirmation/input prompts never conflict."""
+        """Temporarily stop Rich Live and animation timer so confirmation prompts never conflict."""
+        self._animator.stop()
         if self._live is not None and not self._paused:
             try:
                 self._live.stop()
@@ -145,6 +184,7 @@ class SparkDashboard:
             try:
                 self._live.start(refresh=True)
                 self._paused = False
+                self._sync_animator()
                 self.refresh()
                 return
             except Exception:
@@ -158,6 +198,7 @@ class SparkDashboard:
         )
         self._live.start()
         self._paused = False
+        self._sync_animator()
 
     def refresh(self) -> None:
         """Advance spinner and push an updated render frame to Live."""
@@ -168,7 +209,7 @@ class SparkDashboard:
             except Exception:
                 pass
 
-    def set_plan(self, plan: Plan) -> None:
+    def set_plan(self, plan: "Plan") -> None:
         """Update displayed sub-goal plan."""
         self.state.plan = plan
         if plan.start_url and not self.state.current_url:
@@ -185,6 +226,7 @@ class SparkDashboard:
         """Enter or exit waiting-for-human state with a prominent yellow box."""
         self.state.waiting_reason = reason
         self.state.status = "waiting" if reason else "running"
+        self._sync_animator()
         self.refresh()
 
     def set_injection_warning(self, message: Optional[str]) -> None:
@@ -224,6 +266,7 @@ class SparkDashboard:
         """Mark a step as currently running."""
         self.state.current_step_num = step_num
         self.state.status = "running"
+        self._sync_animator()
         self.state.active_step = DashboardStep(step_num=step_num, desc=desc, status="running")
         self.refresh()
 
@@ -254,6 +297,7 @@ class SparkDashboard:
             self.state.status = "error"
         else:
             self.state.status = "running"
+        self._sync_animator()
         self.state.steps.append(
             DashboardStep(
                 step_num=step_num,
@@ -267,22 +311,37 @@ class SparkDashboard:
         self.refresh()
 
     def _build_header(self, width: int) -> RenderableType:
-        """Build 1-line Spark header with gradient brand, task, and elapsed clock."""
+        """Build 1-line Spark header with pulsing ⚡/state badge, spinner, task, and elapsed clock."""
         no_color = is_no_color()
-        elapsed = int(max(0.0, time.monotonic() - self.state.started_at))
-        mins, secs = divmod(elapsed, 60)
+        elapsed = max(0.0, time.monotonic() - self.state.started_at)
+        elapsed_i = int(elapsed)
+        mins, secs = divmod(elapsed_i, 60)
         elapsed_str = f"{mins:02d}:{secs:02d}"
 
-        brand = (
-            Text("⚡ SPARK", style="bold")
-            if no_color
-            else gradient_text("⚡ SPARK", TITLE_GRADIENT, bold=True)
+        anim_state = self.state.status
+        self._animator.set_state(
+            "running" if anim_state == "running" else (
+                "waiting" if anim_state == "waiting" else ("done" if anim_state == "done" else "error")
+            )
         )
-        task_budget = max(10, width - 30)
-        task_str = _truncate(self.state.task, task_budget)
+        frame: AnimFrame = self._animator.frame(elapsed_s=elapsed)
 
         header = Text()
-        header.append_text(brand)
+        sym_style = None if no_color else (f"bold {frame.color}" if frame.color else f"bold {YELLOW}")
+        header.append(frame.symbol, style=sym_style)
+        header.append(" ")
+        header.append_text(
+            Text("SPARK", style="bold")
+            if no_color
+            else gradient_text("SPARK", TITLE_GRADIENT, bold=True)
+        )
+
+        status_txt = f"{frame.spinner} {frame.label}".strip() if frame.spinner else frame.label
+        header.append("  |  ", style=None if no_color else DIM_GRAY)
+        header.append(status_txt, style=sym_style if not no_color else None)
+
+        task_budget = max(10, width - 52)
+        task_str = _truncate(self.state.task, task_budget)
         header.append("  |  ", style=None if no_color else DIM_GRAY)
         header.append(task_str, style="bold" if not no_color else None)
         header.append("  |  ", style=None if no_color else DIM_GRAY)
@@ -549,6 +608,8 @@ class SparkDashboard:
         run_dir: Optional[str] = None,
     ) -> Panel:
         """Build the final run summary panel (green on success, red on failure)."""
+        self.state.status = "done" if success else "error"
+        self._animator.stop()
         no_color = is_no_color()
         border = "none" if no_color else (GREEN if success else RED)
         status_line = (

@@ -60,9 +60,10 @@ def test_v11_header_logo_tips_and_using_at_widths(
 
     if width < 80:
         assert "⚡ SPARK" in out
-        assert "███████╗" not in out
+        assert "████████  ████████" not in out
     else:
-        assert "███████╗" in out
+        assert "████████  ████████" in out
+        assert "╗" not in out and "╔" not in out
 
 
 def test_git_missing_and_no_repo_never_crash(tmp_path: Path) -> None:

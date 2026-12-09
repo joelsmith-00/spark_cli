@@ -112,6 +112,10 @@ class SparkConfig(BaseModel):
         default="dark",
         description="UI color theme (dark, light, mono).",
     )
+    animation: bool = Field(
+        default=True,
+        description="Enable subtle running animation on welcome, dashboard, and status bar (TTY only).",
+    )
 
     REQUIRED_SUBDIRECTORIES: ClassVar[tuple[str, ...]] = (
         "runs",
