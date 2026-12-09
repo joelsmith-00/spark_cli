@@ -52,6 +52,16 @@ class FakeVerifyProvider(BaseProvider):
 
         if json_schema is not None:
             props = json_schema.get("properties", {})
+            if "fills" in props or "fields" in props or "values" in props:
+                return json.dumps(
+                    {
+                        "fills": [
+                            {"id": 1, "value": "Test User"},
+                            {"id": 2, "value": "test@example.com"},
+                        ],
+                        "values": {"1": "Test User", "2": "test@example.com"},
+                    }
+                )
             if "bullets" in props and "takeaway" in props:
                 return json.dumps(
                     {

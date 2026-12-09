@@ -190,18 +190,36 @@ async def _is_signed_out_forms(page: Page) -> bool:
 async def _dismiss_onboarding_dialogs(page: Page) -> None:
     """Close Workspace Gemini 'Getting started' / tour modals that block clicks on Form title."""
     try:
-        dlgs = page.get_by_role("dialog")
-        cnt = min(await dlgs.count(), 5)
-        for i in range(cnt):
-            dlg = dlgs.nth(i)
-            if not await dlg.is_visible():
-                continue
-            close_btn = dlg.get_by_role(
-                "button", name=re.compile(r"^\s*(Close|Got it|Dismiss|No thanks)\s*$", re.I)
-            ).first
-            if await close_btn.count() > 0 and await close_btn.is_visible():
-                await close_btn.click()
-                await asyncio.sleep(0.3)
+        for _ in range(2):
+            dismissed_any = False
+            dlgs = page.get_by_role("dialog")
+            cnt = min(await dlgs.count(), 5)
+            for i in range(cnt):
+                dlg = dlgs.nth(i)
+                if not await dlg.is_visible():
+                    continue
+                close_btn = dlg.get_by_role(
+                    "button", name=re.compile(r"^\s*(Close|Got it|Dismiss|No thanks)\s*$", re.I)
+                ).first
+                if await close_btn.count() > 0 and await close_btn.is_visible():
+                    await close_btn.click()
+                    dismissed_any = True
+                    await asyncio.sleep(0.3)
+
+            # Real Workspace Gemini overlay sometimes places "Close" outside role=dialog or opens async
+            gemini_prompt = page.get_by_role("combobox", name=re.compile(r"Enter a prompt here", re.I)).first
+            if await gemini_prompt.count() > 0 and await gemini_prompt.is_visible():
+                global_close = page.get_by_role("button", name=re.compile(r"^\s*(Close|Dismiss|No thanks)\s*$", re.I)).first
+                if await global_close.count() > 0 and await global_close.is_visible():
+                    await global_close.click()
+                    dismissed_any = True
+                    await asyncio.sleep(0.3)
+                else:
+                    await page.keyboard.press("Escape")
+                    await asyncio.sleep(0.2)
+
+            if not dismissed_any:
+                break
     except Exception:
         pass
 

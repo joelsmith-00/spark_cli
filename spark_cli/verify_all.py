@@ -574,7 +574,7 @@ async def _check_02_browser_agent(ctx: dict[str, Any]) -> VerifyCheckResult:
         ) as sess:
             page_holder.append(sess.page)
             res = await run_task(
-                "Fill out the form with Name Test User and click Submit.",
+                "Fill Full Name with Test User and Email with test@example.com then click Submit Form.",
                 url=target_url,
                 session=sess,
                 provider=provider,
@@ -583,7 +583,7 @@ async def _check_02_browser_agent(ctx: dict[str, Any]) -> VerifyCheckResult:
                 headless=True,
                 max_steps=6,
                 yolo=True,
-                fastpath=False,
+                fastpath=True,
                 no_dashboard=True,
                 skip_url_prompt=True,
             )
@@ -1421,8 +1421,9 @@ async def _check_15_scheduler(ctx: dict[str, Any]) -> VerifyCheckResult:
     with LocalTestServer() as srv:
         entry = add_schedule(
             "0 0 1 1 *",
-            "Visit local test page and finish immediately",
+            "Summarize this local test page cleanly",
             url=f"{srv.base_url}/",
+            recipe="page-summarizer",
             profile=f"{cfg.profile}_verify_sched",
         )
         try:
