@@ -308,6 +308,7 @@ def test_verify_all_full_mock_server_end_to_end(
         assert by_id[check_id].status == "PASS", f"{check_id} failed: {by_id[check_id]}"
 
     assert by_id["gmail-send"].status == "MANUAL"
+    assert "2 real turns" in by_id["chat-mode"].reason
     assert any("Google Form:" in c for c in rep.cleanup_items)
     assert any("Classroom verify PDF:" in c for c in rep.cleanup_items)
 
@@ -317,3 +318,86 @@ def test_verify_all_full_mock_server_end_to_end(
     assert "welcome_syllabus.pdf" not in st_text
     assert "Spark verify-all summary" not in st_text
     assert len(resolve_verify_targets(["1", "gmail"])) == 2
+
+
+def test_verify_all_strengthened_checks_and_no_false_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prove Classroom office-export fallback, explainable SKIP counts, Studio FAIL, and Chat 0-turn FAIL."""
+    from spark_cli.chat.store import ChatSessionState
+    from spark_cli.verify_all import (
+        _check_07_classroom,
+        _check_09_youtube_studio,
+        _check_14_chat_mode,
+    )
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    ensure_spark_home()
+
+    cfg = SparkConfig(provider="ollama", headless=True, safe_mode=True, safety_mode="normal")
+    con = Console(file=StringIO(), width=120, no_color=True)
+
+    with LocalTestServer() as srv:
+        async def _run_subchecks() -> tuple[Any, Any, Any, Any]:
+            # 1. Classroom docx fallback when course only has Google Docs (no PDFs)
+            async def _fake_list_classes(*_a: Any, **_kw: Any) -> list:
+                from spark_cli.classroom.downloader import ClassroomCourse
+
+                return [
+                    ClassroomCourse(
+                        id="docsonly404",
+                        name="Docs Only 404",
+                        url=f"{srv.base_url}/classroom/c/docsonly404/w",
+                    )
+                ]
+
+            monkeypatch.setattr("spark_cli.classroom.downloader.list_classes", _fake_list_classes)
+            ctx = {
+                "cfg": cfg,
+                "provider": FakeVerifyProvider(),
+                "console": con,
+                "urls": {"classroom": f"{srv.base_url}/classroom-lazy"},
+                "work_root": tmp_path / "work",
+            }
+            try:
+                res_doc_fb = await _check_07_classroom(ctx)
+
+                # 2. Classroom SKIPPED explains exact scanned counts when zero downloadable attachments exist
+                async def _empty_enum(*_a: Any, scan_stats: Optional[dict] = None, **_kw: Any) -> list:
+                    if scan_stats is not None:
+                        scan_stats["items_found"] = 4
+                    return []
+
+                monkeypatch.setattr("spark_cli.classroom.downloader.enumerate_classwork", _empty_enum)
+                res_skip = await _check_07_classroom(ctx)
+
+                # 3. YouTube Studio unexpected page must FAIL (never false-PASS)
+                ctx["urls"]["studio"] = f"{srv.base_url}/form"
+                res_studio_fail = await _check_09_youtube_studio(ctx)
+
+                # 4. Chat mode 0 turns must FAIL loudly
+                async def _zero_turn_chat(**_kw: Any) -> ChatSessionState:
+                    return ChatSessionState(chat_id="empty_chat_test", turns=[])
+
+                monkeypatch.setattr("spark_cli.chat.manager.run_chat_session", _zero_turn_chat)
+                res_chat_fail = await _check_14_chat_mode(
+                    {"cfg": cfg, "provider": FakeVerifyProvider(), "console": con}
+                )
+                return res_doc_fb, res_skip, res_studio_fail, res_chat_fail
+            finally:
+                sess_shared = ctx.get("shared_profile_session")
+                if sess_shared is not None:
+                    try:
+                        await sess_shared.close()
+                    except Exception:
+                        pass
+
+        res_doc_fb, res_skip, res_studio_fail, res_chat_fail = asyncio.run(_run_subchecks())
+        assert res_doc_fb.status == "PASS", res_doc_fb
+        assert ".docx" in res_doc_fb.reason
+        assert res_skip.status == "SKIPPED"
+        assert "scanned 1 course(s)" in res_skip.reason
+        assert "4 item(s)" in res_skip.reason
+        assert res_studio_fail.status == "FAIL"
+        assert res_chat_fail.status == "FAIL"

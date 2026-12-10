@@ -285,3 +285,36 @@ def test_classroom_cli_list_and_download(
     )
     assert r_dl.exit_code == 0, r_dl.output
     assert (dest / "Algorithms 101" / "Week 1 - Intro" / "lecture1.pdf").exists()
+
+
+def test_classroom_lazy_scroll_collapsed_and_detail_pages(
+    test_server: LocalTestServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify /sp/ filtering, scroll lazy-loading, collapsed item expansion, and detail-page parsing."""
+    dest = _setup_env(tmp_path, monkeypatch)
+    cfg = load_config()
+    lazy_url = f"{test_server.base_url}/classroom-lazy"
+    con = Console(file=StringIO(), force_terminal=False, no_color=True, width=120)
+
+    async def _run() -> tuple[list, list, dict, list]:
+        async with BrowserSession(headless=True, downloads_dir=str(dest), config=cfg) as sess:
+            courses = await list_classes(sess, url=lazy_url, headless=True, console=con)
+            stats: dict = {}
+            lazy_atts = await enumerate_classwork(sess, courses[0], scan_stats=stats)
+            docs_atts = await enumerate_classwork(sess, courses[1])
+            return courses, lazy_atts, stats, docs_atts
+
+    courses, lazy_atts, stats, docs_atts = asyncio.run(_run())
+    assert [c.id for c in courses] == ["lazy303", "docsonly404"]
+    assert "/sp/" not in courses[0].url
+    assert courses[0].name == "Lazy Systems 303"
+
+    names = {a.attachment_name for a in lazy_atts}
+    assert "collapsed_sheet.pdf" in names
+    assert "detail_guide.pdf" in names
+    assert "lazy_notes.pdf" in names
+    assert all("Calendar" not in n for n in names)
+    assert stats.get("items_opened", 0) >= 2
+    assert any(a.attachment_name == "handbook_doc" and a.kind == "docs" for a in docs_atts)

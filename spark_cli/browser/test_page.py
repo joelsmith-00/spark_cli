@@ -1521,6 +1521,108 @@ def _render_mock_classroom_doc_viewer_html(doc_id: str) -> str:
 </html>"""
 
 
+def _render_mock_classroom_lazy_home_html() -> str:
+    return """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Classes - Google Classroom (Lazy Mock)</title></head>
+<body>
+  <main role="main">
+    <div role="list" aria-label="Classes">
+      <div role="listitem" data-class-card="lazy303">
+        <a href="/classroom/c/lazy303/sp/all" aria-label="Open your work for Lazy Systems 303">Work</a>
+        <a href="/classroom/c/lazy303">Lazy Systems 303</a>
+        <div data-section>Batch L</div>
+      </div>
+      <div role="listitem" data-class-card="docsonly404">
+        <a href="/classroom/c/docsonly404/sp/all" aria-label="Open your work for Docs Only 404">Work</a>
+        <a href="/classroom/c/docsonly404">Docs Only 404</a>
+        <div data-section>Batch D</div>
+      </div>
+    </div>
+  </main>
+</body>
+</html>"""
+
+
+def _render_mock_classroom_lazy_classwork_html(cid: str) -> str:
+    if cid == "docsonly404":
+        return """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Docs Only 404 - Classwork</title></head>
+<body>
+  <nav role="tablist">
+    <a role="tab" aria-selected="false" href="/classroom/c/docsonly404">Stream</a>
+    <a role="tab" aria-selected="true" href="/classroom/c/docsonly404/w">Classwork</a>
+  </nav>
+  <main role="main">
+    <section data-topic="Handouts">
+      <h2>Handouts</h2>
+      <div role="listitem" data-item data-date="2026-12-08">
+        <h3>Course Handbook</h3>
+        <a href="/classroom/docs/handbook_doc?kind=docs" aria-label="Attachment: Google Docs: handbook_doc">handbook_doc</a>
+        <a href="https://example.com/ref" aria-label="Attachment: Link to https://example.com/ref">Reference Site</a>
+      </div>
+    </section>
+  </main>
+</body>
+</html>"""
+    return """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Lazy Systems 303 - Classwork</title></head>
+<body>
+  <nav role="tablist">
+    <a role="tab" aria-selected="false" href="/classroom/c/lazy303">Stream</a>
+    <a role="tab" aria-selected="true" href="/classroom/c/lazy303/w">Classwork</a>
+  </nav>
+  <main role="main">
+    <section data-topic="Collapsed Unit">
+      <h2>Collapsed Unit</h2>
+      <div role="listitem">
+        <div id="col-item-btn" role="button" aria-expanded="false" aria-label="Collapsed Material" onclick="
+          this.setAttribute('aria-expanded', 'true');
+          document.getElementById('col-item-body').style.display = 'block';
+        ">Collapsed Material</div>
+        <button type="button" aria-expanded="false" aria-label="Material options for Collapsed Material">more_vert</button>
+        <div id="col-item-body" style="display:none;">
+          <a href="/classroom/drive/collapsed_sheet.pdf" aria-label="Attachment: PDF: collapsed_sheet.pdf">collapsed_sheet.pdfPDF</a>
+          <a href="/classroom/c/lazy303/m/item1/details?hl=en" aria-label="View material">View material</a>
+        </div>
+      </div>
+    </section>
+    <div style="height: 1800px;">Scroll spacer</div>
+    <div id="lazy-slot"></div>
+  </main>
+  <script>
+    window.addEventListener('scroll', function () {
+      var slot = document.getElementById('lazy-slot');
+      if (slot && !slot.dataset.loaded && window.scrollY > 150) {
+        slot.dataset.loaded = '1';
+        slot.innerHTML = '<section data-topic="Lazy Topic"><h2>Lazy Topic</h2><div role="listitem"><h3>Lazy Item</h3><a href="/classroom/drive/lazy_notes.pdf" aria-label="Attachment: PDF: lazy_notes.pdf">lazy_notes.pdf</a></div></section>';
+      }
+    });
+  </script>
+</body>
+</html>"""
+
+
+def _render_mock_classroom_detail_html() -> str:
+    return """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Collapsed Material - Classroom</title></head>
+<body>
+  <header>
+    <a href="/classroom-lazy">Classroom</a>
+    <a href="/classroom/c/lazy303">Lazy Systems 303</a>
+    <a href="https://calendar.google.com/render?cid=ignored" aria-label="Google Calendar">Calendar</a>
+  </header>
+  <main role="main">
+    <h1>Collapsed Material</h1>
+    <a href="/classroom/drive/detail_guide.pdf" aria-label="Attachment: PDF: detail_guide.pdf">detail_guide.pdfPDF</a>
+  </main>
+</body>
+</html>"""
+
+
 def _mock_gmail_messages() -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = [
         {
@@ -2065,6 +2167,18 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
         elif self.path == "/classroom" or self.path.startswith("/classroom?"):
             self._send_html(_render_mock_classroom_home_html())
+        elif self.path == "/classroom-lazy" or self.path.startswith("/classroom-lazy?"):
+            self._send_html(_render_mock_classroom_lazy_home_html())
+        elif self.path.startswith("/classroom/c/lazy303/m/item1/details"):
+            self._send_html(_render_mock_classroom_detail_html())
+        elif self.path.startswith("/classroom/c/lazy303/w"):
+            self._send_html(_render_mock_classroom_lazy_classwork_html("lazy303"))
+        elif self.path.startswith("/classroom/c/lazy303"):
+            self._send_html(_render_mock_classroom_stream_html("lazy303"))
+        elif self.path.startswith("/classroom/c/docsonly404/w"):
+            self._send_html(_render_mock_classroom_lazy_classwork_html("docsonly404"))
+        elif self.path.startswith("/classroom/c/docsonly404"):
+            self._send_html(_render_mock_classroom_stream_html("docsonly404"))
         elif self.path.startswith("/classroom/c/algo101/w"):
             self._send_html(_render_mock_classroom_classwork_html("algo101"))
         elif self.path.startswith("/classroom/c/algo101"):

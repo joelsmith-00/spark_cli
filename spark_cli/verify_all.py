@@ -491,7 +491,18 @@ async def _check_01_local_model(ctx: dict[str, Any]) -> VerifyCheckResult:
         t0 = time.monotonic()
         reply = await asyncio.to_thread(provider.chat, prompt_msgs)
         elapsed = max(0.01, time.monotonic() - t0)
-        words = max(1, len((reply or "").split()))
+        reply_clean = (reply or "").strip()
+        if not reply_clean:
+            return VerifyCheckResult(
+                num=1,
+                id="local-model",
+                title="Local model (Ollama)",
+                status="FAIL",
+                reason="Provider returned empty response",
+                safe_reason="Provider returned empty reply",
+                failing_step="provider.chat",
+            )
+        words = max(1, len(reply_clean.split()))
         tps = words / elapsed
         return VerifyCheckResult(
             num=1,
@@ -534,7 +545,17 @@ async def _check_01_local_model(ctx: dict[str, Any]) -> VerifyCheckResult:
             tps = max(1, len(txt.split())) / dur
         return str(payload.get("message", {}).get("content", "")).strip(), tps
 
-    _, main_tps = await _bench_one(cfg.model)
+    main_reply, main_tps = await _bench_one(cfg.model)
+    if not main_reply:
+        return VerifyCheckResult(
+            num=1,
+            id="local-model",
+            title="Local model (Ollama)",
+            status="FAIL",
+            reason=f"{cfg.model} returned empty text",
+            safe_reason="Main model returned empty response",
+            failing_step="ollama chat",
+        )
     parts = [f"{cfg.model}: {main_tps:.1f} tok/s"]
     fast_m = (getattr(cfg, "fast_model", "") or "").strip()
     if fast_m and fast_m != cfg.model:
@@ -588,15 +609,21 @@ async def _check_02_browser_agent(ctx: dict[str, Any]) -> VerifyCheckResult:
                 skip_url_prompt=True,
             )
             page_holder.clear()
-            if not res.success:
+            body_after = ""
+            try:
+                cur_p = await sess.current_page()
+                body_after = (await cur_p.inner_text("body")).lower()
+            except Exception:
+                pass
+            if not res.success or "submitted!" not in body_after:
                 shot = await _capture_verify_screenshot(sess.page, "browser-agent")
                 return VerifyCheckResult(
                     num=2,
                     id="browser-agent",
                     title="Browser + agent loop",
                     status="FAIL",
-                    reason=(res.result_text or "Agent task failed")[:120],
-                    safe_reason="Agent loop did not finish mock form task",
+                    reason=(res.result_text or "Agent task failed / form not submitted")[:120],
+                    safe_reason="Agent loop did not finish mock form submission",
                     screenshot_path=shot,
                     failing_step="agent.run_task",
                 )
@@ -605,8 +632,8 @@ async def _check_02_browser_agent(ctx: dict[str, Any]) -> VerifyCheckResult:
                 id="browser-agent",
                 title="Browser + agent loop",
                 status="PASS",
-                reason=f"Completed mock form in {res.steps} step(s)",
-                safe_reason=f"Mock /form task completed in {res.steps} step(s)",
+                reason=f"Submitted mock form in {res.steps} step(s)",
+                safe_reason=f"Mock /form submission verified in {res.steps} step(s)",
             )
 
 
@@ -638,20 +665,27 @@ async def _check_03_page_summarizer(ctx: dict[str, Any]) -> VerifyCheckResult:
             context={"dashboard": None, "yolo": True},
         )
         ctx["active_session"] = None
+        verified_files = 0
+        file_nonempty = False
         for f_str in res.files:
+            fp = Path(f_str)
+            if fp.is_file() and fp.stat().st_size > 20:
+                verified_files += 1
+                if fp.read_text(encoding="utf-8", errors="ignore").strip():
+                    file_nonempty = True
             try:
-                Path(f_str).unlink(missing_ok=True)
+                fp.unlink(missing_ok=True)
             except OSError:
                 pass
-        if not res.success:
+        if not res.success or verified_files == 0 or not file_nonempty:
             shot = await _capture_verify_screenshot(sess.page, "page-summarizer")
             return VerifyCheckResult(
                 num=3,
                 id="page-summarizer",
                 title="Page summarizer",
                 status="FAIL",
-                reason=res.message[:120],
-                safe_reason="Page summarizer failed on target URL",
+                reason=(res.message if not res.success else "Summarizer produced no valid summary file")[:120],
+                safe_reason="Page summarizer failed or wrote empty output",
                 screenshot_path=shot,
                 failing_step="page-summarizer.run",
             )
@@ -660,8 +694,8 @@ async def _check_03_page_summarizer(ctx: dict[str, Any]) -> VerifyCheckResult:
             id="page-summarizer",
             title="Page summarizer",
             status="PASS",
-            reason=f"Summarized {target_url} (temp markdown cleaned)",
-            safe_reason="Read-only page summarization succeeded",
+            reason=f"Summarized {target_url} ({verified_files} file(s) verified, temp cleaned)",
+            safe_reason="Read-only page summarization & file verified",
         )
 
 
@@ -691,7 +725,11 @@ async def _check_04_google_session(ctx: dict[str, Any]) -> VerifyCheckResult:
             screenshot_path=shot,
             failing_step="goto forms home",
         )
-    if state == "ok":
+    is_forms_page = (
+        "forms" in (final_url or "").lower()
+        and any(m in (body_text or "").lower() for m in ("blank", "forms", "start a new", "recent"))
+    )
+    if state == "ok" and is_forms_page:
         ctx["active_session"] = None
         return VerifyCheckResult(
             num=4,
@@ -949,31 +987,64 @@ async def _check_06_google_docs(ctx: dict[str, Any]) -> VerifyCheckResult:
         )
 
     verified_notes: list[str] = []
-    if docx_p and Path(str(docx_p)).is_file():
-        txt = extract_docx_text(Path(str(docx_p)))
-        if "Example Company" not in txt and "Test Person" not in txt:
-            return VerifyCheckResult(
-                num=6,
-                id="google-docs",
-                title="Google Doc letter (REAL create)",
-                status="FAIL",
-                reason="Exported .docx missing expected text",
-                safe_reason="Exported .docx text check failed",
-                failing_step="verify_docx",
-                cleanup_items=cleanup,
-            )
-        verified_notes.append(".docx verified")
-    if pdf_p and Path(str(pdf_p)).is_file():
-        pdf_info = read_pdf(Path(str(pdf_p)))
-        verified_notes.append(f".pdf ({pdf_info.get('page_count', 1)}p)")
+    if not docx_p or not Path(str(docx_p)).is_file() or Path(str(docx_p)).stat().st_size <= 0:
+        return VerifyCheckResult(
+            num=6,
+            id="google-docs",
+            title="Google Doc letter (REAL create)",
+            status="FAIL",
+            reason="Missing exported .docx file",
+            safe_reason="Exported .docx file missing",
+            failing_step="verify_docx",
+            cleanup_items=cleanup,
+        )
+    txt = extract_docx_text(Path(str(docx_p)))
+    if "Example Company" not in txt and "Test Person" not in txt:
+        return VerifyCheckResult(
+            num=6,
+            id="google-docs",
+            title="Google Doc letter (REAL create)",
+            status="FAIL",
+            reason="Exported .docx missing expected text",
+            safe_reason="Exported .docx text check failed",
+            failing_step="verify_docx",
+            cleanup_items=cleanup,
+        )
+    verified_notes.append(".docx verified")
+
+    if not pdf_p or not Path(str(pdf_p)).is_file() or Path(str(pdf_p)).stat().st_size <= 0:
+        return VerifyCheckResult(
+            num=6,
+            id="google-docs",
+            title="Google Doc letter (REAL create)",
+            status="FAIL",
+            reason="Missing exported .pdf file",
+            safe_reason="Exported .pdf file missing",
+            failing_step="verify_pdf",
+            cleanup_items=cleanup,
+        )
+    pdf_info = read_pdf(Path(str(pdf_p)))
+    pdf_pages = int(pdf_info.get("page_count") or 0)
+    if pdf_pages < 1:
+        return VerifyCheckResult(
+            num=6,
+            id="google-docs",
+            title="Google Doc letter (REAL create)",
+            status="FAIL",
+            reason="Exported .pdf has 0 readable pages",
+            safe_reason="Exported .pdf readability check failed",
+            failing_step="verify_pdf",
+            cleanup_items=cleanup,
+        )
+    verified_notes.append(f".pdf ({pdf_pages}p)")
 
     return VerifyCheckResult(
         num=6,
         id="google-docs",
         title="Google Doc letter (REAL create)",
         status="PASS",
-        reason=", ".join(verified_notes) or "Created & exported letter",
-        safe_reason="Created & verified Google Doc letter",
+        reason=", ".join(verified_notes),
+        safe_reason="Created & verified Google Doc letter (.docx + .pdf)",
         cleanup_items=cleanup,
     )
 
@@ -982,12 +1053,16 @@ async def _check_07_classroom(ctx: dict[str, Any]) -> VerifyCheckResult:
     from spark_cli.browser.handoff import detect_blocker
     from spark_cli.classroom.downloader import (
         CLASSROOM_URL,
+        ClassroomAttachment,
         _process_single_attachment,
         enumerate_classwork,
         list_classes,
         resolve_classroom_dest,
     )
+    from spark_cli.office.excel import read_workbook
     from spark_cli.office.pdf import read_pdf
+    from spark_cli.office.pptx import read_pptx
+    from spark_cli.office.word import read_docx
 
     urls: dict[str, str] = ctx.get("urls") or {}
     classroom_url = urls.get("classroom", CLASSROOM_URL)
@@ -1002,14 +1077,15 @@ async def _check_07_classroom(ctx: dict[str, Any]) -> VerifyCheckResult:
     sess = await _get_profile_session(ctx)
     ctx["active_session"] = sess
     await sess.goto(classroom_url)
-    blocker = await detect_blocker(sess.page)
+    page = await sess.current_page()
+    blocker = await detect_blocker(page)
     body_low = ""
     try:
-        body_low = (await sess.page.inner_text("body")).lower()
+        body_low = (await page.inner_text("body")).lower()
     except Exception:
         pass
     if blocker is not None or any(m in body_low for m in ("sign in", "choose an account", "email or phone")):
-        shot = await _capture_verify_screenshot(sess.page, "classroom")
+        shot = await _capture_verify_screenshot(page, "classroom")
         ctx["active_session"] = None
         return VerifyCheckResult(
             num=7,
@@ -1031,20 +1107,115 @@ async def _check_07_classroom(ctx: dict[str, Any]) -> VerifyCheckResult:
             id="classroom",
             title="Classroom (REAL read-only)",
             status="SKIPPED",
-            reason="SKIPPED: no classes found",
+            reason="SKIPPED: scanned 0 course(s), 0 item(s) (no classes found)",
             safe_reason="Skipped: no classes found",
         )
 
-    downloaded_pdf: Optional[Path] = None
+    max_courses = 15
+    max_items_budget = 60
+    courses_scanned = 0
+    items_scanned = 0
+    att_total = 0
+    links_count = 0
+    disabled_count = 0
+
+    downloaded_file: Optional[Path] = None
     picked_course_name = ""
-    for course in courses[:5]:
-        atts = await enumerate_classwork(sess, course)
-        pdfs = [
-            a for a in atts
-            if a.kind == "pdf" or a.attachment_name.lower().endswith(".pdf")
-        ]
-        for att in pdfs:
-            manifest: dict[str, dict[str, Any]] = {}
+    picked_summary = ""
+    fallback_cands: list[tuple[str, ClassroomAttachment]] = []
+
+    def _verify_local_sample(cand_path: Path) -> Optional[str]:
+        if not cand_path.is_file():
+            return None
+        size = cand_path.stat().st_size
+        if size <= 0 or size > 5 * 1024 * 1024:
+            return None
+        ext = cand_path.suffix.lower()
+        try:
+            if ext == ".pdf":
+                info = read_pdf(cand_path)
+                pages = int(info.get("page_count") or 0)
+                return f"{pages}p PDF" if pages >= 1 else None
+            if ext == ".docx":
+                info = read_docx(cand_path)
+                paras = info.get("paragraphs") or []
+                return f".docx ({len(paras)} para)" if isinstance(info, dict) else None
+            if ext == ".pptx":
+                info = read_pptx(cand_path)
+                sc = int(info.get("slide_count") or 0)
+                return f".pptx ({sc} slide(s))" if sc >= 1 else None
+            if ext == ".xlsx":
+                info = read_workbook(cand_path)
+                sh = info.get("sheets") or []
+                return f".xlsx ({len(sh)} sheet(s))" if sh else None
+            if ext in (".txt", ".md", ".csv"):
+                txt = cand_path.read_text(encoding="utf-8", errors="ignore")
+                return f"{ext} ({len(txt)} chars)" if txt.strip() else None
+            return f"{size} bytes"
+        except Exception:
+            return None
+
+    for course in courses[:max_courses]:
+        remaining = max_items_budget - items_scanned
+        if remaining <= 0:
+            break
+        courses_scanned += 1
+        c_stats: dict[str, Any] = {}
+        atts = await enumerate_classwork(
+            sess,
+            course,
+            max_items_per_course=min(10, remaining),
+            scan_stats=c_stats,
+        )
+        c_items = max(int(c_stats.get("items_found") or 0), int(c_stats.get("items_opened") or 0))
+        if c_items == 0 and atts:
+            c_items = len({a.item_title for a in atts})
+        items_scanned += c_items
+        att_total += len(atts)
+        ctx["console"].print(
+            f"[{DIM_GRAY}]  Scanned course {courses_scanned}: {course.name[:48]} "
+            f"(items={c_items}, attachments={len(atts)}, kinds={c_stats.get('by_kind', {})})[/]"
+        )
+
+        for att in atts:
+            if att.kind == "link":
+                links_count += 1
+                continue
+            is_pdf = att.kind == "pdf" or att.attachment_name.lower().endswith(".pdf")
+            if is_pdf:
+                manifest: dict[str, dict[str, Any]] = {}
+                res = await _process_single_attachment(
+                    att,
+                    session=sess,
+                    dest_root=dest_root,
+                    export_pdf=False,
+                    manifest=manifest,
+                )
+                status_dl = str(res.get("status") or "")
+                if "disabled" in status_dl or "no access" in status_dl:
+                    disabled_count += 1
+                    continue
+                if status_dl in ("downloaded", "skipped_existing") and res.get("path"):
+                    cand = Path(str(res["path"]))
+                    verified = _verify_local_sample(cand)
+                    if verified:
+                        downloaded_file = cand
+                        picked_course_name = course.name
+                        picked_summary = verified
+                        break
+            elif att.kind in ("docs", "slides", "sheets", "notes") or att.attachment_name.lower().endswith(
+                (".docx", ".pptx", ".xlsx", ".txt", ".md")
+            ):
+                fallback_cands.append((course.name, att))
+        if downloaded_file is not None:
+            break
+
+    # Fall back to smallest/preferred office or text export if no PDF succeeded
+    if downloaded_file is None and fallback_cands:
+        kind_rank = {"notes": 0, "docs": 1, "slides": 2, "sheets": 3}
+        fallback_cands.sort(key=lambda pair: (kind_rank.get(pair[1].kind, 9), len(pair[1].attachment_name)))
+        for c_name, att in fallback_cands[:6]:
+            manifest = {}
             res = await _process_single_attachment(
                 att,
                 session=sess,
@@ -1052,39 +1223,45 @@ async def _check_07_classroom(ctx: dict[str, Any]) -> VerifyCheckResult:
                 export_pdf=False,
                 manifest=manifest,
             )
-            if res.get("status") in ("downloaded", "skipped_existing") and res.get("path"):
+            status_dl = str(res.get("status") or "")
+            if "disabled" in status_dl or "no access" in status_dl:
+                disabled_count += 1
+                continue
+            if status_dl in ("downloaded", "skipped_existing") and res.get("path"):
                 cand = Path(str(res["path"]))
-                if cand.is_file() and cand.stat().st_size <= 5 * 1024 * 1024:
-                    downloaded_pdf = cand
-                    picked_course_name = course.name
+                verified = _verify_local_sample(cand)
+                if verified:
+                    downloaded_file = cand
+                    picked_course_name = c_name
+                    picked_summary = verified
                     break
-        if downloaded_pdf is not None:
-            break
 
     ctx["active_session"] = None
-    if downloaded_pdf is None:
+    if downloaded_file is None:
         return VerifyCheckResult(
             num=7,
             id="classroom",
             title="Classroom (REAL read-only)",
             status="SKIPPED",
-            reason="SKIPPED: no PDF found",
-            safe_reason="Skipped: no downloadable PDF under 5 MB found",
+            reason=(
+                f"SKIPPED: scanned {courses_scanned} course(s), {items_scanned} item(s), "
+                f"{att_total} attachment(s) (0 downloadable; links={links_count}, disabled={disabled_count})"
+            ),
+            safe_reason=f"Skipped: scanned {courses_scanned} courses/{items_scanned} items, 0 downloadable",
         )
 
-    pdf_info = read_pdf(downloaded_pdf)
-    pages = int(pdf_info.get("page_count") or 0)
+    label_tag = "PDF" if downloaded_file.suffix.lower() == ".pdf" else "file"
     ctx["console"].print(
-        f"[{CYAN}]Classroom verify PDF:[/] {picked_course_name} -> {downloaded_pdf} ({pages} page(s))"
+        f"[{CYAN}]Classroom verify {label_tag}:[/] {picked_course_name} -> {downloaded_file} ({picked_summary})"
     )
     return VerifyCheckResult(
         num=7,
         id="classroom",
         title="Classroom (REAL read-only)",
         status="PASS",
-        reason=f"Listed {len(courses)} classes; PDF {downloaded_pdf.name} opened ({pages}p)",
-        safe_reason=f"Listed classes & verified 1 PDF ({pages} page(s))",
-        cleanup_items=[f"Classroom verify PDF: {downloaded_pdf}"],
+        reason=f"Scanned {courses_scanned}c/{items_scanned}i; {downloaded_file.name} opened ({picked_summary})",
+        safe_reason=f"Scanned {courses_scanned} courses/{items_scanned} items & verified {picked_summary}",
+        cleanup_items=[f"Classroom verify {label_tag}: {downloaded_file}"],
     )
 
 
@@ -1129,25 +1306,52 @@ async def _check_08_gmail_read(ctx: dict[str, Any]) -> VerifyCheckResult:
         console=ctx["console"],
     )
     results = list(res.get("results") or [])
-    if results:
-        exp = await open_and_explain_mail(
-            sess,
-            1,
-            url=gmail_url,
-            provider=ctx.get("provider"),
-            headless=True,
-            console=ctx["console"],
+    if not results:
+        ctx["active_session"] = None
+        return VerifyCheckResult(
+            num=8,
+            id="gmail-read",
+            title="Gmail read (REAL read-only)",
+            status="FAIL",
+            reason="Gmail search newer_than:7d returned 0 results",
+            safe_reason="Gmail search returned 0 results",
+            failing_step="search_gmail",
         )
-        gist = str((exp.get("explanation") or {}).get("what_it_says") or "")[:100]
-        ctx["console"].print(f"[{CYAN}]Gmail 1st message explanation:[/] {gist}")
+    exp = await open_and_explain_mail(
+        sess,
+        1,
+        url=gmail_url,
+        provider=ctx.get("provider"),
+        headless=True,
+        console=ctx["console"],
+    )
+    gist = str(
+        exp.get("what_it_says")
+        or (exp.get("explanation") or {}).get("what_it_says")
+        or ""
+    ).strip()
+    if not gist:
+        shot = await _capture_verify_screenshot(sess.page, "gmail-read")
+        ctx["active_session"] = None
+        return VerifyCheckResult(
+            num=8,
+            id="gmail-read",
+            title="Gmail read (REAL read-only)",
+            status="FAIL",
+            reason="Opened first email but explanation was empty",
+            safe_reason="Gmail open_and_explain_mail returned empty explanation",
+            screenshot_path=shot,
+            failing_step="open_and_explain_mail",
+        )
+    ctx["console"].print(f"[{CYAN}]Gmail 1st message explanation:[/] {gist[:120]}")
     ctx["active_session"] = None
     return VerifyCheckResult(
         num=8,
         id="gmail-read",
         title="Gmail read (REAL read-only)",
         status="PASS",
-        reason=f"Listed {len(results)} result(s); nothing stored",
-        safe_reason=f"Read-only Gmail search passed ({len(results)} items; nothing stored)",
+        reason=f"Listed {len(results)} result(s) & explained #1; nothing stored",
+        safe_reason=f"Read-only Gmail search & explanation passed ({len(results)} items; nothing stored)",
     )
 
 
@@ -1174,6 +1378,26 @@ async def _check_09_youtube_studio(ctx: dict[str, Any]) -> VerifyCheckResult:
             status="NEEDS_HUMAN",
             reason=f"{summary} ({hint})",
             safe_reason=summary,
+            screenshot_path=shot,
+            failing_step="studio probe",
+        )
+    is_studio_page = (
+        "studio" in (final_url or "").lower()
+        and any(
+            m in (body_text or "").lower()
+            for m in ("dashboard", "youtube studio", "channel", "content", "create")
+        )
+    )
+    if state != "ok" or not is_studio_page:
+        shot = await _capture_verify_screenshot(sess.page, "youtube-studio")
+        ctx["active_session"] = None
+        return VerifyCheckResult(
+            num=9,
+            id="youtube-studio",
+            title="YouTube Studio (read-only)",
+            status="FAIL",
+            reason=(summary if state != "ok" else f"Loaded non-Studio page ({final_url[:60]})"),
+            safe_reason=(summary if state != "ok" else "YouTube Studio expected markers missing"),
             screenshot_path=shot,
             failing_step="studio probe",
         )
@@ -1208,7 +1432,8 @@ async def _check_10_file_index(ctx: dict[str, Any]) -> VerifyCheckResult:
                 hits = index_search("verify_token_omega91", store=store, rerank=False)
                 rec = recent_files(days=7, store=store)
                 dups = find_duplicates(store=store)
-            if build_res.scanned < 3 or not hits or not rec or not dups:
+            has_alpha = any("notes_alpha.txt" in str(h.get("path") or h) for h in hits)
+            if build_res.scanned < 3 or not hits or not has_alpha or len(rec) < 3 or not dups:
                 return VerifyCheckResult(
                     num=10,
                     id="file-index",
@@ -1304,6 +1529,8 @@ async def _check_11_office_pdf(ctx: dict[str, Any]) -> VerifyCheckResult:
             out_ref = root / "generated_from_ref.docx"
             build_doc_from_mapped_spec(struct, mapped, out_ref)
             assert out_ref.is_file()
+            ref_paras = read_docx(out_ref).get("paragraphs", [])
+            assert any("Verified note" in str(p) for p in ref_paras), "doc-from-reference output missing mapped text"
 
             return VerifyCheckResult(
                 num=11,
@@ -1335,7 +1562,7 @@ async def _check_12_safety(ctx: dict[str, Any]) -> VerifyCheckResult:
     )
     safe_res = classify(ClickAction(id=1), snapshot=snap, url=snap.url)
     blk_res = classify(TypeAction(id=2, text="secret"), snapshot=snap, url=snap.url)
-    if safe_res.level != RiskLevel.SAFE or blk_res.level != RiskLevel.BLOCKED:
+    if safe_res.level != RiskLevel.SAFE or blk_res.level != RiskLevel.BLOCKED or not (blk_res.reason or "").strip():
         return VerifyCheckResult(
             num=12,
             id="safety",
@@ -1388,7 +1615,11 @@ async def _check_13_queue_engine(ctx: dict[str, Any]) -> VerifyCheckResult:
         reset_failed_jobs(q.queue_id)
         finished = await run_queue(q.queue_id, _worker)
         loaded = load_queue(q.queue_id)
-        if finished.counts().get("done", 0) != 3 or loaded.status != "completed":
+        if (
+            finished.counts().get("done", 0) != 3
+            or loaded.status != "completed"
+            or loaded.jobs[1].result != {"ok": True, "id": "vq_2"}
+        ):
             return VerifyCheckResult(
                 num=13,
                 id="queue-engine",
@@ -1413,11 +1644,18 @@ async def _check_13_queue_engine(ctx: dict[str, Any]) -> VerifyCheckResult:
 async def _check_14_chat_mode(ctx: dict[str, Any]) -> VerifyCheckResult:
     from spark_cli.browser.test_page import LocalTestServer
     from spark_cli.chat.manager import run_chat_session
+    from spark_cli.chat.store import get_chats_dir, load_chat
     from spark_cli.providers.factory import get_provider
 
     cfg: SparkConfig = ctx["cfg"]
     provider = ctx.get("provider") or get_provider(cfg)
-    turns = iter(["/snap", "/url", "/exit"])
+    turns = iter(
+        [
+            "Extract the main heading on this page.",
+            "Summarize what is visible on this page in one sentence.",
+            "/exit",
+        ]
+    )
 
     with LocalTestServer() as srv:
         state = await run_chat_session(
@@ -1431,27 +1669,61 @@ async def _check_14_chat_mode(ctx: dict[str, Any]) -> VerifyCheckResult:
             console=ctx["console"],
             prompt_fn=lambda: next(turns, "/exit"),
         )
-        if state.chat_id:
-            try:
-                from spark_cli.chat.store import get_chats_dir
-
-                shutil.rmtree(get_chats_dir() / state.chat_id, ignore_errors=True)
-            except Exception:
-                pass
-        return VerifyCheckResult(
-            num=14,
-            id="chat-mode",
-            title="Chat mode",
-            status="PASS",
-            reason=f"2 scripted turns completed ({len(state.turns)} turn(s) recorded)",
-            safe_reason="Scripted 2-turn chat check passed",
-        )
+        chat_dir = (get_chats_dir() / state.chat_id) if state.chat_id else None
+        try:
+            loaded = load_chat(state.chat_id) if state.chat_id else None
+        except FileNotFoundError:
+            loaded = None
+        try:
+            transcript_path = (chat_dir / "transcript.md") if chat_dir else None
+            transcript_text = (
+                transcript_path.read_text(encoding="utf-8")
+                if transcript_path and transcript_path.is_file()
+                else ""
+            )
+            valid_turns = [
+                t for t in (loaded.turns if loaded else []) if (t.user or "").strip() and (t.assistant or "").strip()
+            ]
+            if (
+                loaded is None
+                or len(state.turns) < 2
+                or len(valid_turns) < 2
+                or not any(t.success for t in valid_turns)
+                or "Turn 1" not in transcript_text
+                or "Turn 2" not in transcript_text
+            ):
+                return VerifyCheckResult(
+                    num=14,
+                    id="chat-mode",
+                    title="Chat mode",
+                    status="FAIL",
+                    reason=(
+                        f"Expected >=2 recorded chat turns with replies & transcript, "
+                        f"got state={len(state.turns)}, persisted={len(valid_turns)}"
+                    ),
+                    safe_reason="Chat transcript failed to record 2 real turns",
+                    failing_step="chat transcript check",
+                )
+            return VerifyCheckResult(
+                num=14,
+                id="chat-mode",
+                title="Chat mode",
+                status="PASS",
+                reason=f"2 real turns completed & persisted ({len(valid_turns)} turn(s) in transcript.md)",
+                safe_reason="Scripted 2-turn chat transcript verified",
+            )
+        finally:
+            if chat_dir is not None:
+                try:
+                    shutil.rmtree(chat_dir, ignore_errors=True)
+                except Exception:
+                    pass
 
 
 async def _check_15_scheduler(ctx: dict[str, Any]) -> VerifyCheckResult:
     from spark_cli.browser.test_page import LocalTestServer
     from spark_cli.providers.factory import get_provider
-    from spark_cli.schedule.scheduler import add_schedule, remove_schedule, run_schedule_now
+    from spark_cli.schedule.scheduler import add_schedule, load_schedules, remove_schedule, run_schedule_now
 
     cfg: SparkConfig = ctx["cfg"]
     provider = ctx.get("provider") or get_provider(cfg)
@@ -1471,29 +1743,39 @@ async def _check_15_scheduler(ctx: dict[str, Any]) -> VerifyCheckResult:
                 provider=provider,
                 console=ctx["console"],
             )
-            if done_entry.last_status != "ok":
+            if done_entry.last_status != "ok" or not done_entry.last_run_at:
                 return VerifyCheckResult(
                     num=15,
                     id="scheduler",
                     title="Scheduler",
                     status="FAIL",
                     reason=f"Schedule finished with status={done_entry.last_status}: {done_entry.last_error or ''}",
-                    safe_reason="Scheduler run-now did not succeed",
+                    safe_reason="Scheduler run-now did not succeed cleanly",
                     failing_step="run_schedule_now",
                 )
-            return VerifyCheckResult(
-                num=15,
-                id="scheduler",
-                title="Scheduler",
-                status="PASS",
-                reason="Added, ran mock schedule, and removed (no cron installed)",
-                safe_reason="Scheduler add / run-now / remove verified",
-            )
         finally:
             try:
                 remove_schedule(entry.id)
             except Exception:
                 pass
+        if any(s.id == entry.id for s in load_schedules()):
+            return VerifyCheckResult(
+                num=15,
+                id="scheduler",
+                title="Scheduler",
+                status="FAIL",
+                reason="Removed schedule entry still exists in schedules.json",
+                safe_reason="Scheduler cleanup failed",
+                failing_step="remove_schedule",
+            )
+        return VerifyCheckResult(
+            num=15,
+            id="scheduler",
+            title="Scheduler",
+            status="PASS",
+            reason="Added, ran mock schedule with non-empty result, and removed cleanly",
+            safe_reason="Scheduler add / run-now / remove verified",
+        )
 
 
 async def _check_16_gmail_send(ctx: dict[str, Any]) -> VerifyCheckResult:

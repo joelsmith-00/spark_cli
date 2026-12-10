@@ -24,7 +24,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from spark_cli.browser.handoff import detect_blocker, wait_for_human
-from spark_cli.browser.session import BrowserSession
+from spark_cli.browser.session import BrowserSession, save_download_safely
 from spark_cli.config import SparkConfig, ensure_spark_home, get_outputs_dir, load_config
 from spark_cli.providers.base import BaseProvider
 from spark_cli.queue.engine import (
@@ -277,39 +277,60 @@ async def list_classes(
 ) -> list[ClassroomCourse]:
     """Open Classroom read-only and extract enrolled class names, sections, and URLs."""
     await _ensure_logged_in(session, url, headless=headless, console=console)
-    page = session.page
+    page = await session.current_page()
     base = page.url or url
 
     raw_items: list[dict[str, str]] = await page.evaluate(
-        """() => {
+        r"""() => {
             const out = [];
-            const seen = new Set();
-            // 1. Mock or semantic listitem cards
+            const seenCid = new Set();
+            const extractCid = (href) => {
+                const m = (href || '').match(/\/c\/([^\/?#]+)/);
+                return m ? m[1] : '';
+            };
+            const isCleanCourseLink = (link) => {
+                const href = link.getAttribute('href') || '';
+                const aria = (link.getAttribute('aria-label') || '').toLowerCase();
+                if (!href.includes('/c/')) return false;
+                if (href.includes('/sp/') || href.includes('/a/') || href.includes('/m/') || href.includes('/w/') || href.includes('/p/')) {
+                    return false;
+                }
+                if (aria.startsWith('open your work')) return false;
+                return true;
+            };
+            const getLinkLabel = (link) => (
+                (link.innerText || '').trim() ||
+                (link.getAttribute('aria-label') || '').trim()
+            );
+            // 1. Mock or semantic listitem cards (keep DOM order = most recently active first)
             const cards = document.querySelectorAll('[data-class-card], [role="listitem"], li');
             for (const card of cards) {
-                const link = card.querySelector('a[href*="/c/"]');
-                if (!link) continue;
+                const cleanLinks = Array.from(card.querySelectorAll('a[href*="/c/"]')).filter(isCleanCourseLink);
+                if (!cleanLinks.length) continue;
+                const link = cleanLinks.find((l) => getLinkLabel(l).length > 0) || cleanLinks[0];
                 const href = link.getAttribute('href') || '';
-                if (!href || seen.has(href)) continue;
-                seen.add(href);
-                const name = (link.innerText || link.getAttribute('aria-label') || '').trim();
+                const cid = extractCid(href);
+                if (!href || (cid && seenCid.has(cid))) continue;
+                const heading = card.querySelector('h2, h3, [role="heading"]');
+                const name = getLinkLabel(link) || (heading ? (heading.innerText || '').trim() : '');
+                if (!name) continue;
+                if (cid) seenCid.add(cid);
                 const secEl = card.querySelector('[data-section], .section, [class*="section"]');
                 const section = secEl ? (secEl.innerText || '').trim() : '';
-                if (name) {
-                    out.push({href, name, section});
-                }
+                out.push({href, cid, name, section});
             }
-            // 2. Fallback: any course link /c/<id> on Google Classroom
+            // 2. Fallback: clean /c/<id> course links anywhere on Classroom home
             if (out.length === 0) {
-                const links = document.querySelectorAll('a[href*="/c/"]');
+                const links = Array.from(document.querySelectorAll('a[href*="/c/"]'));
                 for (const link of links) {
+                    if (!isCleanCourseLink(link)) continue;
                     const href = link.getAttribute('href') || '';
-                    if (!href || seen.has(href) || href.includes('/w')) continue;
-                    seen.add(href);
-                    const name = (link.innerText || link.getAttribute('aria-label') || '').trim();
-                    if (name) {
-                        out.push({href, name, section: ''});
-                    }
+                    const cid = extractCid(href);
+                    if (!href || (cid && seenCid.has(cid))) continue;
+                    const name = (link.getAttribute('aria-label') || link.innerText || '').trim();
+                    if (!name) continue;
+                    if (cid) seenCid.add(cid);
+                    out.push({href, cid, name, section: ''});
                 }
             }
             return out;
@@ -317,14 +338,22 @@ async def list_classes(
     )
 
     courses: list[ClassroomCourse] = []
+    seen_ids: set[str] = set()
     for item in raw_items:
         _, _, clean_name = detect_and_strip_injection(str(item.get("name") or ""))
         _, _, clean_sec = detect_and_strip_injection(str(item.get("section") or ""))
         lines = [ln.strip() for ln in clean_name.splitlines() if ln.strip()]
         name_final = lines[0] if lines else clean_name.strip()
+        name_final = re.sub(r"^Open your work for\s+", "", name_final, flags=re.I).strip("\"' ")
         sec_final = clean_sec.strip() or (lines[1] if len(lines) > 1 else "")
         full_url = urljoin(base, str(item.get("href") or ""))
-        cid = full_url.rstrip("/").split("/c/")[-1].split("/")[0] if "/c/" in full_url else ""
+        cid = str(item.get("cid") or "").strip()
+        if not cid and "/c/" in full_url:
+            cid = full_url.rstrip("/").split("/c/")[-1].split("?")[0].split("/")[0]
+        if cid and cid in seen_ids:
+            continue
+        if cid:
+            seen_ids.add(cid)
         courses.append(
             ClassroomCourse(
                 id=cid,
@@ -370,28 +399,80 @@ def match_classroom_class(query: str, courses: Sequence[ClassroomCourse]) -> Cla
     return best
 
 
-def _infer_kind(url: str, label: str, explicit_kind: str = "") -> str:
+def _infer_kind(
+    url: str,
+    label: str,
+    explicit_kind: str = "",
+    aria_label: str = "",
+) -> str:
     if explicit_kind:
         ek = explicit_kind.strip().lower()
         if ek in ("pdf", "docs", "slides", "sheets", "notes", "link"):
             return ek
     low_u = (url or "").lower()
     low_l = (label or "").lower()
+    low_a = (aria_label or "").lower()
+
+    if "attachment: youtube" in low_a or "attachment: link to" in low_a:
+        return "link"
+    if "youtube.com" in low_u or "youtu.be" in low_u:
+        return "link"
+    if "attachment: pdf:" in low_a:
+        return "pdf"
+    if any(k in low_a for k in ("google slides", "microsoft powerpoint", "powerpoint", "slides:")):
+        return "slides"
+    if any(k in low_a for k in ("google sheets", "microsoft excel", "excel", "sheets:")):
+        return "sheets"
+    if any(k in low_a for k in ("google docs", "microsoft word", "word:")):
+        return "docs"
+
     if "docs.google.com/presentation" in low_u or "slides" in low_u or low_l.endswith((".pptx", ".ppt")):
         return "slides"
     if "docs.google.com/spreadsheets" in low_u or "sheet" in low_u or low_l.endswith((".xlsx", ".xls")):
         return "sheets"
     if "docs.google.com/document" in low_u or "/docs/doc" in low_u or low_l.endswith((".docx", ".doc")):
         return "docs"
-    if low_l.endswith(".pdf") or ".pdf" in low_u or "drive" in low_u:
-        if low_l.endswith((".txt", ".md")):
-            return "notes"
-        return "pdf"
     if low_l.endswith((".txt", ".md")):
         return "notes"
-    if "youtube.com" in low_u or "youtu.be" in low_u or (low_u.startswith(("http://", "https://")) and "/classroom/" not in low_u):
+    if low_l.endswith(".pdf") or ".pdf" in low_u or "drive.google.com/file" in low_u or "drive" in low_u:
+        return "pdf"
+    if low_u.startswith(("http://", "https://")) and "/classroom/" not in low_u and "classroom.google.com" not in low_u:
         return "link"
     return "notes"
+
+
+def _clean_attachment_name(raw_name: str, aria_label: str, href: str) -> str:
+    """Extract a clean human-readable filename from Classroom attachment aria/text."""
+    aria = (aria_label or "").strip()
+    if aria.lower().startswith("attachment:"):
+        tail = aria.split(":", 1)[1].strip()
+        # Strip leading type token e.g. "PDF: Foo.pdf" or "Microsoft Word: Bar.docx"
+        m = re.match(
+            r"^(?:PDF|Google\s+Docs?|Google\s+Slides?|Google\s+Sheets?|Microsoft\s+Word|Microsoft\s+PowerPoint|Microsoft\s+Excel|Word|PowerPoint|Excel|Text|Video|File)\s*:\s*(.+)$",
+            tail,
+            re.I,
+        )
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+        if tail.lower().startswith("link to "):
+            return tail[8:].strip() or raw_name
+        if tail:
+            return tail
+
+    txt = (raw_name or "").strip()
+    # Clean duplicated type suffix from Classroom spans e.g. "foo.pdfPDF"
+    txt = re.sub(r"(\.[a-z0-9]{2,5})(?:PDF|Word|Slides|Sheets|PowerPoint|Excel)$", r"\1", txt, flags=re.I)
+    if txt:
+        return txt
+    return href or "attachment"
+
+
+def _canonical_attachment_key(full_url: str) -> str:
+    """Normalize Drive/Docs URLs for dedup without collapsing distinct files."""
+    m = re.search(r"(?:drive|docs)\.google\.com/(?:file|document|presentation|spreadsheets)/d/([a-zA-Z0-9_-]+)", full_url)
+    if m:
+        return f"gdrive:{m.group(1)}"
+    return full_url.split("#")[0].rstrip("/")
 
 
 def _matches_kinds_filter(kind: str, kinds_filter: Optional[str]) -> bool:
@@ -420,6 +501,100 @@ def _parse_date_only(value: str) -> Optional[datetime]:
         return None
 
 
+async def _scroll_classwork_to_bottom(page: Any, max_scrolls: int = 6) -> None:
+    """Scroll Classwork page incrementally to trigger lazy-loaded topics/cards."""
+    prev_h = -1
+    for _ in range(max_scrolls):
+        try:
+            cur_h = int(
+                await page.evaluate(
+                    """() => {
+                        window.scrollTo(0, document.body.scrollHeight);
+                        return document.body.scrollHeight || 0;
+                    }"""
+                )
+                or 0
+            )
+        except Exception:
+            break
+        await page.wait_for_timeout(250)
+        if cur_h <= prev_h:
+            break
+        prev_h = cur_h
+
+
+async def _expand_collapsed_classwork(page: Any, max_clicks: int = 12) -> int:
+    """Safely expand collapsed topics/items inside Classwork main area, avoiding fixed-header clicks."""
+    opened = 0
+    for _pass in range(2):
+        try:
+            candidates: list[dict[str, str]] = await page.evaluate(
+                """() => {
+                    const root = document.querySelector('[role="main"], main') || document.body;
+                    const btns = Array.from(root.querySelectorAll('[aria-expanded="false"]'));
+                    const out = [];
+                    for (const el of btns) {
+                        const aria = (el.getAttribute('aria-label') || '').trim();
+                        const text = (el.innerText || '').trim().replace(/\\s+/g, ' ');
+                        const comb = (aria + ' ' + text).toLowerCase();
+                        if (!comb) continue;
+                        if (
+                            comb.includes('options for') ||
+                            comb.includes('more options') ||
+                            comb.includes('more_vert') ||
+                            comb.includes('google apps') ||
+                            comb.includes('google account') ||
+                            comb.includes('menu')
+                        ) {
+                            continue;
+                        }
+                        out.push({aria, text});
+                    }
+                    return out;
+                }"""
+            )
+        except Exception:
+            break
+        if not candidates:
+            break
+        remaining = max(0, max_clicks - opened)
+        if remaining <= 0:
+            break
+        clicked_this_pass = 0
+        for item in candidates[:remaining]:
+            label_chk = (item.get("aria") or item.get("text") or "").strip()
+            try:
+                assert_classroom_read_only(label_chk)
+            except PermissionError:
+                continue
+            try:
+                ok = await page.evaluate(
+                    """(targetLabel) => {
+                        const root = document.querySelector('[role="main"], main') || document.body;
+                        for (const el of root.querySelectorAll('[aria-expanded="false"]')) {
+                            const aria = (el.getAttribute('aria-label') || '').trim();
+                            const text = (el.innerText || '').trim().replace(/\\s+/g, ' ');
+                            if (aria === targetLabel || text === targetLabel) {
+                                el.scrollIntoView({block: 'center'});
+                                el.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    }""",
+                    label_chk,
+                )
+                if ok:
+                    opened += 1
+                    clicked_this_pass += 1
+                    await page.wait_for_timeout(200)
+            except Exception:
+                continue
+        if clicked_this_pass == 0:
+            break
+    return opened
+
+
 async def enumerate_classwork(
     session: BrowserSession,
     course: ClassroomCourse,
@@ -427,15 +602,18 @@ async def enumerate_classwork(
     topic_filter: Optional[str] = None,
     since_date: Optional[str] = None,
     kinds_filter: Optional[str] = None,
+    max_items_per_course: int = 10,
+    scan_stats: Optional[dict[str, Any]] = None,
 ) -> list[ClassroomAttachment]:
-    """Open Stream + Classwork tabs read-only and enumerate filtered attachments/links."""
-    page = session.page
+    """Open Stream + Classwork tabs read-only, expand cards/details, and enumerate attachments/links."""
+    page = await session.current_page()
     since_dt = _parse_date_only(since_date) if since_date else None
     collected: list[ClassroomAttachment] = []
-    seen_urls: set[str] = set()
+    seen_keys: set[str] = set()
 
     # 1. Stream announcements (optional attachments)
     await session.goto(course.url)
+    page = await session.current_page()
     stream_base = page.url or course.url
     stream_items: list[dict[str, Any]] = await page.evaluate(
         """() => {
@@ -454,6 +632,7 @@ async def enumerate_classwork(
                         item_title: title,
                         item_date: dateStr,
                         attachment_name: (a.innerText || a.getAttribute('aria-label') || href).trim(),
+                        aria_label: a.getAttribute('aria-label') || '',
                         kind: a.getAttribute('data-attachment-kind') || '',
                         href: href,
                         item_type: 'announcement',
@@ -464,7 +643,7 @@ async def enumerate_classwork(
         }"""
     )
 
-    # 2. Click Classwork tab cleanly (using robust ARIA/text locator)
+    # 2. Switch cleanly to Classwork tab (or /w/<cid>/t/all on real Classroom)
     cw_tab = page.get_by_role("tab", name=re.compile("classwork", re.I)).first
     if await cw_tab.count() > 0:
         await cw_tab.click()
@@ -474,33 +653,100 @@ async def enumerate_classwork(
         if await cw_link.count() > 0:
             await cw_link.click()
             await page.wait_for_load_state("domcontentloaded")
+        elif "classroom.google.com" in (page.url or "") and course.id:
+            await session.goto(f"https://classroom.google.com/w/{course.id}/t/all?hl=en")
+            page = await session.current_page()
+
+    if "classroom.google.com" in (page.url or ""):
+        try:
+            await page.wait_for_selector(
+                '[role="main"] [aria-expanded], [role="main"] [role="listitem"], [data-topic]',
+                timeout=5000,
+            )
+        except Exception:
+            pass
+        await page.wait_for_timeout(400)
+    else:
+        await page.wait_for_timeout(120)
+
+    # Scroll to load lazy items, then safely expand collapsed topics and item cards
+    await _scroll_classwork_to_bottom(page)
+    items_opened = await _expand_collapsed_classwork(page, max_clicks=max(4, max_items_per_course + 4))
 
     cw_base = page.url or course.url
-    cw_items: list[dict[str, Any]] = await page.evaluate(
+    cw_extract: dict[str, Any] = await page.evaluate(
         """() => {
             const rows = [];
+            const detailUrls = [];
+            const seenDet = new Set();
+            let itemsFound = 0;
+
+            const isChromeHref = (href, aria) => {
+                const low = (href || '').toLowerCase();
+                const alow = (aria || '').toLowerCase();
+                if (!low || low.startsWith('#') || low.startsWith('javascript:')) return true;
+                if (low.includes('/a/not-turned-in') || low.includes('/h?') || low === '/h') return true;
+                if (low.includes('accounts.google.com') || low.includes('policies.google.com') || low.includes('support.google.com')) return true;
+                if (low.includes('calendar.google.com') || low.includes('/drive/folders/')) return true;
+                if (alow === 'class drive folder' || alow === 'google calendar' || alow === 'google apps') return true;
+                if (/\\/c\\/[^\\/]+\\/?(?:\\?.*)?$/.test(low) || low.includes('/w/') || /\\/w$/.test(low)) return true;
+                return false;
+            };
+
+            const isDetailHref = (href, aria) => {
+                const low = (href || '').toLowerCase();
+                const alow = (aria || '').toLowerCase();
+                if (low.includes('/details') && (low.includes('/m/') || low.includes('/a/') || low.includes('/p/'))) return true;
+                if (alow.includes('view material') || alow.includes('view instructions') || alow.includes('view assignment')) return true;
+                return false;
+            };
+
             const sections = document.querySelectorAll('[data-topic], section');
-            const rootList = sections.length ? sections : [document.body];
+            const rootList = sections.length ? sections : [document.querySelector('[role="main"], main') || document.body];
             for (const sec of rootList) {
                 const topicAttr = sec.getAttribute ? (sec.getAttribute('data-topic') || '') : '';
                 const topicHdr = sec.querySelector ? sec.querySelector('h2') : null;
                 const topicName = (topicAttr || (topicHdr ? topicHdr.innerText : '') || 'General').trim();
                 const items = sec.querySelectorAll ? sec.querySelectorAll('[data-item], [role="listitem"], li') : [];
                 const itemList = items.length ? items : [sec];
+                if (items.length) itemsFound += items.length;
                 for (const it of itemList) {
                     const itTitleEl = it.querySelector ? it.querySelector('h3, h4, [data-item-title]') : null;
-                    const itemTitle = itTitleEl ? (itTitleEl.innerText || '').trim() : topicName;
+                    const expBtn = it.querySelector ? it.querySelector('[aria-expanded][aria-label]') : null;
+                    const rawBtnAria = expBtn ? (expBtn.getAttribute('aria-label') || '').trim() : '';
+                    const itemTitle = (
+                        (itTitleEl ? itTitleEl.innerText : '') ||
+                        (rawBtnAria && !rawBtnAria.toLowerCase().includes('options') ? rawBtnAria : '') ||
+                        topicName
+                    ).trim();
                     const itemDate = (it.getAttribute ? (it.getAttribute('data-date') || '') : '').trim();
                     const links = it.querySelectorAll ? it.querySelectorAll('a[href]') : [];
+                    let itemInlineCount = 0;
                     for (const a of links) {
                         const href = a.getAttribute('href') || '';
-                        if (!href || href.includes('/w') || href.endsWith('/c/')) continue;
+                        const aria = a.getAttribute('aria-label') || '';
                         if (a.getAttribute('role') === 'tab') continue;
+                        if (isDetailHref(href, aria)) {
+                            if (!seenDet.has(href)) {
+                                seenDet.add(href);
+                                detailUrls.push({
+                                    href,
+                                    topic: topicName,
+                                    item_title: itemTitle,
+                                    item_date: itemDate,
+                                    has_inline: itemInlineCount > 0,
+                                });
+                            }
+                            continue;
+                        }
+                        if (isChromeHref(href, aria)) continue;
+                        itemInlineCount += 1;
                         rows.push({
                             topic: topicName,
                             item_title: itemTitle,
                             item_date: itemDate,
-                            attachment_name: (a.innerText || a.getAttribute('aria-label') || href).trim(),
+                            attachment_name: (a.innerText || aria || href).trim(),
+                            aria_label: aria,
                             kind: a.getAttribute('data-attachment-kind') || '',
                             href: href,
                             item_type: 'material',
@@ -508,19 +754,92 @@ async def enumerate_classwork(
                     }
                 }
             }
-            return rows;
+            return {rows, detailUrls, itemsFound};
         }"""
     )
 
-    for base_url, raw_list in ((stream_base, stream_items), (cw_base, cw_items)):
+    cw_items: list[dict[str, Any]] = list(cw_extract.get("rows") or [])
+    detail_entries: list[dict[str, Any]] = list(cw_extract.get("detailUrls") or [])
+    items_found = max(int(cw_extract.get("itemsFound") or 0), len(detail_entries))
+
+    # Open item detail pages cleanly (prioritizing items without inline links, capped)
+    detail_entries_sorted = sorted(detail_entries, key=lambda d: bool(d.get("has_inline")))
+    detail_rows_with_base: list[tuple[str, list[dict[str, Any]]]] = []
+    for det in detail_entries_sorted[:max_items_per_course]:
+        det_url = urljoin(cw_base, str(det.get("href") or ""))
+        if not det_url:
+            continue
+        try:
+            await session.goto(det_url)
+            page = await session.current_page()
+            await page.wait_for_timeout(450 if "classroom.google.com" in det_url else 80)
+            items_opened += 1
+            det_rows: list[dict[str, Any]] = await page.evaluate(
+                """(meta) => {
+                    const rows = [];
+                    const root = document.querySelector('[role="main"], main') || document.body;
+                    const h1 = root.querySelector('h1, h2, [role="heading"]');
+                    const detTitle = (h1 ? (h1.innerText || '').trim() : '') || meta.item_title || 'Item';
+                    for (const a of root.querySelectorAll('a[href]')) {
+                        const href = a.getAttribute('href') || '';
+                        const aria = a.getAttribute('aria-label') || '';
+                        const low = href.toLowerCase();
+                        const alow = aria.toLowerCase();
+                        if (!href || low.startsWith('#') || low.startsWith('javascript:')) continue;
+                        if (a.getAttribute('role') === 'tab') continue;
+                        if (low.includes('/a/not-turned-in') || low.includes('/h?') || low === '/h' || low.includes('/details')) continue;
+                        if (low.includes('accounts.google.com') || low.includes('policies.google.com') || low.includes('support.google.com') || low.includes('calendar.google.com') || low.includes('/drive/folders/')) continue;
+                        if (alow === 'class drive folder' || alow === 'google calendar' || alow === 'google apps') continue;
+                        if (/\\/c\\/[^\\/]+\\/?(?:\\?.*)?$/.test(low) || low.includes('/w/')) continue;
+                        if (low.includes('classroom.google.com') && !low.includes('drive.google') && !low.includes('docs.google')) continue;
+                        rows.push({
+                            topic: meta.topic || 'General',
+                            item_title: detTitle,
+                            item_date: meta.item_date || '',
+                            attachment_name: (a.innerText || aria || href).trim(),
+                            aria_label: aria,
+                            kind: a.getAttribute('data-attachment-kind') || '',
+                            href: href,
+                            item_type: 'material',
+                        });
+                    }
+                    return rows;
+                }""",
+                {
+                    "topic": det.get("topic") or "General",
+                    "item_title": det.get("item_title") or "Item",
+                    "item_date": det.get("item_date") or "",
+                },
+            )
+            detail_rows_with_base.append((page.url or det_url, det_rows))
+        except Exception:
+            continue
+
+    all_batches: list[tuple[str, list[dict[str, Any]]]] = [
+        (stream_base, stream_items),
+        (cw_base, cw_items),
+        *detail_rows_with_base,
+    ]
+
+    by_kind: dict[str, int] = {}
+    for base_url, raw_list in all_batches:
         for raw in raw_list:
             _, _, topic_clean = detect_and_strip_injection(str(raw.get("topic") or "General"))
             _, _, title_clean = detect_and_strip_injection(str(raw.get("item_title") or "Item"))
-            _, _, att_clean = detect_and_strip_injection(str(raw.get("attachment_name") or "attachment"))
+            aria_clean = str(raw.get("aria_label") or "")
+            raw_att_name = _clean_attachment_name(
+                str(raw.get("attachment_name") or ""),
+                aria_clean,
+                str(raw.get("href") or ""),
+            )
+            _, _, att_clean = detect_and_strip_injection(raw_att_name)
             full_url = urljoin(base_url, str(raw.get("href") or ""))
-            if not full_url or full_url in seen_urls:
+            if not full_url:
                 continue
-            seen_urls.add(full_url)
+            canon_key = _canonical_attachment_key(full_url)
+            if canon_key in seen_keys:
+                continue
+            seen_keys.add(canon_key)
 
             if topic_filter and topic_filter.strip().lower() not in topic_clean.lower():
                 continue
@@ -531,7 +850,13 @@ async def enumerate_classwork(
                 if parsed_dt is not None and parsed_dt < since_dt:
                     continue
 
-            inferred_kind = _infer_kind(full_url, att_clean, str(raw.get("kind") or ""))
+            inferred_kind = _infer_kind(
+                full_url,
+                att_clean,
+                str(raw.get("kind") or ""),
+                aria_clean,
+            )
+            by_kind[inferred_kind] = by_kind.get(inferred_kind, 0) + 1
             if not _matches_kinds_filter(inferred_kind, kinds_filter):
                 continue
 
@@ -547,6 +872,14 @@ async def enumerate_classwork(
                     item_type=str(raw.get("item_type") or "material"),
                 )
             )
+
+    if scan_stats is not None:
+        scan_stats["items_found"] = int(scan_stats.get("items_found", 0)) + items_found
+        scan_stats["items_opened"] = int(scan_stats.get("items_opened", 0)) + items_opened
+        scan_stats["attachments_found"] = int(scan_stats.get("attachments_found", 0)) + len(collected)
+        agg_kinds = scan_stats.setdefault("by_kind", {})
+        for k, v in by_kind.items():
+            agg_kinds[k] = int(agg_kinds.get(k, 0)) + v
 
     return collected
 
@@ -599,8 +932,15 @@ async def _process_single_attachment(
         if prev_path.exists() and _sha256_file(prev_path) == prev_rec.get("sha256"):
             return {"status": "skipped_existing", "path": str(prev_path), "sha256": prev_rec.get("sha256", "")}
 
-    page = session.page
+    page = await session.current_page()
     await session.goto(att.url)
+    page = await session.current_page()
+    if "drive.google.com" in (page.url or "") or "docs.google.com" in (page.url or ""):
+        try:
+            await page.wait_for_selector('[aria-label="Download" i], [role="alert"], button', timeout=4000)
+        except Exception:
+            pass
+        await page.wait_for_timeout(600)
     body_low = ""
     try:
         body_low = (await page.inner_text("body")).lower()
@@ -615,11 +955,12 @@ async def _process_single_attachment(
             return "download disabled / no access", "", ""
         if await locator.is_disabled():
             return "download disabled / no access", "", ""
+        aria_dis = (await locator.get_attribute("aria-disabled") or "").strip().lower()
+        if aria_dis == "true":
+            return "download disabled / no access", "", ""
         label = (await locator.get_attribute("aria-label") or await locator.inner_text() or "download").strip()
         assert_classroom_read_only(label)
-        async with page.expect_download(timeout=15000) as dl_info:
-            await locator.click()
-        dl = await dl_info.value
+        dl = await session.expect_download_anywhere(lambda: locator.click(), timeout_ms=20000)
         suggested = _clean_segment(dl.suggested_filename or default_name)
         if is_executable_filename(suggested):
             log_audit_event("classroom", f"blocked_exec({suggested})", "BLOCKED", "blocked", "Executable download blocked")
@@ -629,14 +970,10 @@ async def _process_single_attachment(
         with _tmp.NamedTemporaryFile(dir=str(topic_dir), prefix=".dl_", delete=False) as tf:
             tmp_dl_path = Path(tf.name)
         try:
-            try:
-                await dl.save_as(str(tmp_dl_path))
-                raw_bytes = tmp_dl_path.read_bytes()
-            except Exception:
-                tmp_path = await dl.path()
-                if tmp_path is None:
-                    return "download failed", "", ""
-                raw_bytes = Path(tmp_path).read_bytes()
+            await save_download_safely(dl, tmp_dl_path)
+            raw_bytes = tmp_dl_path.read_bytes()
+        except Exception:
+            return "download failed", "", ""
         finally:
             tmp_dl_path.unlink(missing_ok=True)
         if is_executable_bytes(raw_bytes):
@@ -684,8 +1021,49 @@ async def _process_single_attachment(
                 return {"status": "downloaded", "path": str(out_file), "sha256": digest}
             return {"status": "download disabled / no access", "path": "", "sha256": ""}
 
-    # Viewer button download (works for both Drive viewer and mock Classroom viewers)
-    dl_btn = page.locator('[aria-label="Download" i], button:has-text("Download"), a:has-text("Download")').first
+    # Google Drive file viewer: verify visible Download button is enabled, then fetch via authenticated
+    # uc?export=download endpoint to avoid persistent-context Chromium download bubble crashes.
+    m_drive = re.search(r"drive\.google\.com/file/d/([a-zA-Z0-9_-]+)", att.url)
+    if m_drive:
+        file_id = m_drive.group(1)
+        vis_btn = page.locator('[aria-label="Download" i]:visible, [data-tooltip="Download" i]:visible').first
+        if await vis_btn.count() == 0:
+            return {"status": "download disabled / no access", "path": "", "sha256": ""}
+        if await vis_btn.is_disabled() or (await vis_btn.get_attribute("aria-disabled") or "").strip().lower() == "true":
+            return {"status": "download disabled / no access", "path": "", "sha256": ""}
+        assert_classroom_read_only(
+            (await vis_btn.get_attribute("aria-label") or await vis_btn.inner_text() or "download").strip()
+        )
+        uc_url = f"https://drive.google.com/uc?export=download&id={file_id}"
+        resp = await page.context.request.get(uc_url)
+        if resp.status == 200:
+            ct = (resp.headers.get("content-type") or "").lower()
+            cd = resp.headers.get("content-disposition") or ""
+            payload = await resp.body()
+            if payload and "text/html" not in ct:
+                suggested = ""
+                m_fn = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', cd, re.I)
+                if m_fn:
+                    suggested = _clean_segment(m_fn.group(1))
+                if not suggested:
+                    suggested = _clean_segment(att.attachment_name)
+                if is_executable_filename(suggested) or is_executable_bytes(payload):
+                    log_audit_event("classroom", f"blocked_exec({suggested})", "BLOCKED", "blocked", "Executable blocked")
+                    return {"status": "blocked_executable", "path": "", "sha256": ""}
+                digest = _sha256_bytes(payload)
+                out_file = check_path(topic_dir / suggested, mode="write")
+                if out_file.exists() and _sha256_file(out_file) == digest:
+                    manifest[manifest_key] = {"name": suggested, "path": str(out_file), "sha256": digest}
+                    _save_download_manifest(manifest)
+                    return {"status": "skipped_existing", "path": str(out_file), "sha256": digest}
+                out_file.write_bytes(payload)
+                manifest[manifest_key] = {"name": suggested, "path": str(out_file), "sha256": digest}
+                _save_download_manifest(manifest)
+                return {"status": "downloaded", "path": str(out_file), "sha256": digest}
+        return {"status": "download disabled / no access", "path": "", "sha256": ""}
+
+    # Viewer button download (mock Classroom / Drive viewers)
+    dl_btn = page.locator('[aria-label="Download" i]:visible, [aria-label="Download" i], button:has-text("Download"), a:has-text("Download")').first
     status, saved_p, sha = await _save_via_download_locator(dl_btn, att.attachment_name)
     if status == "downloaded" and export_pdf and att.kind in ("docs", "slides", "sheets"):
         pdf_btn = page.locator('[aria-label="Download PDF" i], a:has-text("Download PDF")').first
