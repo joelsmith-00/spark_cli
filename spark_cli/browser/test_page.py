@@ -1924,6 +1924,8 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler serving local browser test routes."""
 
     def do_GET(self) -> None:
+        if hasattr(self.server, "_request_paths"):
+            self.server._request_paths.append(f"GET {self.path}")  # type: ignore[attr-defined]
         if self.path == "/" or self.path.startswith("/?"):
             self._send_html(MAIN_TEST_HTML)
         elif self.path == "/popup":
@@ -1950,12 +1952,33 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self._send_html(OVERLAY_HTML)
         elif self.path == "/long-list":
             self._send_html(_build_long_list_html(200))
+        elif self.path.startswith("/forms/u/0/overlays"):
+            self._send_html(
+                """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><title>Google Forms</title></head><body>
+                <h1>Start a new form</h1>
+                <div role="option" tabindex="0" onclick="window.location.href='/forms/d/mock-overlay-form-123/edit?hl=en'">Blank form</div>
+                </body></html>"""
+            )
         elif self.path.startswith("/forms/u/0/modern"):
             self._send_html(MOCK_FORMS_MODERN_HOME_HTML)
         elif self.path.startswith("/forms/u/0"):
             self._send_html(MOCK_FORMS_HOME_HTML)
         elif self.path.startswith("/forms/signin"):
             self._send_html(LOGIN_HTML)
+        elif self.path.startswith("/forms/d/mock-overlay-form-123/edit"):
+            base_html = _render_mock_forms_modern_editor_html(self.server)  # type: ignore[arg-type]
+            extra_overlays = """
+            <aside role="complementary" aria-label="Help me create a form" style="position:fixed;inset:0;background:rgba(255,255,255,0.92);z-index:20;">
+              <h2>Gemini Help me create</h2>
+              <div role="combobox" aria-label="Enter a prompt here" contenteditable="true"></div>
+              <button type="button" onclick="this.closest('aside').style.display='none'">No thanks</button>
+            </aside>
+            <div role="tooltip" aria-label="Try the new Forms" style="position:fixed;top:0;left:0;width:100%;height:180px;background:#fff8d6;z-index:25;">
+              <span>Try the new Forms</span>
+              <button type="button" onclick="this.parentElement.style.display='none'">Got it</button>
+            </div>
+            """
+            self._send_html(base_html.replace("<body>", "<body>\n" + extra_overlays, 1))
         elif self.path.startswith("/forms/d/mock-modern-123/edit"):
             self._send_html(_render_mock_forms_modern_editor_html(self.server))  # type: ignore[arg-type]
         elif self.path.startswith("/forms/d/mock-form-123/edit"):
@@ -2264,6 +2287,7 @@ class LocalTestServer:
         self._server._mock_canva_edits = []  # type: ignore[attr-defined]
         self._server._mock_canva_forbidden = []  # type: ignore[attr-defined]
         self._server._mock_canva_requests = []  # type: ignore[attr-defined]
+        self._server._request_paths = []  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return self.base_url
@@ -2283,6 +2307,7 @@ class LocalTestServer:
             self._server._mock_canva_edits = []  # type: ignore[attr-defined]
             self._server._mock_canva_forbidden = []  # type: ignore[attr-defined]
             self._server._mock_canva_requests = []  # type: ignore[attr-defined]
+            self._server._request_paths = []  # type: ignore[attr-defined]
 
     def stop(self) -> None:
         """Shutdown and close the local HTTP server."""

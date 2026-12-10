@@ -23,6 +23,7 @@ from spark_cli.agent.snapshot import Snapshot, SnapshotElement, take_snapshot
 from spark_cli.browser.errors import SparkBrowserError
 from spark_cli.browser.handoff import detect_blocker, wait_for_human
 from spark_cli.browser.session import BrowserSession
+from spark_cli.cleanup import record_created_item
 from spark_cli.config import (
     SparkConfig,
     get_outputs_dir,
@@ -187,41 +188,205 @@ async def _is_signed_out_forms(page: Page) -> bool:
     return False
 
 
-async def _dismiss_onboarding_dialogs(page: Page) -> None:
-    """Close Workspace Gemini 'Getting started' / tour modals that block clicks on Form title."""
+_OVERLAY_CLOSE_NAME_RE = re.compile(
+    r"^\s*(Close|Dismiss|Got it|No thanks|Not now|Skip|Maybe later|Cancel|Accept all|Reject all|Done|✕|×|X)\s*$",
+    re.I,
+)
+_OVERLAY_CONTAINER_SELECTORS = (
+    '[role="dialog"]',
+    '[role="alertdialog"]',
+    '[role="tooltip"]',
+    '[role="complementary"]',
+    'aside',
+    '[aria-modal="true"]',
+    '[aria-label*="Gemini" i]',
+    '[aria-label*="Help me create" i]',
+    '[aria-label*="Getting started" i]',
+    '[aria-label*="Try the new" i]',
+)
+
+
+def extract_form_id_from_url(url: str) -> str:
+    """Extract canonical Google Form id from an edit/responder or mock URL."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    m = re.search(r"/forms/d/([^/?#]+)", raw)
+    if m:
+        fid = m.group(1).strip()
+        if fid and fid.lower() != "e":
+            return fid
+    m_mock = re.search(r"[?&](?:id|form_id)=([^&#]+)", raw)
+    if m_mock:
+        return m_mock.group(1).strip()
+    return ""
+
+
+async def _is_element_uncovered(loc: Locator) -> bool:
+    """Return True if the center of ``loc`` hits ``loc`` itself via ``document.elementFromPoint``."""
     try:
-        for _ in range(2):
-            dismissed_any = False
-            dlgs = page.get_by_role("dialog")
-            cnt = min(await dlgs.count(), 5)
-            for i in range(cnt):
-                dlg = dlgs.nth(i)
-                if not await dlg.is_visible():
+        if await loc.count() == 0 or not await loc.first.is_visible():
+            return False
+        return bool(
+            await loc.first.evaluate(
+                """el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (!r || r.width <= 0 || r.height <= 0) return false;
+                    const cx = Math.max(0, Math.min(window.innerWidth - 1, r.left + r.width / 2));
+                    const cy = Math.max(0, Math.min(window.innerHeight - 1, r.top + r.height / 2));
+                    const top = document.elementFromPoint(cx, cy);
+                    if (!top) return false;
+                    return top === el || el.contains(top) || top.contains(el);
+                }"""
+            )
+        )
+    except Exception:
+        return False
+
+
+async def _click_close_inside(container: Locator) -> bool:
+    """Click the first visible dismiss/close button inside ``container`` by ARIA role/name."""
+    try:
+        close_btn = container.get_by_role("button", name=_OVERLAY_CLOSE_NAME_RE).first
+        if await close_btn.count() > 0 and await close_btn.is_visible():
+            await close_btn.click()
+            return True
+    except Exception:
+        pass
+    try:
+        aria_close = container.locator(
+            'button[aria-label*="Close" i], button[aria-label*="Dismiss" i], '
+            '[role="button"][aria-label*="Close" i], [role="button"][aria-label*="Dismiss" i], '
+            '[role="button"][aria-label*="Got it" i], [role="button"][aria-label*="No thanks" i]'
+        ).first
+        if await aria_close.count() > 0 and await aria_close.is_visible():
+            await aria_close.click()
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def dismiss_overlays(
+    page: Page,
+    *,
+    target_locator: Optional[Locator] = None,
+    max_passes: int = 3,
+) -> int:
+    """Close blocking dialogs, side panels, tooltips, and banners by ARIA role/name (up to 3 passes).
+
+    Also checks ``document.elementFromPoint`` on the target editor field (defaulting to
+    ``Form title`` if present) and closes any container covering its center.
+    """
+    closed_count = 0
+    try:
+        for _ in range(max(1, max_passes)):
+            dismissed_pass = False
+
+            # 1. Close visible dialogs, alertdialogs, tooltips, side panels, and Gemini panels
+            for sel in _OVERLAY_CONTAINER_SELECTORS:
+                containers = page.locator(sel)
+                try:
+                    cnt = min(await containers.count(), 6)
+                except Exception:
+                    cnt = 0
+                for i in range(cnt):
+                    cont = containers.nth(i)
+                    try:
+                        if not await cont.is_visible():
+                            continue
+                    except Exception:
+                        continue
+                    if await _click_close_inside(cont):
+                        closed_count += 1
+                        dismissed_pass = True
+                        await asyncio.sleep(0.25)
+
+            # 2. Global dismiss buttons (for floating popovers/Gemini panels outside role=dialog)
+            gemini_or_callout = page.locator(
+                '[role="combobox"][aria-label*="Enter a prompt here" i], '
+                '[aria-label*="Help me create" i], '
+                'button:has-text("Got it"), button:has-text("No thanks"), '
+                '[role="button"]:has-text("Got it"), [role="button"]:has-text("No thanks")'
+            ).first
+            try:
+                has_floating = await gemini_or_callout.count() > 0 and await gemini_or_callout.is_visible()
+            except Exception:
+                has_floating = False
+            if has_floating:
+                for pat in (
+                    re.compile(r"^\s*(Got it|No thanks|Not now|Skip|Dismiss|Close)\s*$", re.I),
+                ):
+                    gbtn = page.get_by_role("button", name=pat).first
+                    try:
+                        if await gbtn.count() > 0 and await gbtn.is_visible():
+                            await gbtn.click()
+                            closed_count += 1
+                            dismissed_pass = True
+                            await asyncio.sleep(0.25)
+                            break
+                    except Exception:
+                        pass
+
+            # 3. Verify title field (or explicit target_locator) is clickable and not covered
+            probe = target_locator
+            if probe is None:
+                cand_title = page.get_by_role("textbox", name=re.compile(r"Form title", re.I)).first
+                try:
+                    if await cand_title.count() > 0 and await cand_title.is_visible():
+                        probe = cand_title
+                except Exception:
+                    probe = None
+
+            if probe is not None:
+                uncovered = await _is_element_uncovered(probe)
+                if uncovered:
+                    if not dismissed_pass:
+                        break
                     continue
-                close_btn = dlg.get_by_role(
-                    "button", name=re.compile(r"^\s*(Close|Got it|Dismiss|No thanks)\s*$", re.I)
-                ).first
-                if await close_btn.count() > 0 and await close_btn.is_visible():
-                    await close_btn.click()
-                    dismissed_any = True
-                    await asyncio.sleep(0.3)
 
-            # Real Workspace Gemini overlay sometimes places "Close" outside role=dialog or opens async
-            gemini_prompt = page.get_by_role("combobox", name=re.compile(r"Enter a prompt here", re.I)).first
-            if await gemini_prompt.count() > 0 and await gemini_prompt.is_visible():
-                global_close = page.get_by_role("button", name=re.compile(r"^\s*(Close|Dismiss|No thanks)\s*$", re.I)).first
-                if await global_close.count() > 0 and await global_close.is_visible():
-                    await global_close.click()
-                    dismissed_any = True
-                    await asyncio.sleep(0.3)
-                else:
-                    await page.keyboard.press("Escape")
-                    await asyncio.sleep(0.2)
+                # Find the covering element via elementFromPoint and dismiss its overlay container
+                try:
+                    did_mark = await probe.evaluate(
+                        """el => {
+                            document.querySelectorAll('[data-spark-covering]').forEach(n => n.removeAttribute('data-spark-covering'));
+                            const r = el.getBoundingClientRect();
+                            if (!r || r.width <= 0 || r.height <= 0) return false;
+                            const cx = Math.max(0, Math.min(window.innerWidth - 1, r.left + r.width / 2));
+                            const cy = Math.max(0, Math.min(window.innerHeight - 1, r.top + r.height / 2));
+                            const top = document.elementFromPoint(cx, cy);
+                            if (!top || top === el || el.contains(top) || top.contains(el)) return false;
+                            const ov = top.closest('[role="dialog"],[role="alertdialog"],[role="complementary"],[role="tooltip"],aside,[aria-modal="true"]') || top.parentElement || top;
+                            ov.setAttribute('data-spark-covering', '1');
+                            return true;
+                        }"""
+                    )
+                except Exception:
+                    did_mark = False
 
-            if not dismissed_any:
+                if did_mark:
+                    covering = page.locator('[data-spark-covering="1"]').first
+                    if await _click_close_inside(covering):
+                        closed_count += 1
+                        dismissed_pass = True
+                        await asyncio.sleep(0.25)
+                    else:
+                        await page.keyboard.press("Escape")
+                        closed_count += 1
+                        dismissed_pass = True
+                        await asyncio.sleep(0.25)
+
+            if not dismissed_pass:
                 break
     except Exception:
         pass
+    return closed_count
+
+
+async def _dismiss_onboarding_dialogs(page: Page) -> None:
+    """Backwards-compatible alias delegating to ``dismiss_overlays``."""
+    await dismiss_overlays(page)
 
 
 async def _find_first_visible(
@@ -856,18 +1021,22 @@ async def build_google_form(
     start_question_index: int = 0,
     resume_edit_url: Optional[str] = None,
     on_question_done: Optional[Callable[[int, str], Awaitable[None]]] = None,
+    on_form_created: Optional[Callable[[str, str], Any]] = None,
 ) -> dict[str, Any]:
-    """Deterministically build a Google Form from ``spec`` using Step retries & fallback."""
+    """Deterministically build a Google Form from ``spec`` with idempotent creation & overlay handling."""
     cfg = config or load_config()
     out_console = ui or create_console()
     target_home = force_english_url(forms_home_url)
     run_dir = logger.run_dir if logger is not None else None
+    run_id_str = logger.run_id if logger is not None else ""
     total_q = len(spec.questions)
+    initial_form_id = extract_form_id_from_url(resume_edit_url or "")
 
     shared_state: dict[str, Any] = {
         "title": spec.title,
         "question_count": total_q,
         "form_spec": spec.model_dump(),
+        "form_id": initial_form_id,
         "edit_url": resume_edit_url or "",
         "share_url": "",
         "signed_out": False,
@@ -875,23 +1044,56 @@ async def build_google_form(
         "run_dir": str(run_dir) if run_dir else "",
     }
 
+    async def _record_created_form(
+        edit_url: str,
+        target_state: Optional[dict[str, Any]] = None,
+    ) -> str:
+        fid = extract_form_id_from_url(edit_url)
+        shared_state["edit_url"] = edit_url
+        if target_state is not None:
+            target_state["edit_url"] = edit_url
+        if fid:
+            shared_state["form_id"] = fid
+            if target_state is not None:
+                target_state["form_id"] = fid
+        try:
+            record_created_item(
+                title=spec.title,
+                item_type="google-form",
+                edit_url=edit_url,
+                item_id=fid,
+                run_id=run_id_str,
+            )
+        except Exception:
+            pass
+        if on_form_created is not None:
+            try:
+                cb_res = on_form_created(fid, edit_url)
+                if asyncio.iscoroutine(cb_res):
+                    await cb_res
+            except Exception:
+                pass
+        return fid
+
     steps: list[Step] = []
 
-    if resume_edit_url and start_question_index > 0:
+    if resume_edit_url:
         async def _open_resume_url(sess: BrowserSession, state: dict[str, Any]) -> str:
             url = force_english_url(resume_edit_url)
             await sess.goto(url)
             if await _is_signed_out_forms(sess.page):
                 state["signed_out"] = True
                 await wait_for_human(sess, "Run `spark login google` or sign in now", console=out_console)
+            await dismiss_overlays(sess.page)
             state["edit_url"] = sess.page.url
+            await _record_created_form(state["edit_url"], state)
             return state["edit_url"]
 
         steps.append(
             Step(
                 name="Open existing form draft for resume",
                 action_fn=_open_resume_url,
-                fallback_goal=f"Open {resume_edit_url} and ensure the form editor is loaded",
+                allow_fallback=False,
                 risk_hint=Risk(
                     level=RiskLevel.CAUTION,
                     kind="create_edit",
@@ -899,9 +1101,46 @@ async def build_google_form(
                 ),
             )
         )
+
+        if start_question_index == 0:
+            async def _ensure_resumed_title(sess: BrowserSession, state: dict[str, Any]) -> str:
+                await dismiss_overlays(sess.page)
+                title_loc, _ = await _find_first_visible(
+                    sess.page,
+                    [
+                        ('role=textbox name="Form title"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form title", re.I))),
+                        ('[aria-label="Form title" i]', lambda: sess.page.locator('[aria-label="Form title" i]')),
+                    ],
+                    timeout_ms=6000,
+                )
+                await dismiss_overlays(sess.page, target_locator=title_loc)
+                cur_t = await _read_textbox_val(title_loc)
+                if spec.title.lower() not in cur_t.lower():
+                    await _fill_textbox(title_loc, spec.title)
+                if spec.description:
+                    desc_loc, _ = await _find_first_visible(
+                        sess.page,
+                        [
+                            ('role=textbox name="Form description"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form description", re.I))),
+                            ('[aria-label="Form description" i]', lambda: sess.page.locator('[aria-label="Form description" i]')),
+                        ],
+                        timeout_ms=4000,
+                    )
+                    await _fill_textbox(desc_loc, spec.description)
+                await sess.page.keyboard.press("Tab")
+                return spec.title
+
+            steps.append(
+                Step(
+                    name="Set form title and description",
+                    action_fn=_ensure_resumed_title,
+                    allow_fallback=False,
+                )
+            )
     else:
         async def _open_forms_home(sess: BrowserSession, state: dict[str, Any]) -> str:
             await sess.goto(target_home)
+            await dismiss_overlays(sess.page)
             if await _is_signed_out_forms(sess.page):
                 state["signed_out"] = True
                 out_console.print(f"[{YELLOW}]Google sign-in required: Run `spark login google` or sign in now[/]")
@@ -950,8 +1189,13 @@ async def build_google_form(
         async def _start_blank_form(sess: BrowserSession, state: dict[str, Any]) -> str:
             loc_desc = 'role=option name="Blank form"'
             try:
-                if "/forms/d/" in (sess.page.url or ""):
-                    await _find_first_visible(
+                # Strict idempotency: never create a second form if one was already created in this run
+                already_url = str(state.get("edit_url") or "")
+                already_id = str(state.get("form_id") or "") or extract_form_id_from_url(already_url)
+                if already_id and already_url:
+                    await sess.goto(force_english_url(already_url))
+                    await dismiss_overlays(sess.page)
+                    title_loc, loc_desc = await _find_first_visible(
                         sess.page,
                         [
                             ('role=textbox name="Form title"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form title", re.I))),
@@ -959,9 +1203,30 @@ async def build_google_form(
                         ],
                         timeout_ms=10000,
                     )
-                    state["edit_url"] = sess.page.url
+                    await dismiss_overlays(sess.page, target_locator=title_loc)
+                    cur_t = await _read_textbox_val(title_loc)
+                    if not cur_t or "untitled" in cur_t.lower():
+                        await _fill_textbox(title_loc, spec.title)
+                    return already_url
+
+                if extract_form_id_from_url(sess.page.url or ""):
+                    await dismiss_overlays(sess.page)
+                    title_loc, loc_desc = await _find_first_visible(
+                        sess.page,
+                        [
+                            ('role=textbox name="Form title"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form title", re.I))),
+                            ('[aria-label="Form title" i]', lambda: sess.page.locator('[aria-label="Form title" i]')),
+                        ],
+                        timeout_ms=10000,
+                    )
+                    await dismiss_overlays(sess.page, target_locator=title_loc)
+                    await _record_created_form(sess.page.url, state)
+                    cur_t = await _read_textbox_val(title_loc)
+                    if not cur_t or "untitled" in cur_t.lower():
+                        await _fill_textbox(title_loc, spec.title)
                     return state["edit_url"]
 
+                await dismiss_overlays(sess.page)
                 blank_btn, loc_desc = await _find_first_visible(
                     sess.page,
                     [
@@ -974,7 +1239,7 @@ async def build_google_form(
                 )
                 await blank_btn.click()
                 loc_desc = 'editor role=textbox name="Form title"'
-                await _find_first_visible(
+                title_loc, loc_desc = await _find_first_visible(
                     sess.page,
                     [
                         ('role=textbox name="Form title"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form title", re.I))),
@@ -983,8 +1248,11 @@ async def build_google_form(
                     timeout_ms=15000,
                 )
                 await asyncio.sleep(0.8)
-                await _dismiss_onboarding_dialogs(sess.page)
-                state["edit_url"] = sess.page.url
+                await dismiss_overlays(sess.page, target_locator=title_loc)
+                await _record_created_form(sess.page.url, state)
+                # Very first edit after creation: immediately replace "Untitled form" with real title
+                await _fill_textbox(title_loc, spec.title)
+                await sess.page.keyboard.press("Tab")
                 return state["edit_url"]
             except Exception:
                 await _capture_failure_screenshot(
@@ -994,6 +1262,7 @@ async def build_google_form(
 
         async def _verify_blank_form(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
             try:
+                await dismiss_overlays(sess.page)
                 await _find_first_visible(
                     sess.page,
                     [
@@ -1011,7 +1280,8 @@ async def build_google_form(
                 name="Start Blank form",
                 action_fn=_start_blank_form,
                 check_fn=_verify_blank_form,
-                fallback_goal="Click 'Blank form' to open a new Google Form editor",
+                fallback_goal=None,
+                allow_fallback=False,
                 risk_hint=Risk(
                     level=RiskLevel.CAUTION,
                     kind="create_edit",
@@ -1023,7 +1293,7 @@ async def build_google_form(
         async def _set_title_description(sess: BrowserSession, state: dict[str, Any]) -> str:
             loc_desc = 'role=textbox name="Form title"'
             try:
-                await _dismiss_onboarding_dialogs(sess.page)
+                await dismiss_overlays(sess.page)
                 title_loc, loc_desc = await _find_first_visible(
                     sess.page,
                     [
@@ -1032,7 +1302,10 @@ async def build_google_form(
                     ],
                     timeout_ms=6000,
                 )
-                await _fill_textbox(title_loc, spec.title)
+                await dismiss_overlays(sess.page, target_locator=title_loc)
+                cur_t = await _read_textbox_val(title_loc)
+                if spec.title.lower() not in cur_t.lower():
+                    await _fill_textbox(title_loc, spec.title)
                 if spec.description:
                     desc_loc, loc_desc = await _find_first_visible(
                         sess.page,
@@ -1042,6 +1315,7 @@ async def build_google_form(
                         ],
                         timeout_ms=4000,
                     )
+                    await dismiss_overlays(sess.page, target_locator=desc_loc)
                     await _fill_textbox(desc_loc, spec.description)
                 await sess.page.keyboard.press("Tab")
                 state["edit_url"] = sess.page.url
@@ -1054,6 +1328,7 @@ async def build_google_form(
 
         async def _verify_title(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
             try:
+                await dismiss_overlays(sess.page)
                 title_loc, _ = await _find_first_visible(
                     sess.page,
                     [
@@ -1072,13 +1347,14 @@ async def build_google_form(
                 name="Set form title and description",
                 action_fn=_set_title_description,
                 check_fn=_verify_title,
-                fallback_goal=f"Set the form title to '{spec.title}' and description to '{spec.description}'",
+                allow_fallback=False,
             )
         )
 
         if spec.quiz_mode or spec.collect_email:
             async def _apply_quiz_email_settings(sess: BrowserSession, state: dict[str, Any]) -> str:
                 try:
+                    await dismiss_overlays(sess.page)
                     await _configure_settings_and_email(sess, spec)
                     return "configured"
                 except Exception:
@@ -1120,6 +1396,7 @@ async def build_google_form(
             try:
                 if dashboard is not None:
                     dashboard.set_notice(f"question {_q_num}/{total_q}")
+                await dismiss_overlays(sess.page)
 
                 # Ensure any lingering Answer Key editor from a prior retry is closed first
                 stale_done = sess.page.get_by_role("button", name=re.compile(r"^\s*Done\s*$", re.I)).first
@@ -1258,6 +1535,7 @@ async def build_google_form(
     async def _wait_autosave(sess: BrowserSession, state: dict[str, Any]) -> str:
         loc_desc = 'text~"Saved" | All changes saved'
         try:
+            await dismiss_overlays(sess.page)
             await asyncio.sleep(0.3)
             # Wait briefly if "Saving..." is visible
             for _ in range(25):
@@ -1302,6 +1580,7 @@ async def build_google_form(
         assert_action_not_sharing("Send", sess.page.url)
         loc_desc = 'role=button name="Send" | Publish | Copy responder link'
         try:
+            await dismiss_overlays(sess.page)
             # Path 1: Classic "Send" dialog (also used by mock server)
             has_send = False
             try:
@@ -1504,11 +1783,31 @@ async def build_google_form(
                 failed_step = st.name
                 break
 
+    created_edit_url = str(final_state.get("edit_url") or "")
+    created_form_id = str(final_state.get("form_id") or extract_form_id_from_url(created_edit_url))
+    if created_edit_url:
+        try:
+            record_created_item(
+                title=spec.title,
+                item_type="google-form",
+                edit_url=created_edit_url,
+                item_id=created_form_id,
+                run_id=run_id_str,
+            )
+        except Exception:
+            pass
+    if not all_ok and created_edit_url:
+        out_console.print(
+            f"[{YELLOW}]⚠ Google Form '{spec.title}' was already created before the failure and still exists:[/] "
+            f"{created_edit_url} (see `spark cleanup list --links`)"
+        )
+
     return {
         "success": all_ok,
         "title": spec.title,
         "questions": total_q,
-        "edit_url": final_state.get("edit_url") or "",
+        "form_id": created_form_id,
+        "edit_url": created_edit_url,
         "share_url": final_state.get("share_url") or "",
         "verification": final_state.get("verification"),
         "steps_run": len(step_results),

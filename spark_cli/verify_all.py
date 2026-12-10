@@ -758,6 +758,11 @@ async def _check_05_google_form(ctx: dict[str, Any]) -> VerifyCheckResult:
             failing_step="forms auth check",
         )
 
+    def _remember_form(_fid: str, url_created: str) -> None:
+        if url_created:
+            ctx["_verify_form_edit_url"] = url_created
+
+    resume_form_url = ctx.get("_verify_form_edit_url")
     res = await build_google_form(
         spec,
         sess,
@@ -766,19 +771,29 @@ async def _check_05_google_form(ctx: dict[str, Any]) -> VerifyCheckResult:
         config=cfg,
         ui=ctx["console"],
         yolo=True,
+        resume_edit_url=str(resume_form_url) if resume_form_url else None,
+        on_form_created=_remember_form,
     )
+    if res.get("edit_url"):
+        ctx["_verify_form_edit_url"] = str(res["edit_url"])
     if not res.get("success"):
         shot = await _capture_verify_screenshot(sess.page, "google-form")
         ctx["active_session"] = None
+        fail_cleanup = (
+            [f"Google Form: {ctx['_verify_form_edit_url']}"]
+            if ctx.get("_verify_form_edit_url")
+            else []
+        )
         return VerifyCheckResult(
             num=5,
             id="google-form",
             title="Google Form (REAL create)",
             status="FAIL",
-            reason=str(res.get("message") or "Form creation failed")[:120],
+            reason=str(res.get("error") or res.get("message") or "Form creation failed")[:120],
             safe_reason="Google Form creation failed",
             screenshot_path=shot,
-            failing_step="build_google_form",
+            failing_step=str(res.get("failed_step") or "build_google_form"),
+            cleanup_items=fail_cleanup,
         )
 
     edit_url = str(res.get("edit_url") or "")

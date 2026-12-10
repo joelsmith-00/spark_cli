@@ -347,6 +347,11 @@ async def resume_google_form_run(
         if owns_session:
             await active_session.start()
 
+        has_created_url = bool(
+            progress.outputs.get("form_id")
+            or ("/forms/d/" in edit_url)
+            or (progress.outputs.get("edit_url") and edit_url != DEFAULT_FORMS_HOME_URL)
+        )
         build_out = await build_google_form(
             form_spec,
             active_session,
@@ -358,7 +363,7 @@ async def resume_google_form_run(
             logger=logger,
             yolo=yolo,
             start_question_index=completed_q,
-            resume_edit_url=edit_url if completed_q > 0 else None,
+            resume_edit_url=edit_url if (completed_q > 0 or has_created_url) else None,
         )
     finally:
         dashboard.stop()

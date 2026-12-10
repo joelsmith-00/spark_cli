@@ -61,6 +61,7 @@ class Step:
     fallback_goal: Optional[str] = None
     expect_snapshot_change: bool = False
     risk_hint: Optional[Risk] = None
+    allow_fallback: bool = True
 
 
 async def run_step(
@@ -120,7 +121,7 @@ async def run_step(
             last_err = str(exc)
 
     # Retries exhausted -> run generic Stage 5 loop for just fallback_goal (max 6 steps)
-    if step.fallback_goal:
+    if step.fallback_goal and step.allow_fallback:
         from spark_cli.agent.loop import run_task
 
         fallback_res = await run_task(
@@ -161,6 +162,8 @@ def _sync_progress_outputs(progress: RecipeProgress, shared_state: dict[str, Any
     """Copy resumable primitive/dict keys from shared_state into progress.outputs."""
     for key in (
         "completed_questions",
+        "form_id",
+        "doc_id",
         "edit_url",
         "share_url",
         "form_spec",

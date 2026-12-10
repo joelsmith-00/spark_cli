@@ -221,7 +221,7 @@ def test_builder_step_retry_and_agent_fallback_and_sharing_blocked(
             url="https://docs.google.com/forms/d/123/edit",
         )
 
-    # 2. Missing locator in Blank form step retries 2x (3 attempts) then falls back to Stage 5 loop
+    # 2. Missing locator in Start Blank form retries 2x (3 attempts) and NEVER invokes generic agent-loop fallback
     spec = FormSpec(
         title="Fallback Form",
         questions=[Question(type="short_answer", text="Q1?")],
@@ -244,9 +244,6 @@ def test_builder_step_retry_and_agent_fallback_and_sharing_blocked(
         from spark_cli.agent.loop import RunResult
 
         fallback_goals.append(task)
-        sess = kwargs.get("session")
-        if sess is not None:
-            await sess.goto(f"{forms_server.base_url}/forms/d/mock-form-123/edit")
         return RunResult(
             success=True,
             result_text="Recovered via fallback",
@@ -267,10 +264,11 @@ def test_builder_step_retry_and_agent_fallback_and_sharing_blocked(
                         yolo=True,
                     )
 
-    # First Blank-form step will fail 3x -> fallback -> subsequent steps depend on URL; confirm retry+fallback happened!
-    _ = asyncio.run(_run())
+    out_fail = asyncio.run(_run())
+    assert out_fail["success"] is False
     assert blank_calls == 3
-    assert any("Blank form" in g for g in fallback_goals)
+    # Stage 13B rule: agent-loop fallback MUST be disabled for Start Blank form (no junk draft forms)
+    assert fallback_goals == []
 
 
 def test_dashboard_shows_question_progress_format(tmp_path: Path) -> None:
@@ -406,6 +404,159 @@ def test_modern_real_google_forms_quiz_email_and_detached_ak_regression(
     assert srv_state["questions"][0]["explanation"] == "Because B is right."
     assert srv_state["questions"][1]["points"] == 1
     assert srv_state["questions"][1]["correct_answers"] == ["True"]
+
+
+def test_forms_overlays_side_panel_modal_tooltip_dismissed_and_element_uncovered(
+    forms_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """dismiss_overlays clears modal + side panel + tooltip covering Form title and records created_items.json."""
+    from spark_cli.cleanup import list_created_items
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    ensure_spark_home()
+    cfg = load_config()
+    forms_server.reset_mock_form()
+
+    spec = FormSpec(
+        title="Spark Test - Overlay Regression",
+        description="Overlay test",
+        questions=[
+            Question(type="short_answer", text="Favorite language?", required=True),
+        ],
+    )
+    res = asyncio.run(
+        run_recipe(
+            GoogleFormRecipe(),
+            {
+                "topic": spec.title,
+                "form_spec": spec,
+                "forms_url": f"{forms_server.base_url}/forms/u/0/overlays?hl=en",
+                "yes": True,
+            },
+            provider=FakeBuilderProvider(),
+            config=cfg,
+            headless=True,
+            no_dashboard=True,
+            yolo=True,
+        )
+    )
+    assert res.success is True, res.message
+    assert "mock-overlay-form-123" in str(res.outputs.get("edit_url") or "")
+    srv_state = forms_server._server._mock_form_state  # type: ignore[union-attr]
+    assert srv_state["title"] == "Spark Test - Overlay Regression"
+
+    recorded = list_created_items(test_only=True)
+    assert any(it["title"] == "Spark Test - Overlay Regression" and it["type"] == "google-form" for it in recorded)
+
+
+def test_forms_idempotent_crash_retry_reuses_same_form_id_and_cleanup_cli(
+    forms_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Crash at question 2 records form_id in progress.json; resume reuses same form and never creates a second form."""
+    from typer.testing import CliRunner
+    from spark_cli.main import app
+    from spark_cli.recipes.forms import resume_google_form_run
+    from spark_cli.recipes.progress import load_progress
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    ensure_spark_home()
+    cfg = load_config()
+    forms_server.reset_mock_form()
+
+    spec = FormSpec(
+        title="Spark Test - Idempotent Form",
+        description="No junk drafts",
+        questions=[
+            Question(type="short_answer", text="Q1 First"),
+            Question(type="short_answer", text="Q2 Crash Target"),
+        ],
+    )
+
+    orig_find = __import__("spark_cli.recipes.forms.builder", fromlist=["_find_first_visible"])._find_first_visible
+    q2_failed_once = False
+
+    async def _crash_q2(root: Any, candidates: list[Any], timeout_ms: int = 3000) -> Any:
+        nonlocal q2_failed_once
+        # Fail only on Q2 "Add question" click after Q1 succeeded
+        if not q2_failed_once:
+            state_q = forms_server._server._mock_form_state.get("questions", [])  # type: ignore[union-attr]
+            if len(state_q) >= 1 and any("Add question" in d for d, _ in candidates):
+                raise SparkBrowserError("Simulated Q2 crash")
+        return await orig_find(root, candidates, timeout_ms=timeout_ms)
+
+    agent_goals: list[str] = []
+
+    async def _fail_agent_spy(task: str, *args: Any, **kwargs: Any) -> Any:
+        from spark_cli.agent.loop import RunResult
+
+        agent_goals.append(task)
+        return RunResult(success=False, result_text="Stopped fallback", steps=1)
+
+    with (
+        patch("spark_cli.recipes.forms.builder._find_first_visible", side_effect=_crash_q2),
+        patch("spark_cli.agent.loop.run_task", side_effect=_fail_agent_spy),
+    ):
+        res1 = asyncio.run(
+            run_recipe(
+                GoogleFormRecipe(),
+                {
+                    "topic": spec.title,
+                    "form_spec": spec,
+                    "forms_url": f"{forms_server.base_url}/forms/u/0/?hl=en",
+                    "yes": True,
+                },
+                provider=FakeBuilderProvider(),
+                config=cfg,
+                headless=True,
+                no_dashboard=True,
+                yolo=True,
+            )
+        )
+
+    assert res1.success is False
+    assert res1.run_id
+    run_dir = Path(str(res1.run_dir))
+    prog = load_progress(run_dir)
+    assert prog is not None
+    assert prog.outputs.get("form_id") == "mock-form-123"
+    assert "mock-form-123" in str(prog.outputs.get("edit_url") or "")
+
+    req_log = list(forms_server._server._request_paths)  # type: ignore[union-attr]
+    home_visits_before = [p for p in req_log if "/forms/u/0" in p]
+    assert len(home_visits_before) >= 1
+
+    # Resume same run: Q2 succeeds now, Blank form home is NEVER visited again
+    q2_failed_once = True
+    forms_server._server._request_paths.clear()  # type: ignore[union-attr]
+    res2 = asyncio.run(
+        resume_google_form_run(
+            res1.run_id,
+            provider=FakeBuilderProvider(),
+            config=cfg,
+            headless=True,
+            no_dashboard=True,
+            yolo=True,
+        )
+    )
+    assert res2.success is True, res2.message
+    req_log_after = list(forms_server._server._request_paths)  # type: ignore[union-attr]
+    assert not any("/forms/u/0" in p for p in req_log_after), f"Unexpected blank-form home revisit: {req_log_after}"
+    assert any("/forms/d/mock-form-123/edit" in p for p in req_log_after)
+
+    # spark cleanup list prints title/type/time/run_id, hiding links unless --links is given
+    cli_runner = CliRunner()
+    out_plain = cli_runner.invoke(app, ["cleanup", "list"], env={"COLUMNS": "160", "NO_COLOR": "1"})
+    assert out_plain.exit_code == 0
+    assert "Spark Test - Idempotent Form" in out_plain.stdout
+    assert "google-form" in out_plain.stdout
+    assert res1.run_id in out_plain.stdout
+    assert "http://" not in out_plain.stdout
+
+    out_links = cli_runner.invoke(app, ["cleanup", "list", "--links"], env={"COLUMNS": "160", "NO_COLOR": "1"})
+    assert out_links.exit_code == 0
+    assert "mock-form-123" in out_links.stdout
 
 
 @pytest.mark.live

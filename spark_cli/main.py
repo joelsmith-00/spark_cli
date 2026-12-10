@@ -7553,5 +7553,25 @@ def jobs_resume_cmd(job_id: str = typer.Argument(..., help="Job ID to resume."))
     console.print(f"[bold green]▶ Resumed job {job_id}.[/bold green]")
 
 
+cleanup_app = typer.Typer(
+    name="cleanup",
+    help="List Spark-created test items for manual cleanup in Google.",
+    no_args_is_help=True,
+)
+app.add_typer(cleanup_app, name="cleanup")
+
+
+@cleanup_app.command(name="list")
+def cleanup_list_cmd(
+    links: bool = typer.Option(False, "--links", help="Print edit URLs in the terminal for manual deletion."),
+    all_items: bool = typer.Option(False, "--all", help="Include all recorded Spark-created items, not just 'Spark Test -'."),
+) -> None:
+    """Show items created by Spark verify/test runs (~/.spark/created_items.json)."""
+    from spark_cli.cleanup import list_created_items, render_cleanup_list
+
+    items = list_created_items(test_only=not all_items)
+    render_cleanup_list(items, show_links=links, console=console)
+
+
 if __name__ == "__main__":
     app()
