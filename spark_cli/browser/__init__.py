@@ -19,7 +19,9 @@ from spark_cli.browser.helpers import (
 from spark_cli.browser.session import (
     BrowserSession,
     find_system_chrome,
+    is_closed_page_error,
     is_system_chrome_installed,
+    save_download_safely,
 )
 
 __all__ = [
@@ -31,9 +33,11 @@ __all__ = [
     "find_system_chrome",
     "get_page_info",
     "goto",
+    "is_closed_page_error",
     "is_system_chrome_installed",
     "normalize_url",
     "press_key",
+    "save_download_safely",
     "screenshot",
     "scroll",
     "select_option",

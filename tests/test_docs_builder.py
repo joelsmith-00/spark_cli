@@ -231,3 +231,149 @@ def test_doc_letter_live_test_guard_requires_env(
     import re
     clean_out = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
     assert "SPARK_LIVE_TEST=1" in clean_out
+
+
+def test_docs_export_opens_new_tab_closes_original_and_records_created_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Export that opens a popup tab and closes the original page still downloads cleanly & records created_items."""
+    from spark_cli.cleanup import list_created_items
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+
+    with LocalTestServer() as srv:
+        dl_dir = tmp_path / "SparkLetters"
+        spec = _sample_spec()
+        recipe = GoogleDocLetterRecipe()
+
+        res = asyncio.run(
+            run_recipe(
+                recipe,
+                {
+                    "request": "Spark Test - Popup Export",
+                    "url": f"{srv.base_url}/docs/document/d/mock-popup-doc-123/edit?hl=en",
+                    "format": "docx",
+                    "download_dir": str(dl_dir),
+                    "yes": True,
+                    "_preapproved_spec": spec,
+                },
+                provider=DummyDocsProvider(),
+                config=SparkConfig(headless=True),
+                ui=Console(file=StringIO(), no_color=True),
+                headless=True,
+                yolo=True,
+                no_dashboard=True,
+            )
+        )
+
+        assert res.success is True, res.message
+        docx_p = Path(str(res.outputs.get("docx_path") or ""))
+        assert docx_p.is_file() and docx_p.stat().st_size > 100
+
+        items = list_created_items(test_only=False)
+        assert any(
+            it["type"] == "google-doc" and it["item_id"] == "mock-popup-doc-123"
+            for it in items
+        )
+
+
+def test_browser_session_closed_page_recovery_and_download_resume_without_retype(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closed tab triggers current_page() recovery; download retry resumes without creating or retyping."""
+    from unittest.mock import patch
+    from spark_cli.docs.letters.google_docs import execute_google_docs_build
+    from spark_cli.safety.paths import add_allowed_root
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+
+    with LocalTestServer() as srv:
+        dl_dir = tmp_path / "SparkLetters"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        add_allowed_root(str(dl_dir))
+
+        spec = _sample_spec()
+        full_text = render_letter_text(spec)
+
+        # 1. Closed-page recovery on BrowserSession.current_page() + closed-page error during download
+        async def _run_recovery() -> Any:
+            async with BrowserSession(profile="docs_rec_1", headless=True, config=SparkConfig(headless=True)) as sess:
+                edit_url = f"{srv.base_url}/docs/document/d/mock-doc-123/edit?hl=en"
+                await sess.goto(edit_url)
+                # Simulate all tabs closing unexpectedly
+                for p in list(sess.pages):
+                    await p.close()
+                assert sess.pages == []
+                recovered = await sess.current_page()
+                assert "mock-doc-123" in recovered.url
+
+                # Simulate closed-page error once on first download attempt inside execute_google_docs_build
+                orig_dl = sess.expect_download_anywhere
+                calls = 0
+
+                async def _flaky_dl(trigger_fn: Any, *, timeout_ms: int = 20_000) -> Any:
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        raise RuntimeError("Target page, context or browser has been closed")
+                    return await orig_dl(trigger_fn, timeout_ms=timeout_ms)
+
+                with patch.object(sess, "expect_download_anywhere", side_effect=_flaky_dl):
+                    res = await execute_google_docs_build(
+                        recipe_name="verify-letter",
+                        doc_title="Spark Test - Recovery Doc",
+                        full_text=full_text,
+                        bold_target="Subject:",
+                        target_url=f"{srv.base_url}/docs/new",
+                        fmt="docx",
+                        download_dir=str(dl_dir),
+                        yes=True,
+                        copy=False,
+                        open_folder=False,
+                        session=sess,
+                        ui=Console(file=StringIO(), no_color=True),
+                        provider=DummyDocsProvider(),
+                        config=SparkConfig(headless=True),
+                        context={"yolo": True},
+                    )
+                assert calls >= 2
+                return res
+
+        res_rec = asyncio.run(_run_recovery())
+        assert res_rec.success is True, res_rec.message
+
+        # 2. resume_from_download=True downloads PDF cleanly without visiting /docs/new or retyping
+        srv._server._request_paths.clear()  # type: ignore[union-attr]
+
+        async def _run_resume_dl() -> Any:
+            async with BrowserSession(profile="docs_rec_2", headless=True, config=SparkConfig(headless=True)) as sess:
+                return await execute_google_docs_build(
+                    recipe_name="verify-letter",
+                    doc_title="Spark Test - Recovery Doc",
+                    full_text=full_text,
+                    bold_target="Subject:",
+                    target_url=f"{srv.base_url}/docs/new",
+                    fmt="both",
+                    download_dir=str(dl_dir),
+                    yes=True,
+                    copy=False,
+                    open_folder=False,
+                    session=sess,
+                    ui=Console(file=StringIO(), no_color=True),
+                    provider=DummyDocsProvider(),
+                    config=SparkConfig(headless=True),
+                    context={"yolo": True},
+                    resume_doc_url=f"{srv.base_url}/docs/document/d/mock-doc-123/edit?hl=en",
+                    resume_from_download=True,
+                    initial_state={"docx_path": str(res_rec.outputs.get("docx_path") or "")},
+                )
+
+        res_dl = asyncio.run(_run_resume_dl())
+        assert res_dl.success is True, res_dl.message
+        assert res_dl.steps_run == 4  # open, wait_editor, download (pdf only), verify
+        req_paths = list(srv._server._request_paths)  # type: ignore[union-attr]
+        assert not any("/docs/new" in p for p in req_paths), f"Must not create a second doc: {req_paths}"
+        assert any("/docs/download/pdf" in p for p in req_paths)
+        assert not any("/docs/download/docx" in p for p in req_paths)  # existing .docx was skipped!

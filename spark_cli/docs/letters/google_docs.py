@@ -14,7 +14,8 @@ from rich.console import Console
 from rich.panel import Panel
 
 from spark_cli.agent.snapshot import take_snapshot
-from spark_cli.browser import BrowserSession, detect_blocker, wait_for_human
+from spark_cli.browser import BrowserSession, detect_blocker, is_closed_page_error, save_download_safely, wait_for_human
+from spark_cli.cleanup import record_created_item
 from spark_cli.config import SparkConfig, ensure_spark_home, get_spark_home, load_config
 from spark_cli.docs.letters.generator import (
     LetterSpec,
@@ -25,7 +26,8 @@ from spark_cli.docs.letters.generator import (
 from spark_cli.docs.letters.templates import get_letter_template
 from spark_cli.providers.base import BaseProvider
 from spark_cli.recipes.base import Recipe, RecipeInput, RecipeResult
-from spark_cli.recipes.forms.builder import copy_to_clipboard
+from spark_cli.recipes.forms.builder import copy_to_clipboard, dismiss_overlays
+from spark_cli.recipes.progress import load_progress
 from spark_cli.recipes.locators import force_english_url
 from spark_cli.recipes.steps import NonRetryableStepError, Step, execute_recipe_steps
 from spark_cli.safety.audit import log_audit_event
@@ -235,6 +237,20 @@ def is_forbidden_share_action(action_label: str) -> bool:
     return any(tok in low for tok in ("share", "collaborator", "invite", "anyone with the link"))
 
 
+def extract_doc_id_from_url(url: str) -> str:
+    """Extract canonical Google Docs document id from edit or mock URL."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    m = re.search(r"/document/d/([^/?#]+)", raw)
+    if m:
+        return m.group(1).strip()
+    m2 = re.search(r"[?&](?:doc_id|id)=([^&#]+)", raw)
+    if m2:
+        return m2.group(1).strip()
+    return ""
+
+
 async def execute_google_docs_build(
     *,
     recipe_name: str,
@@ -252,8 +268,12 @@ async def execute_google_docs_build(
     provider: Optional[BaseProvider] = None,
     config: Optional[SparkConfig] = None,
     context: Optional[dict[str, Any]] = None,
+    resume_doc_url: Optional[str] = None,
+    resume_from_download: bool = False,
+    initial_state: Optional[dict[str, Any]] = None,
+    on_doc_created: Optional[Callable[[str, str], Any]] = None,
 ) -> RecipeResult:
-    """Shared deterministic 9-step Google Docs creator, exporter, and verifier."""
+    """Shared deterministic 9-step Google Docs creator, exporter, and verifier (resumable)."""
     from spark_cli.docs.local_builder import (
         record_docs_failure,
         reset_docs_failures,
@@ -281,37 +301,78 @@ async def execute_google_docs_build(
         element_label=doc_title,
     )
 
+    def _record_doc(url_val: str, state_dict: dict[str, Any]) -> str:
+        did = extract_doc_id_from_url(url_val)
+        if url_val:
+            state_dict["doc_url"] = url_val
+        if did:
+            state_dict["doc_id"] = did
+        if did or ("/document/" in (url_val or "")):
+            try:
+                record_created_item(
+                    title=doc_title,
+                    item_type="google-doc",
+                    edit_url=url_val,
+                    item_id=did,
+                    run_id=run_id,
+                )
+            except Exception:
+                pass
+            if on_doc_created is not None:
+                try:
+                    on_doc_created(did, url_val)
+                except Exception:
+                    pass
+        return did
+
     async def _step_open(sess: BrowserSession, state: dict[str, Any]) -> str:
+        existing_doc_url = str(state.get("doc_url") or resume_doc_url or "")
+        if existing_doc_url and extract_doc_id_from_url(existing_doc_url):
+            landed = await sess.goto(existing_doc_url)
+            page = await sess.current_page(fallback_url=existing_doc_url)
+            await dismiss_overlays(page)
+            _record_doc(landed, state)
+            return f"Reopened existing doc {landed}"
+
         if is_forbidden_share_action(target_url):
             raise NonRetryableStepError("Refused: Docs sharing URLs are blocked.")
         landed = await sess.goto(target_url)
         if "docs.new" in target_url and "/document/" not in landed:
             landed = await sess.goto("https://docs.google.com/document/create?hl=en")
-        blocker = await detect_blocker(sess.page)
+        page = await sess.current_page(fallback_url=landed or target_url)
+        blocker = await detect_blocker(page)
         if blocker is not None:
             ui.print(
                 f"[{YELLOW}]Sign-in/verification required ({blocker}). "
                 "Run `spark login google` or sign in now.[/]"
             )
             await wait_for_human(sess, blocker, console=ui)
-            landed = sess.page.url
-        state["doc_url"] = landed
+            page = await sess.current_page(fallback_url=landed or target_url)
+            landed = page.url
+        await dismiss_overlays(page)
+        _record_doc(landed, state)
         return f"Opened {landed}"
 
-    async def _check_open(sess: BrowserSession, _state: dict[str, Any], _res: Any) -> bool:
-        return await detect_blocker(sess.page) is None
+    async def _check_open(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+        page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+        return await detect_blocker(page) is None
 
-    async def _step_wait_editor(sess: BrowserSession, _state: dict[str, Any]) -> str:
+    async def _step_wait_editor(sess: BrowserSession, state: dict[str, Any]) -> str:
         for _ in range(20):
-            title_loc = await _find_title_input(sess.page)
-            focused_ok = await _focus_docs_editor(sess.page)
+            page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+            await dismiss_overlays(page)
+            title_loc = await _find_title_input(page)
+            focused_ok = await _focus_docs_editor(page)
             if title_loc is not None or focused_ok:
+                _record_doc(page.url, state)
                 return "Google Docs editor ready."
             await asyncio.sleep(0.35)
         raise RuntimeError("Google Docs editor surface or title box did not appear.")
 
     async def _step_set_title(sess: BrowserSession, state: dict[str, Any]) -> str:
-        title_loc = await _find_title_input(sess.page)
+        page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+        await dismiss_overlays(page)
+        title_loc = await _find_title_input(page)
         if title_loc is None:
             raise RuntimeError("Could not locate Document title ('Rename') input via ARIA label.")
         await title_loc.click(timeout=3000)
@@ -319,10 +380,12 @@ async def execute_google_docs_build(
         await title_loc.press("Enter", timeout=3000)
         await asyncio.sleep(0.2)
         state["title"] = doc_title
+        _record_doc(page.url, state)
         return f"Set title '{doc_title}'."
 
-    async def _check_title(sess: BrowserSession, _state: dict[str, Any], _res: Any) -> bool:
-        title_loc = await _find_title_input(sess.page)
+    async def _check_title(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+        page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+        title_loc = await _find_title_input(page)
         if title_loc is None:
             return False
         try:
@@ -332,7 +395,9 @@ async def execute_google_docs_build(
             return True
 
     async def _step_type_content(sess: BrowserSession, state: dict[str, Any]) -> str:
-        focused = await _focus_docs_editor(sess.page)
+        page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+        await dismiss_overlays(page)
+        focused = await _focus_docs_editor(page)
         if not focused:
             raise RuntimeError("Could not focus Google Docs editor surface via ARIA role/label.")
 
@@ -342,10 +407,10 @@ async def execute_google_docs_build(
             if ln:
                 for offset in range(0, len(ln), 120):
                     chunk = ln[offset : offset + 120]
-                    await sess.page.keyboard.type(chunk, delay=4)
+                    await page.keyboard.type(chunk, delay=4)
                     typed_chars += len(chunk)
             if idx < len(lines) - 1:
-                await sess.page.keyboard.press("Enter")
+                await page.keyboard.press("Enter")
 
         await asyncio.sleep(0.25)
         state["typed_chars"] = typed_chars
@@ -353,72 +418,88 @@ async def execute_google_docs_build(
 
     async def _check_type(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
         try:
-            snap = await take_snapshot(sess.page, include_screenshot=False)
+            page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+            snap = await take_snapshot(page, include_screenshot=False)
             vis = (snap.visible_text or "").lower()
             if bold_target.lower()[:20] in vis:
                 return True
-            txt_len = await sess.page.evaluate(
+            txt_len = await page.evaluate(
                 "() => { const ed = document.querySelector('[role=\"textbox\"][aria-label*=\"Document\" i],[contenteditable=\"true\"]:not([role=\"combobox\"])'); return ed ? (ed.innerText || '').trim().length : 0; }"
             )
             if int(txt_len) >= max(20, len(bold_target)):
                 return True
-            if await _is_editor_focused(sess.page) and int(state.get("typed_chars") or 0) >= max(20, len(bold_target)):
+            if await _is_editor_focused(page) and int(state.get("typed_chars") or 0) >= max(20, len(bold_target)):
                 return True
             return False
         except Exception:
             return False
 
-    async def _step_format(sess: BrowserSession, _state: dict[str, Any]) -> str:
-        focused = await _is_editor_focused(sess.page) or await _focus_docs_editor(sess.page)
+    async def _step_format(sess: BrowserSession, state: dict[str, Any]) -> str:
+        page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+        focused = await _is_editor_focused(page) or await _focus_docs_editor(page)
         if not focused:
             raise RuntimeError("Cannot apply formatting: editor unfocused.")
-        await sess.page.keyboard.press("Control+Home")
+        await page.keyboard.press("Control+Home")
         lines = full_text.splitlines()
         subj_idx = next((i for i, l in enumerate(lines) if bold_target and bold_target in l), 0)
         for _ in range(subj_idx):
-            await sess.page.keyboard.press("ArrowDown")
-        await sess.page.keyboard.press("Home")
-        await sess.page.keyboard.press("Shift+End")
-        await sess.page.keyboard.press("Control+b")
-        await sess.page.keyboard.press("Control+Shift+l")
+            await page.keyboard.press("ArrowDown")
+        await page.keyboard.press("Home")
+        await page.keyboard.press("Shift+End")
+        await page.keyboard.press("Control+b")
+        await page.keyboard.press("Control+Shift+l")
         await asyncio.sleep(0.15)
         return "Applied minimal keyboard-only formatting (bold line, left-align)."
 
-    async def _step_wait_autosave(sess: BrowserSession, _state: dict[str, Any]) -> str:
+    async def _step_wait_autosave(sess: BrowserSession, state: dict[str, Any]) -> str:
         for _ in range(25):
+            page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
             for txt in ("Saved to Drive", "All changes saved in Drive", "Document status: Saved"):
-                loc = sess.page.get_by_text(txt, exact=False).first
+                loc = page.get_by_text(txt, exact=False).first
                 try:
                     if await loc.count() > 0 and await loc.is_visible():
+                        _record_doc(page.url, state)
                         return f"Autosave confirmed: '{txt}'."
                 except Exception:
                     pass
-                aria_loc = sess.page.locator(f'[aria-label*="{txt}" i]').first
+                aria_loc = page.locator(f'[aria-label*="{txt}" i]').first
                 try:
                     if await aria_loc.count() > 0:
+                        _record_doc(page.url, state)
                         return f"Autosave confirmed: '{txt}'."
                 except Exception:
                     pass
             await asyncio.sleep(0.35)
-        saving_loc = sess.page.get_by_text("Saving...", exact=False).first
+        page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+        saving_loc = page.get_by_text("Saving...", exact=False).first
         if await saving_loc.count() > 0 and await saving_loc.is_visible():
             raise RuntimeError("Google Docs autosave stayed stuck in 'Saving...'.")
+        _record_doc(page.url, state)
         return "Autosave check completed."
 
     async def _step_capture_url(sess: BrowserSession, state: dict[str, Any]) -> str:
-        cur_url = sess.page.url
-        state["doc_url"] = cur_url
+        page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+        cur_url = page.url
+        _record_doc(cur_url, state)
         return f"Docs URL: {cur_url}"
 
     async def _step_download(sess: BrowserSession, state: dict[str, Any]) -> str:
         downloaded: list[str] = []
         want_docx = fmt in ("docx", "both")
         want_pdf = fmt in ("pdf", "both")
+        recovery_url = str(state.get("doc_url") or resume_doc_url or target_url)
 
-        async def _trigger_menu_download(item_regex: str, ext: str) -> Path:
-            opt = sess.page.get_by_role("menuitem", name=re.compile(item_regex, re.I)).first
+        async def _attempt_menu_download(item_regex: str, ext: str) -> Path:
+            page = await sess.current_page(fallback_url=recovery_url)
+            if recovery_url.startswith(("http://", "https://")) and extract_doc_id_from_url(recovery_url):
+                if extract_doc_id_from_url(page.url) != extract_doc_id_from_url(recovery_url):
+                    await sess.goto(recovery_url)
+                    page = await sess.current_page(fallback_url=recovery_url)
+            await dismiss_overlays(page)
+
+            opt = page.get_by_role("menuitem", name=re.compile(item_regex, re.I)).first
             if await opt.count() == 0:
-                opt = sess.page.get_by_text(re.compile(item_regex, re.I)).first
+                opt = page.get_by_text(re.compile(item_regex, re.I)).first
 
             already_open = False
             try:
@@ -427,7 +508,7 @@ async def execute_google_docs_build(
                 already_open = False
 
             if not already_open:
-                dl_menu = sess.page.get_by_role("menuitem", name=re.compile(r"Download", re.I)).first
+                dl_menu = page.get_by_role("menuitem", name=re.compile(r"Download", re.I)).first
                 dl_open = False
                 try:
                     dl_open = await dl_menu.count() > 0 and await dl_menu.is_visible()
@@ -435,9 +516,9 @@ async def execute_google_docs_build(
                     dl_open = False
 
                 if not dl_open:
-                    file_btn = sess.page.get_by_role("menuitem", name=re.compile(r"^File$", re.I)).first
+                    file_btn = page.get_by_role("menuitem", name=re.compile(r"^File$", re.I)).first
                     if await file_btn.count() == 0:
-                        file_btn = sess.page.get_by_role("button", name=re.compile(r"^File$", re.I)).first
+                        file_btn = page.get_by_role("button", name=re.compile(r"^File$", re.I)).first
                     await file_btn.click(timeout=4000)
 
                 await dl_menu.hover(timeout=3000)
@@ -447,30 +528,100 @@ async def execute_google_docs_build(
                 except Exception:
                     pass
 
-                opt = sess.page.get_by_role("menuitem", name=re.compile(item_regex, re.I)).first
+                opt = page.get_by_role("menuitem", name=re.compile(item_regex, re.I)).first
                 if await opt.count() == 0:
-                    opt = sess.page.get_by_text(re.compile(item_regex, re.I)).first
+                    opt = page.get_by_text(re.compile(item_regex, re.I)).first
 
-            async with sess.page.expect_download(timeout=15_000) as dl_info:
-                await opt.click(timeout=4000)
-            download = await dl_info.value
+            # Listen context-wide across all pages/popups BEFORE clicking export menu item
+            download = await sess.expect_download_anywhere(
+                lambda: opt.click(timeout=4000),
+                timeout_ms=20_000,
+            )
             clean_name = sanitize_doc_filename(doc_title, ext)
             out_path = check_path(dl_dir / clean_name, mode="write")
-            await download.save_as(str(out_path))
+            await save_download_safely(download, out_path)
+            # After popup/tab download closes, ensure a live tab stays on the doc editor
+            try:
+                await sess.current_page(fallback_url=recovery_url)
+            except Exception:
+                pass
             try:
                 save_output_mirror(out_path, category="documents")
             except Exception:
                 pass
             return out_path
 
+        async def _export_via_context_request(ext: str) -> Optional[Path]:
+            from urllib.parse import urlparse
+
+            doc_id = str(state.get("doc_id") or "") or extract_doc_id_from_url(recovery_url)
+            parsed_u = urlparse(recovery_url)
+            if not doc_id or "docs.google.com" not in (parsed_u.netloc or "").lower():
+                return None
+            rec_page = await sess.current_page(fallback_url=recovery_url)
+            if recovery_url.startswith(("http://", "https://")) and "docs.google.com" not in (rec_page.url or ""):
+                await sess.goto(recovery_url)
+            base_origin = f"{parsed_u.scheme or 'https'}://{parsed_u.netloc}"
+            export_url = f"{base_origin}/document/d/{doc_id}/export?format={ext}"
+            resp = await sess.context.request.get(export_url)
+            if not resp.ok:
+                return None
+            body = await resp.body()
+            if ext == "docx" and not body.startswith(b"PK"):
+                return None
+            if ext == "pdf" and not body.startswith(b"%PDF"):
+                return None
+            clean_name = sanitize_doc_filename(doc_title, ext)
+            out_path = check_path(dl_dir / clean_name, mode="write")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(body)
+            try:
+                save_output_mirror(out_path, category="documents")
+            except Exception:
+                pass
+            return out_path
+
+        async def _trigger_menu_download(item_regex: str, ext: str) -> Path:
+            try:
+                return await _attempt_menu_download(item_regex, ext)
+            except Exception as exc:
+                if not is_closed_page_error(exc):
+                    raise
+                # Automatic single closed-page recovery: restore tab/context to doc_url and redo download only
+                rec_page = await sess.current_page(fallback_url=recovery_url)
+                if recovery_url.startswith(("http://", "https://")) and extract_doc_id_from_url(recovery_url):
+                    if extract_doc_id_from_url(rec_page.url) != extract_doc_id_from_url(recovery_url):
+                        await sess.goto(recovery_url)
+                        rec_page = await sess.current_page(fallback_url=recovery_url)
+                for _ in range(10):
+                    if await _find_title_input(rec_page) is not None:
+                        break
+                    await asyncio.sleep(0.25)
+                try:
+                    return await _attempt_menu_download(item_regex, ext)
+                except Exception as exc2:
+                    if is_closed_page_error(exc2):
+                        exported = await _export_via_context_request(ext)
+                        if exported is not None:
+                            return exported
+                    raise
+
         if want_docx:
-            p_docx = await _trigger_menu_download(r"Microsoft Word|\.docx", "docx")
-            state["docx_path"] = str(p_docx)
+            existing_docx = Path(str(state["docx_path"])) if state.get("docx_path") else None
+            if existing_docx is not None and existing_docx.is_file() and existing_docx.stat().st_size > 0:
+                p_docx = existing_docx
+            else:
+                p_docx = await _trigger_menu_download(r"Microsoft Word|\.docx", "docx")
+                state["docx_path"] = str(p_docx)
             downloaded.append(str(p_docx))
 
         if want_pdf:
-            p_pdf = await _trigger_menu_download(r"PDF Document|\.pdf", "pdf")
-            state["pdf_path"] = str(p_pdf)
+            existing_pdf = Path(str(state["pdf_path"])) if state.get("pdf_path") else None
+            if existing_pdf is not None and existing_pdf.is_file() and existing_pdf.stat().st_size > 0:
+                p_pdf = existing_pdf
+            else:
+                p_pdf = await _trigger_menu_download(r"PDF Document|\.pdf", "pdf")
+                state["pdf_path"] = str(p_pdf)
             downloaded.append(str(p_pdf))
 
         state["downloaded_files"] = downloaded
@@ -480,7 +631,7 @@ async def execute_google_docs_build(
             RiskLevel.CAUTION.value,
             "executed",
             f"Downloaded {', '.join(downloaded)}",
-            url=state.get("doc_url", target_url),
+            url=state.get("doc_url", recovery_url),
         )
         return f"Downloaded: {', '.join(downloaded)}"
 
@@ -496,67 +647,100 @@ async def execute_google_docs_build(
             )
         return msg
 
-    steps = [
-        Step(
-            name="Open Google Docs",
-            action_fn=_step_open,
-            check_fn=_check_open,
-            max_retries=2,
-            fallback_goal=f"Open {target_url} and resolve any prompt safely (do NOT click Share)",
-        ),
-        Step(
-            name="Wait for editor ready",
-            action_fn=_step_wait_editor,
-            max_retries=2,
-            fallback_goal="Wait until the Google Docs document editor and title box are visible",
-        ),
-        Step(
-            name="Set document title",
-            action_fn=_step_set_title,
-            check_fn=_check_title,
-            max_retries=2,
-            fallback_goal=f"Set the document title input ('Rename') to '{doc_title}'",
-            risk_hint=docs_risk,
-        ),
-        Step(
-            name="Type document content",
-            action_fn=_step_type_content,
-            check_fn=_check_type,
-            max_retries=2,
-            fallback_goal="Focus the document editor textbox and type the approved document content",
-        ),
-        Step(
-            name="Apply minimal formatting",
-            action_fn=_step_format,
-            max_retries=2,
-            fallback_goal="Ensure left alignment and bold formatting on the Subject/Heading line",
-        ),
-        Step(
-            name="Wait for autosave",
-            action_fn=_step_wait_autosave,
-            max_retries=2,
-            fallback_goal="Wait until 'Saved to Drive' appears in the Docs header",
-        ),
-        Step(
-            name="Capture Google Docs URL",
-            action_fn=_step_capture_url,
-            max_retries=2,
-            fallback_goal="Read the active browser URL (do not open Share dialog)",
-        ),
-        Step(
-            name="Download Word (.docx) & PDF",
-            action_fn=_step_download,
-            max_retries=2,
-            fallback_goal="Open File > Download and download Microsoft Word (.docx) / PDF",
-        ),
-        Step(
-            name="Verify downloaded .docx",
-            action_fn=_step_verify_docx,
-            max_retries=0,
-        ),
-    ]
+    if resume_from_download and resume_doc_url:
+        steps = [
+            Step(
+                name="Open existing Google Doc for download",
+                action_fn=_step_open,
+                check_fn=_check_open,
+                max_retries=2,
+                allow_fallback=False,
+            ),
+            Step(
+                name="Wait for editor ready",
+                action_fn=_step_wait_editor,
+                max_retries=2,
+                allow_fallback=False,
+            ),
+            Step(
+                name="Download Word (.docx) & PDF",
+                action_fn=_step_download,
+                max_retries=2,
+                fallback_goal="Open File > Download and download Microsoft Word (.docx) / PDF",
+            ),
+            Step(
+                name="Verify downloaded .docx",
+                action_fn=_step_verify_docx,
+                max_retries=0,
+            ),
+        ]
+    else:
+        steps = [
+            Step(
+                name="Open Google Docs",
+                action_fn=_step_open,
+                check_fn=_check_open,
+                max_retries=2,
+                fallback_goal=f"Open {target_url} and resolve any prompt safely (do NOT click Share)",
+            ),
+            Step(
+                name="Wait for editor ready",
+                action_fn=_step_wait_editor,
+                max_retries=2,
+                fallback_goal="Wait until the Google Docs document editor and title box are visible",
+            ),
+            Step(
+                name="Set document title",
+                action_fn=_step_set_title,
+                check_fn=_check_title,
+                max_retries=2,
+                fallback_goal=f"Set the document title input ('Rename') to '{doc_title}'",
+                risk_hint=docs_risk,
+            ),
+            Step(
+                name="Type document content",
+                action_fn=_step_type_content,
+                check_fn=_check_type,
+                max_retries=2,
+                fallback_goal="Focus the document editor textbox and type the approved document content",
+            ),
+            Step(
+                name="Apply minimal formatting",
+                action_fn=_step_format,
+                max_retries=2,
+                fallback_goal="Ensure left alignment and bold formatting on the Subject/Heading line",
+            ),
+            Step(
+                name="Wait for autosave",
+                action_fn=_step_wait_autosave,
+                max_retries=2,
+                fallback_goal="Wait until 'Saved to Drive' appears in the Docs header",
+            ),
+            Step(
+                name="Capture Google Docs URL",
+                action_fn=_step_capture_url,
+                max_retries=2,
+                fallback_goal="Read the active browser URL (do not open Share dialog)",
+            ),
+            Step(
+                name="Download Word (.docx) & PDF",
+                action_fn=_step_download,
+                max_retries=2,
+                fallback_goal="Open File > Download and download Microsoft Word (.docx) / PDF",
+            ),
+            Step(
+                name="Verify downloaded .docx",
+                action_fn=_step_verify_docx,
+                max_retries=0,
+            ),
+        ]
 
-    state: dict[str, Any] = {}
+    state: dict[str, Any] = dict(initial_state or {})
+    if resume_doc_url and not state.get("doc_url"):
+        state["doc_url"] = resume_doc_url
+        did = extract_doc_id_from_url(resume_doc_url)
+        if did:
+            state["doc_id"] = did
     all_ok, progress, final_state, step_results = await execute_recipe_steps(
         recipe_name,
         steps,
@@ -577,7 +761,8 @@ async def execute_google_docs_build(
         reset_docs_failures()
     else:
         record_docs_failure()
-        shot_path = _save_debug_screenshot(session.page, "failed_step")
+        shot_page = session.pages[-1] if session.pages else None
+        shot_path = _save_debug_screenshot(shot_page, "failed_step") if shot_page is not None else None
         if shot_path:
             try:
                 raw_png = await session.screenshot(full_page=False)
@@ -587,6 +772,18 @@ async def execute_google_docs_build(
                 failed_shot = None
 
     doc_url = str(final_state.get("doc_url") or "")
+    doc_id = str(final_state.get("doc_id") or extract_doc_id_from_url(doc_url))
+    if doc_url:
+        try:
+            record_created_item(
+                title=doc_title,
+                item_type="google-doc",
+                edit_url=doc_url,
+                item_id=doc_id,
+                run_id=run_id,
+            )
+        except Exception:
+            pass
     dl_files = list(final_state.get("downloaded_files") or [])
     copied = copy and bool(doc_url) and copy_to_clipboard(doc_url)
 
@@ -631,6 +828,7 @@ async def execute_google_docs_build(
         steps_run=len(step_results),
         outputs={
             "title": doc_title,
+            "doc_id": doc_id,
             "doc_url": doc_url,
             "downloaded_files": dl_files,
             "docx_path": final_state.get("docx_path"),

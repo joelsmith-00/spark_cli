@@ -7,13 +7,15 @@ popup/tab following, and clean shutdown.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Awaitable, Callable, Optional, Union
 
 from playwright.async_api import (
     BrowserContext,
+    Download,
     Error as PlaywrightError,
     Page,
     Playwright,
@@ -37,6 +39,43 @@ LIGHTWEIGHT_ARGS: tuple[str, ...] = (
 )
 
 HEAVY_RESOURCE_TYPES: frozenset[str] = frozenset({"image", "media", "font"})
+
+
+def is_closed_page_error(exc: Exception) -> bool:
+    """Return True when an exception reflects a closed/replaced Playwright tab or context."""
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "no open browser tab",
+            "target page, context or browser has been closed",
+            "page has been closed",
+            "context or browser has been closed",
+            "execution context was destroyed",
+            "frame was detached",
+        )
+    )
+
+
+async def save_download_safely(download: Any, dest_path: Path) -> Path:
+    """Save a Playwright Download cleanly via ``download.path()`` first to avoid persistent-context save_as crashes."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        src_raw = await download.path()
+        if src_raw:
+            src = Path(str(src_raw))
+            if src.is_file() and src.stat().st_size > 0:
+                if src.resolve() != dest_path.resolve():
+                    shutil.copy2(src, dest_path)
+                    try:
+                        src.unlink()
+                    except OSError:
+                        pass
+                return dest_path
+    except Exception:
+        pass
+    await download.save_as(str(dest_path))
+    return dest_path
 
 
 def find_system_chrome() -> Optional[str]:
@@ -133,6 +172,9 @@ class BrowserSession:
         self._playwright: Optional[Playwright] = None
         self._context: Optional[BrowserContext] = None
         self._current_page: Optional[Page] = None
+        self._last_known_url: Optional[str] = None
+        self._download_waiters: list[asyncio.Future[Download]] = []
+        self._pending_downloads: list[Download] = []
         self._closing: bool = False
 
     @property
@@ -162,6 +204,84 @@ class BrowserSession:
             return self._current_page
         raise SparkBrowserError("No open browser tab is available.")
 
+    async def current_page(
+        self,
+        fallback_url: Optional[str] = None,
+        *,
+        navigate_fallback: bool = True,
+    ) -> Page:
+        """Always resolve a live non-closed Page, bringing it to front or reopening the last URL."""
+        if self._context is None:
+            raise SparkBrowserError(
+                "BrowserSession is not started. Use 'async with BrowserSession(...) as b:'."
+            )
+        if self._current_page is not None and not self._current_page.is_closed():
+            cur_u = self._current_page.url or ""
+            if cur_u.startswith(("http://", "https://")):
+                self._last_known_url = cur_u
+            return self._current_page
+
+        open_pages = self.pages
+        if open_pages:
+            chosen = open_pages[-1]
+            self._current_page = chosen
+            try:
+                await chosen.bring_to_front()
+            except Exception:
+                pass
+            cur_u = chosen.url or ""
+            if cur_u.startswith(("http://", "https://")):
+                self._last_known_url = cur_u
+            return chosen
+
+        # All tabs closed (e.g., download popup replaced/closed tab) -> open fresh tab & restore URL
+        try:
+            fresh = await self._context.new_page()
+        except Exception as exc:
+            if not is_closed_page_error(exc) or self._closing:
+                raise
+            saved_url = self._last_known_url
+            try:
+                await self.close()
+            except Exception:
+                pass
+            self._closing = False
+            await self.start()
+            self._last_known_url = saved_url
+            open_now = self.pages
+            fresh = open_now[-1] if open_now else await self._context.new_page()  # type: ignore[union-attr]
+        self._attach_page_listeners(fresh)
+        self._current_page = fresh
+        restore_url = (fallback_url or self._last_known_url or "").strip()
+        if navigate_fallback and restore_url.startswith(("http://", "https://")):
+            await fresh.goto(restore_url, wait_until="domcontentloaded", timeout=30_000)
+            self._last_known_url = fresh.url or restore_url
+        try:
+            await fresh.bring_to_front()
+        except Exception:
+            pass
+        return fresh
+
+    async def expect_download_anywhere(
+        self,
+        trigger_fn: Callable[[], Awaitable[Any]],
+        *,
+        timeout_ms: int = 20_000,
+    ) -> Download:
+        """Listen across all context pages and popups for a Download triggered by ``trigger_fn``."""
+        loop = asyncio.get_running_loop()
+        dl_fut: asyncio.Future[Download] = loop.create_future()
+        self._pending_downloads.clear()
+        self._download_waiters.append(dl_fut)
+        try:
+            await trigger_fn()
+            if not dl_fut.done() and self._pending_downloads:
+                dl_fut.set_result(self._pending_downloads.pop(0))
+            return await asyncio.wait_for(dl_fut, timeout=max(1.0, timeout_ms / 1000.0))
+        finally:
+            if dl_fut in self._download_waiters:
+                self._download_waiters.remove(dl_fut)
+
     async def __aenter__(self) -> "BrowserSession":
         """Start Playwright and launch the persistent browser context."""
         await self.start()
@@ -171,9 +291,35 @@ class BrowserSession:
         """Ensure browser context and Playwright shut down cleanly on exit or error."""
         await self.close()
 
+    def _on_download(self, download: Download) -> None:
+        """Deliver context-level download events to any active waiter."""
+        for waiter in list(self._download_waiters):
+            if not waiter.done():
+                waiter.set_result(download)
+                return
+        self._pending_downloads.append(download)
+
     def _attach_page_listeners(self, page: Page) -> None:
-        """Attach close tracking to a page."""
+        """Attach close, navigation URL, and download tracking to a page."""
+        if getattr(page, "_spark_listeners_attached", False):
+            return
+        try:
+            setattr(page, "_spark_listeners_attached", True)
+        except Exception:
+            pass
         page.on("close", lambda _p=page: self._on_page_closed(_p))
+        page.on("download", self._on_download)
+        page.on("framenavigated", lambda frame, p=page: self._on_frame_navigated(p, frame))
+
+    def _on_frame_navigated(self, page: Page, frame: Any) -> None:
+        """Track the latest valid HTTP(S) URL seen on any main frame."""
+        try:
+            if frame is page.main_frame:
+                u = (frame.url or "").strip()
+                if u.startswith(("http://", "https://")):
+                    self._last_known_url = u
+        except Exception:
+            pass
 
     def _on_new_page(self, page: Page) -> None:
         """Automatically follow newly opened tabs or popups."""

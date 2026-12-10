@@ -1991,6 +1991,32 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", "/docs/document/d/mock-doc-123/edit?hl=en")
             self.end_headers()
+        elif self.path.startswith("/docs/document/d/mock-popup-doc-123/edit"):
+            editor_html = _render_mock_docs_editor_html(self.server)  # type: ignore[arg-type]
+            # Replace download links with popup-tab opener that triggers download then closes original tab
+            popup_js = """
+            <script>
+            document.addEventListener('DOMContentLoaded', () => {
+              const d = document.getElementById('dl-docx');
+              if (d) {
+                d.removeAttribute('download');
+                d.addEventListener('click', (ev) => {
+                  ev.preventDefault();
+                  window.open('/docs/download-popup/docx', '_blank');
+                  setTimeout(() => { window.close(); }, 60);
+                });
+              }
+            });
+            </script>
+            """
+            self._send_html(editor_html.replace("</body>", popup_js + "</body>", 1))
+        elif self.path.startswith("/docs/download-popup/docx"):
+            self._send_html(
+                """<!DOCTYPE html><html><head><title>Export</title></head><body>
+                <a id="auto-dl" href="/docs/download/docx" download="letter.docx">Downloading...</a>
+                <script>document.getElementById('auto-dl').click();</script>
+                </body></html>"""
+            )
         elif self.path.startswith("/docs/document/d/mock-doc-123/edit"):
             self._send_html(_render_mock_docs_editor_html(self.server))  # type: ignore[arg-type]
         elif self.path.startswith("/docs/download/docx"):

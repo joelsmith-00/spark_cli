@@ -109,7 +109,7 @@ VERIFY_CHECKS: tuple[VerifyCheckSpec, ...] = (
         status_id="google-docs",
         will_open_or_create="Create 'Spark Test - Letter <timestamp>' (fake data), export .docx + .pdf",
         cleanup_note="Delete test Google Doc & exported files (listed)",
-        aliases=("docs", "doc", "letter"),
+        aliases=("google-doc", "docs", "doc", "letter"),
     ),
     VerifyCheckSpec(
         num=7,
@@ -881,6 +881,16 @@ async def _check_06_google_docs(ctx: dict[str, Any]) -> VerifyCheckResult:
             failing_step="docs auth check",
         )
 
+    prev_doc = ctx.get("_verify_doc_state") or {}
+    resume_doc_url = str(prev_doc.get("doc_url") or "") or None
+    resume_dl = bool(prev_doc.get("typed_done") and resume_doc_url)
+
+    def _remember_doc(_did: str, created_u: str) -> None:
+        if created_u:
+            d = ctx.setdefault("_verify_doc_state", {})
+            d["doc_url"] = created_u
+            d["doc_id"] = _did
+
     res = await execute_google_docs_build(
         recipe_name="verify-letter",
         doc_title=doc_title,
@@ -897,6 +907,10 @@ async def _check_06_google_docs(ctx: dict[str, Any]) -> VerifyCheckResult:
         provider=ctx.get("provider"),
         config=cfg,
         context={"yolo": True},
+        resume_doc_url=resume_doc_url,
+        resume_from_download=resume_dl,
+        initial_state=dict(prev_doc),
+        on_doc_created=_remember_doc,
     )
     ctx["active_session"] = None
 
@@ -904,6 +918,15 @@ async def _check_06_google_docs(ctx: dict[str, Any]) -> VerifyCheckResult:
     doc_url = str(outputs.get("doc_url") or "")
     docx_p = outputs.get("docx_path")
     pdf_p = outputs.get("pdf_path")
+    if doc_url:
+        st_saved = ctx.setdefault("_verify_doc_state", {})
+        st_saved["doc_url"] = doc_url
+        if docx_p:
+            st_saved["docx_path"] = str(docx_p)
+        if pdf_p:
+            st_saved["pdf_path"] = str(pdf_p)
+        if res.steps_run >= 4 or resume_dl:
+            st_saved["typed_done"] = True
     cleanup: list[str] = []
     if doc_url:
         cleanup.append(f"Google Doc: {doc_url}")

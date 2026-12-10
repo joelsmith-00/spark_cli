@@ -79,7 +79,10 @@ async def goto(target: BrowserTarget, url: str, timeout: int = 30_000) -> str:
     Waits for ``domcontentloaded`` first, then performs a short bounded
     ``networkidle`` wait (up to 3s) that never blocks forever on streaming pages.
     """
-    page, _ = _resolve_page_and_downloads(target)
+    if hasattr(target, "current_page"):
+        page = await target.current_page(navigate_fallback=False)  # type: ignore[union-attr]
+    else:
+        page, _ = _resolve_page_and_downloads(target)
     normalized = normalize_url(url)
     try:
         await page.goto(normalized, wait_until="domcontentloaded", timeout=timeout)
@@ -87,6 +90,8 @@ async def goto(target: BrowserTarget, url: str, timeout: int = 30_000) -> str:
             await page.wait_for_load_state("networkidle", timeout=3_000)
         except PlaywrightTimeoutError:
             pass
+        if hasattr(target, "_last_known_url") and (page.url or "").startswith(("http://", "https://")):
+            setattr(target, "_last_known_url", page.url)
         return page.url
     except Exception as exc:
         raise SparkBrowserError(
@@ -333,7 +338,9 @@ async def download(
             mode="write",
             extra_allowed_roots=extra_roots,
         )
-        await dl.save_as(str(dest_path))
+        from spark_cli.browser.session import save_download_safely
+
+        await save_download_safely(dl, dest_path)
         return dest_path
     except Exception as exc:
         raise SparkBrowserError(f"Download failed: {exc}") from exc
