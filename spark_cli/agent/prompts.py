@@ -65,6 +65,7 @@ def build_step_prompt(
         hist: Sequence[str],
         hint_items: Sequence[str],
         snap_prompt: str,
+        include_plan: bool = True,
     ) -> str:
         sections: list[str] = [
             f"CURRENT SUB-GOAL: {current_goal}",
@@ -72,7 +73,8 @@ def build_step_prompt(
         if done_so_far:
             sections.append("DONE SO FAR:\n" + "\n".join(f"- {item}" for item in done_so_far))
         sections.append(f"TASK: {task}")
-        sections.append(f"PLAN:\n{plan.to_prompt()}")
+        if include_plan:
+            sections.append(f"PLAN:\n{plan.to_prompt()}")
         if hist:
             sections.append("LAST ACTIONS:\n" + "\n".join(hist))
         warnings: list[str] = []
@@ -102,12 +104,46 @@ def build_step_prompt(
         hint_slice.pop()
         prompt = _assemble(hist_slice, hint_slice, snapshot.to_prompt(max_prompt_chars=snap_budget))
 
-    # 3. Trim snapshot TEXT budget
-    while estimate_tokens(prompt) > max_total_tokens and snap_budget > 1200:
-        snap_budget = max(1200, snap_budget - 800)
+    # 3. Trim snapshot TEXT budget gradually (keeping FORM STATUS & ELEMENTS above <page>)
+    while estimate_tokens(prompt) > max_total_tokens and snap_budget > 400:
+        snap_budget = max(400, snap_budget - 600)
         prompt = _assemble(hist_slice, hint_slice, snapshot.to_prompt(max_prompt_chars=snap_budget))
 
+    # 4. Drop full PLAN list if still tight (CURRENT SUB-GOAL & DONE SO FAR remain pinned)
+    if estimate_tokens(prompt) > max_total_tokens:
+        prompt = _assemble(
+            hist_slice,
+            hint_slice,
+            snapshot.to_prompt(max_prompt_chars=snap_budget),
+            include_plan=False,
+        )
+
     if len(prompt) > max_chars:
-        prompt = prompt[: max_chars - 3] + "..."
+        # Preserve CURRENT SUB-GOAL, DONE SO FAR, and FORM STATUS while trimming trailing snapshot noise
+        if "<page>" in prompt and "</page>" in prompt:
+            head, _, tail = prompt.partition("<page>")
+            _, _, after_page = tail.partition("</page>")
+            trimmed_no_page = (head + after_page).strip()
+            if len(trimmed_no_page) <= max_chars:
+                prompt = trimmed_no_page
+        if len(prompt) > max_chars:
+            lines_kept = prompt.splitlines()
+            while len("\n".join(lines_kept)) > max_chars and len(lines_kept) > 4:
+                # Prefer removing bottom-most lines rather than top headers (CURRENT SUB-GOAL, DONE SO FAR, FORM STATUS)
+                drop_idx = len(lines_kept) - 1
+                for i in range(len(lines_kept) - 1, -1, -1):
+                    line_s = lines_kept[i]
+                    if not (
+                        line_s.startswith("CURRENT SUB-GOAL:")
+                        or line_s.startswith("DONE SO FAR:")
+                        or line_s.startswith("FORM STATUS:")
+                        or line_s.startswith("- Fields filled:")
+                    ):
+                        drop_idx = i
+                        break
+                lines_kept.pop(drop_idx)
+            prompt = "\n".join(lines_kept)
+            if len(prompt) > max_chars:
+                prompt = prompt[: max_chars - 3] + "..."
 
     return prompt

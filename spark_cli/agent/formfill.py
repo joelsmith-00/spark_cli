@@ -18,7 +18,7 @@ from spark_cli.agent.actions import (
 )
 from spark_cli.agent.executor import execute
 from spark_cli.agent.guard import AgentGuard, _call_chat_json
-from spark_cli.agent.memory import is_sensitive_input_field
+from spark_cli.agent.memory import is_credential_input_field, is_sensitive_input_field
 from spark_cli.agent.snapshot import Snapshot, SnapshotElement
 from spark_cli.browser.session import BrowserSession
 from spark_cli.providers.base import BaseProvider
@@ -223,13 +223,14 @@ async def run_form_fastpath(
             continue
         raw_val = mapping[field.id]
         is_secret = is_sensitive_input_field(field.label, field.value)
+        is_cred = is_credential_input_field(field.label, field.value)
 
         if field.role in ("textbox", "combobox"):
             text_val = str(raw_val).strip()
             if not text_val or (field.value or "").strip() == text_val:
                 if (field.value or "").strip() == text_val and text_val:
-                    shown = "[REDACTED]" if is_secret else f'"{text_val}"'
-                    guard.mark_field_done(field.id, field.label, shown)
+                    shown_prompt = "✓filled" if is_cred else f'"{text_val[:30]}"'
+                    guard.mark_field_done(field.id, field.label, shown_prompt)
                 continue
 
             action = TypeAction(id=field.id, text=text_val, clear=True, submit=False)
@@ -239,6 +240,7 @@ async def run_form_fastpath(
                 res = await execute(action, session, snapshot)
 
             shown = "[REDACTED]" if is_secret else text_val[:30]
+            prompt_shown = "[REDACTED]" if is_cred else text_val[:30]
             badge = f"[{GREEN}]✔[/]" if res.ok else f"[{RED}]✘[/]"
             if not quiet:
                 out_console.print(f'  [{CYAN}]⌨[/] [{field.id}] "{field.label}" <- "{shown}" {badge}')
@@ -247,11 +249,11 @@ async def run_form_fastpath(
                 guard.mark_field_done(
                     field.id,
                     field.label,
-                    "✓filled" if is_secret else f'"{text_val[:30]}"',
+                    "✓filled" if is_cred else f'"{text_val[:30]}"',
                 )
                 summary = f'{field.label or field.id}="{shown}"'
                 filled_summaries.append(summary)
-                action_logs.append(f'Typed "{shown}" into [{field.id}] "{field.label}" -> ok, page changed')
+                action_logs.append(f'Typed "{prompt_shown}" into [{field.id}] "{field.label}" -> ok, page changed')
 
         elif field.role == "select":
             opt_val = str(raw_val).strip()

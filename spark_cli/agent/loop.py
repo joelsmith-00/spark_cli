@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
+import sys
 import time
 from typing import Any, Optional
 
@@ -53,6 +55,7 @@ from spark_cli.agent.guard import (
 )
 from spark_cli.agent.memory import (
     get_hints_for_task,
+    is_credential_input_field,
     is_sensitive_input_field,
     record_successful_run_memory,
 )
@@ -83,6 +86,18 @@ from spark_cli.safety.policy import (
 from spark_cli.safety.risk import Risk, RiskLevel, classify
 from spark_cli.ui.dashboard import SparkDashboard
 from spark_cli.ui.theme import CYAN, GREEN, ORANGE, PURPLE, RED, YELLOW, create_console
+
+
+def _looks_truncated_json(raw_output: str) -> bool:
+    """Return True when raw LLM output appears cut off mid-JSON object (e.g. hit num_predict)."""
+    s = (raw_output or "").strip()
+    if not s or "{" not in s:
+        return False
+    if s.count("{") > s.count("}"):
+        return True
+    if s.count('"') % 2 == 1:
+        return True
+    return False
 
 
 class RunResult(BaseModel):
@@ -405,6 +420,8 @@ async def run_task(
 
         start_step = 1
         last_two_outcomes: list[tuple[bool, bool]] = []
+        fastpath_sigs: set[str] = set()
+        same_sig_streak = 0
 
         # Optional Stage 5.5 Form Fast-Path (Phase 1 LLM map -> Phase 2 code fill -> hand off Submit to loop)
         if fastpath and effective_max_steps >= 1:
@@ -414,6 +431,7 @@ async def run_task(
             )
             guard.mark_url_visited(initial_snap.url)
             if should_run_form_fastpath(task, initial_snap):
+                fastpath_sigs.add(page_signature(initial_snap))
                 dashboard.begin_step(1, "Fast-path form fill")
                 executed_any, ff_res, ff_raw, ff_logs = await run_form_fastpath(
                     task=task,
@@ -435,6 +453,7 @@ async def run_task(
                     post_ff_snap = await take_snapshot(
                         active_session.page, include_screenshot=True
                     )
+                    fastpath_sigs.add(page_signature(post_ff_snap))
                     logger.log_step(
                         1,
                         initial_snap,
@@ -652,13 +671,16 @@ async def run_task(
                 except (ActionParseError, ActionValidationError) as err:
                     last_err = str(err)
                     if attempt < 3:
+                        retry_note = f"Invalid action: {last_err}. Return one valid JSON action."
+                        if isinstance(err, ActionParseError) and _looks_truncated_json(raw_output):
+                            if "max_tokens" in chat_json_kwargs:
+                                cur_max = int(chat_json_kwargs["max_tokens"])
+                                chat_json_kwargs["max_tokens"] = min(1024, max(400, cur_max * 2))
+                            retry_note = (
+                                "Your JSON action was cut off/incomplete. Return ONE complete valid JSON action."
+                            )
                         conv.append({"role": "assistant", "content": raw_output})
-                        conv.append(
-                            {
-                                "role": "user",
-                                "content": f"Invalid action: {last_err}. Return one valid JSON action.",
-                            }
-                        )
+                        conv.append({"role": "user", "content": retry_note})
 
             if parsed_action is None:
                 warning = f"Your last action was invalid: {last_err}"
@@ -940,6 +962,7 @@ async def run_task(
                     "/formresponse" in url_low
                     or "your response has been recorded" in snap_low
                     or "form submitted" in snap_low
+                    or "submitted!" in snap_low
                 )
                 if parsed_action.success and guard.finish_rejections < 2 and not clear_outcome:
                     is_done, why = await verify_finish(
@@ -1023,7 +1046,7 @@ async def run_task(
                     lbl = el.label if el else ""
                     shown = (
                         "✓filled"
-                        if (el and is_sensitive_input_field(el.label, el.value))
+                        if (el and is_credential_input_field(el.label, el.value, el.autocomplete))
                         else f'"{parsed_action.text}"'
                     )
                     guard.mark_field_done(parsed_action.id, lbl, shown)
@@ -1068,7 +1091,7 @@ async def run_task(
                     el = snapshot.get_element(parsed_action.id)
                     shown = (
                         "✓filled"
-                        if (el and is_sensitive_input_field(el.label, el.value))
+                        if (el and is_credential_input_field(el.label, el.value, el.autocomplete))
                         else f'"{parsed_action.text}"'
                     )
                     guard.mark_field_done(
@@ -1123,7 +1146,16 @@ async def run_task(
                 len(plan.subgoals) > 1
                 and plan.current_index < len(plan.subgoals) - 1
             ):
+                cur_sub_now = plan.current_subgoal() or ""
                 if res.ok and res.changed and after_snap.url != snapshot.url:
+                    plan.mark_done(plan.current_index + 1)
+                    dashboard.set_plan(plan)
+                elif (
+                    res.ok
+                    and res.changed
+                    and isinstance(parsed_action, ClickAction)
+                    and cur_sub_now.startswith(f"Click [{parsed_action.id}]")
+                ):
                     plan.mark_done(plan.current_index + 1)
                     dashboard.set_plan(plan)
                 elif res.changed and (
@@ -1162,10 +1194,42 @@ async def run_task(
 
             # Repeat & stuck detection
             after_sig = page_signature(after_snap)
+            if after_sig == before_sig:
+                same_sig_streak += 1
+            else:
+                same_sig_streak = 0
+
             repeat_hint, raise_temp = guard.evaluate_step(
                 parsed_action, before_sig, after_sig
             )
-            if guard.needs_stuck_escalation():
+            if (
+                same_sig_streak >= 3
+                and fastpath
+                and after_sig not in fastpath_sigs
+                and should_run_form_fastpath(task, after_snap)
+            ):
+                fastpath_sigs.add(after_sig)
+                executed_any_fp, ff_res_fp, _, ff_logs_fp = await run_form_fastpath(
+                    task=task,
+                    snapshot=after_snap,
+                    session=active_session,
+                    provider=active_provider,
+                    guard=guard,
+                    out_console=out_console,
+                    verbose=verbose,
+                    quiet=dashboard.use_live,
+                )
+                if executed_any_fp:
+                    recent_actions.extend(ff_logs_fp[-5:])
+                    action_summaries.append(ff_res_fp.message)
+                    after_snap = await take_snapshot(active_session.page, include_screenshot=True)
+                    fastpath_sigs.add(page_signature(after_snap))
+                    same_sig_streak = 0
+                    guard.reset_stuck()
+                    warning = "Form fast-path filled the remaining fields. Submit the form or finish."
+                else:
+                    warning = "Page unchanged for 3 steps on form; try a different element or ask_user."
+            elif guard.needs_stuck_escalation() or (same_sig_streak >= 3 and repeat_hint):
                 sub = plan.current_subgoal() or task
                 dashboard.set_waiting(f"Stuck on: {sub}")
                 dashboard.pause()
@@ -1178,21 +1242,33 @@ async def run_task(
                             padding=(0, 2),
                         )
                     )
-                    try:
-                        guidance = await asyncio.to_thread(input, "Guidance: ")
-                    except (EOFError, KeyboardInterrupt):
+                    _input_patched = getattr(builtins.input, "__module__", "") != "builtins"
+                    if not sys.stdin.isatty() and not _input_patched and skip_url_prompt:
                         guidance = ""
+                    else:
+                        try:
+                            guidance = await asyncio.to_thread(input, "Guidance: ")
+                        except (EOFError, KeyboardInterrupt, OSError):
+                            guidance = ""
                 finally:
                     dashboard.set_waiting(None)
                     dashboard.resume()
                 guard.reset_stuck()
-                warning = f"User guidance while stuck: {guidance}"
-            elif repeat_hint and noop_res is None:
+                same_sig_streak = 0
+                if raise_temp:
+                    next_temp = 0.35
+                if guidance:
+                    warning = f"User guidance while stuck: {guidance}"
+                else:
+                    warning = (
+                        "Page unchanged for 3 steps; stop repeating the same action and advance "
+                        "(click submit or call ask_user/finish)."
+                    )
+                    next_temp = 0.45
+            elif repeat_hint:
                 warning = repeat_hint
                 if raise_temp:
                     next_temp = 0.35
-            elif repeat_hint and noop_res is not None and raise_temp:
-                next_temp = 0.35
 
             dur_s = time.monotonic() - step_start
             step_status = "noop" if noop_res is not None else ("ok" if res.ok else "fail")

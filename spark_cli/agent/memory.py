@@ -40,10 +40,35 @@ SECRET_FIELD_CUES: tuple[str, ...] = (
     "cvc",
 )
 
+CREDENTIAL_FIELD_CUES: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "passcode",
+    "secret",
+    "token",
+    "api key",
+    "apikey",
+    "ssn",
+    "social security",
+    "credit card",
+    "card number",
+    "cvv",
+    "cvc",
+)
+
 
 def is_sensitive_input_field(label: str, value: Optional[str] = None, autocomplete: Optional[str] = None) -> bool:
     """Return True if an input element looks like a password, email, phone, card, or secret field."""
     return is_redactable_input_field(label, value=value, autocomplete=autocomplete)
+
+
+def is_credential_input_field(label: str, value: Optional[str] = None, autocomplete: Optional[str] = None) -> bool:
+    """Return True only for true secrets/passwords (never normal email/phone form inputs in live prompts)."""
+    ac_low = (autocomplete or "").lower()
+    if any(k in ac_low for k in ("password", "cc-", "one-time-code")):
+        return True
+    combined = f"{label or ''} {value or ''}".lower()
+    return any(cue in combined for cue in CREDENTIAL_FIELD_CUES)
 
 
 def redact_action_dict(action: SparkAction, snapshot: Optional[Snapshot]) -> dict[str, Any]:

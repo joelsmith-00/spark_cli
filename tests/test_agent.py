@@ -758,6 +758,228 @@ def test_planner_limits_subgoal_verification_and_cli_flags(
     assert "spark models use" in res_rec.stdout
 
 
+def test_prompt_trimming_preserves_form_status_and_done_so_far() -> None:
+    """Prompt trimming must drop page/history noise first and preserve DONE SO FAR and FORM STATUS."""
+    from spark_cli.agent.planner import Plan
+
+    elements = [
+        SnapshotElement(id=1, tag="input", role="textbox", label="Full Name", value="Test User", in_form=True),
+        SnapshotElement(id=2, tag="input", role="textbox", label="Email", value="test@example.com", in_form=True),
+        SnapshotElement(id=3, tag="button", role="button", label="Submit Form", button_type="submit", in_form=True),
+    ] + [
+        SnapshotElement(id=10 + i, tag="button", role="button", label=f"Extra Button {i}")
+        for i in range(18)
+    ]
+    snap = Snapshot(
+        title="Large Form Page",
+        url="http://127.0.0.1/form",
+        elements=elements,
+        visible_text="Extra body noise " * 400,
+    )
+    prompt = build_step_prompt(
+        task="Fill Full Name and Email and click Submit Form",
+        plan=Plan(subgoals=["Fill fields", "Click Submit Form", "Call finish"], completed={0}, current_index=1),
+        snapshot=snap,
+        recent_actions=[f"{i}. step action -> ok" for i in range(1, 8)],
+        hints=["Hint one", "Hint two", "Hint three"],
+        done_so_far=['Fields filled: Full Name="Test User", Email="test@example.com"'],
+        max_total_tokens=240,
+        snapshot_max_tokens=200,
+        history_steps=3,
+    )
+    assert len(prompt) <= 240 * 4
+    assert "DONE SO FAR:" in prompt
+    assert "FORM STATUS:" in prompt
+
+
+def test_action_truncation_raises_num_predict_and_recovers(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When raw JSON output is cut at low num_predict, loop doubles max_tokens and succeeds."""
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+
+    class TruncatingProvider(BaseProvider):
+        def __init__(self) -> None:
+            self.seen_max_tokens: list[Optional[int]] = []
+
+        @property
+        def name(self) -> str:
+            return "trunc-fake"
+
+        @property
+        def supports_vision(self) -> bool:
+            return False
+
+        def chat(self, messages: list[dict[str, Any]], temperature: float = 0.2, **kwargs: Any) -> str:
+            return "ok"
+
+        def chat_json(
+            self,
+            messages: list[dict[str, Any]],
+            schema: dict[str, Any],
+            temperature: float = 0.1,
+            max_tokens: Optional[int] = None,
+            **kwargs: Any,
+        ) -> str:
+            self.seen_max_tokens.append(max_tokens)
+            sys_low = (messages[0].get("content") or "").lower()
+            if "plan" in sys_low or "satisfied" in sys_low or "achieved" in sys_low:
+                return json.dumps({"done": True, "subgoals": ["Complete"], "reason": "ok"})
+            if max_tokens is not None and max_tokens < 400:
+                return '{"action":"finish","success":true,"result":"Trunc'
+            return json.dumps({"action": "finish", "success": True, "result": "Completed cleanly"})
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return [[0.1, 0.2] for _ in texts]
+
+    prov = TruncatingProvider()
+    res = asyncio.run(
+        run_task(
+            task="Finish cleanly",
+            url=test_server.base_url,
+            provider=prov,
+            config=SparkConfig(headless=True, action_num_predict=64, max_steps=4),
+            ui=Console(file=StringIO(), no_color=True),
+            headless=True,
+            yolo=True,
+            fastpath=False,
+            no_dashboard=True,
+        )
+    )
+    assert res.success is True
+    assert any((mt is not None and mt >= 400) for mt in prov.seen_max_tokens)
+
+
+def test_verify_all_mock_form_regression_and_repeat_sig_forces_fastpath(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify mock /form flow keeps email visible in live prompt (redacted on disk) and forces fastpath on 3 unchanged steps."""
+    spark_dir = tmp_path / ".spark"
+    monkeypatch.setenv("SPARK_HOME", str(spark_dir))
+
+    class FormRegressionProvider(BaseProvider):
+        def __init__(self) -> None:
+            self.action_prompts: list[str] = []
+            self.step_turns = 0
+
+        @property
+        def name(self) -> str:
+            return "form-reg-fake"
+
+        @property
+        def supports_vision(self) -> bool:
+            return False
+
+        def chat(self, messages: list[dict[str, Any]], temperature: float = 0.2, **kwargs: Any) -> str:
+            return "ok"
+
+        def chat_json(
+            self,
+            messages: list[dict[str, Any]],
+            schema: dict[str, Any],
+            temperature: float = 0.1,
+            **kwargs: Any,
+        ) -> str:
+            sys_msg = messages[0].get("content", "")
+            user_msg = messages[-1].get("content", "")
+            if "Extract values from the user task" in sys_msg:
+                return json.dumps({"1": "Test User", "2": "test@example.com", "3": None, "4": None})
+            if "finished" in sys_msg.lower() or "satisfied" in sys_msg.lower():
+                return json.dumps({"done": True, "reason": "Verified"})
+            self.action_prompts.append(user_msg)
+            self.step_turns += 1
+            if self.step_turns == 1:
+                # Mimic a failing repeat on Email field once, then recover to submit & finish
+                return json.dumps({"action": "type", "id": 2, "text": "test@example.com"})
+            if self.step_turns == 2:
+                return json.dumps({"action": "click", "id": 5})
+            return json.dumps({"action": "finish", "success": True, "result": "Form submitted"})
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return [[0.1, 0.2] for _ in texts]
+
+    prov = FormRegressionProvider()
+    res = asyncio.run(
+        run_task(
+            task="Fill Full Name with Test User and Email with test@example.com then click Submit Form.",
+            url=f"{test_server.base_url}/form",
+            provider=prov,
+            config=SparkConfig(headless=True, max_steps=6),
+            ui=Console(file=StringIO(), no_color=True),
+            headless=True,
+            yolo=True,
+            fastpath=True,
+            no_dashboard=True,
+        )
+    )
+    assert res.success is True
+    # Prompt saw Email unmasked in DONE SO FAR / LAST ACTIONS while disk steps.jsonl redacted it
+    assert any('Email="test@example.com"' in p and "FORM STATUS:" in p for p in prov.action_prompts)
+    steps_disk = (Path(res.run_dir) / "steps.jsonl").read_text(encoding="utf-8")
+    assert "test@example.com" not in steps_disk
+    assert "[REDACTED]" in steps_disk or "[REDACTED_EMAIL]" in steps_disk
+
+    # Part B: 3 unchanged steps on /form after navigating from / forces run_form_fastpath automatically
+    class LateFormProvider(BaseProvider):
+        def __init__(self) -> None:
+            self.turn = 0
+            self.fastpath_called = 0
+
+        @property
+        def name(self) -> str:
+            return "late-form-fake"
+
+        @property
+        def supports_vision(self) -> bool:
+            return False
+
+        def chat(self, messages: list[dict[str, Any]], temperature: float = 0.2, **kwargs: Any) -> str:
+            return "ok"
+
+        def chat_json(
+            self,
+            messages: list[dict[str, Any]],
+            schema: dict[str, Any],
+            temperature: float = 0.1,
+            **kwargs: Any,
+        ) -> str:
+            sys_msg = messages[0].get("content", "")
+            user_msg = messages[-1].get("content", "")
+            if "Extract values from the user task" in sys_msg:
+                self.fastpath_called += 1
+                return json.dumps({"1": "Test User", "2": "test@example.com", "3": None, "4": None})
+            if "plan" in sys_msg.lower() or "finished" in sys_msg.lower() or "satisfied" in sys_msg.lower():
+                return json.dumps({"done": True, "subgoals": ["Open /form", "Fill form", "Submit"], "reason": "Verified"})
+            self.turn += 1
+            if self.turn == 1:
+                return json.dumps({"action": "goto", "url": f"{test_server.base_url}/form"})
+            if self.turn <= 4:
+                return json.dumps({"action": "scroll", "direction": "up", "amount": 100})
+            if "Form fast-path filled the remaining fields" in user_msg:
+                return json.dumps({"action": "click", "id": 5})
+            return json.dumps({"action": "finish", "success": True, "result": "Done"})
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return [[0.1, 0.2] for _ in texts]
+
+    prov_late = LateFormProvider()
+    res_late = asyncio.run(
+        run_task(
+            task="Go to form page then fill Full Name with Test User and Email with test@example.com and click Submit Form",
+            url=test_server.base_url,
+            provider=prov_late,
+            config=SparkConfig(headless=True, max_steps=8),
+            ui=Console(file=StringIO(), no_color=True),
+            headless=True,
+            yolo=True,
+            fastpath=True,
+            no_dashboard=True,
+        )
+    )
+    assert prov_late.fastpath_called >= 1
+    assert res_late.success is True
+
+
 @pytest.mark.live
 @pytest.mark.skipif(
     not os.environ.get("SPARK_LIVE_TEST"),
