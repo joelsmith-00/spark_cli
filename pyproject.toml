@@ -82,6 +82,7 @@ include = ["spark_cli*"]
 
 [tool.setuptools.package-data]
 spark_cli = [
+    "agent/completion_signals.yaml",
     "safety/rules.yaml",
     "train/kit/colab_train.ipynb",
     "train/kit/requirements.txt",

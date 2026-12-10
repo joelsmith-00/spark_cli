@@ -108,7 +108,7 @@ FORM_HTML = """<!DOCTYPE html>
 <html><head><title>Complex Form</title></head>
 <body>
   <h1>Complex Form</h1>
-  <form novalidate onsubmit="event.preventDefault(); document.getElementById('form-status').textContent='Submitted!';">
+  <form novalidate onsubmit="event.preventDefault(); document.getElementById('form-status').textContent='Submitted!'; fetch('/api/form-submit', {method:'POST'}).catch(()=>{});">
     <label for="f-name">Full Name</label>
     <input id="f-name" type="text" required placeholder="Your name" />
 
@@ -2315,6 +2315,16 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(resp)))
             self.end_headers()
             self.wfile.write(resp)
+        elif self.path == "/api/form-submit":
+            subs = getattr(self.server, "_mock_simple_form_submissions", [])
+            subs.append("POST:" + self.path)
+            self.server._mock_simple_form_submissions = subs  # type: ignore[attr-defined]
+            resp = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
         elif self.path == "/classroom/api/mutate":
             muts = getattr(self.server, "_mock_classroom_mutations", [])
             muts.append("POST:" + self.path)
@@ -2427,6 +2437,7 @@ class LocalTestServer:
         self._server._mock_canva_edits = []  # type: ignore[attr-defined]
         self._server._mock_canva_forbidden = []  # type: ignore[attr-defined]
         self._server._mock_canva_requests = []  # type: ignore[attr-defined]
+        self._server._mock_simple_form_submissions = []  # type: ignore[attr-defined]
         self._server._request_paths = []  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -2447,6 +2458,7 @@ class LocalTestServer:
             self._server._mock_canva_edits = []  # type: ignore[attr-defined]
             self._server._mock_canva_forbidden = []  # type: ignore[attr-defined]
             self._server._mock_canva_requests = []  # type: ignore[attr-defined]
+            self._server._mock_simple_form_submissions = []  # type: ignore[attr-defined]
             self._server._request_paths = []  # type: ignore[attr-defined]
 
     def stop(self) -> None:

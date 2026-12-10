@@ -225,6 +225,75 @@ class AgentGuard:
         self.completed_fields: dict[int, str] = {}
         self.completed_actions: list[str] = []
         self.visited_urls: list[str] = []
+        self.completed_state_actions: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self.latest_completion_snippet: str = ""
+
+    @staticmethod
+    def _state_action_key(action: SparkAction, snapshot: Snapshot) -> Optional[tuple[str, str, str]]:
+        """Normalized key ``(action_type, label, role)`` for state-changing actions."""
+        if isinstance(action, ClickAction):
+            el = snapshot.get_element(action.id)
+            if el is None:
+                return None
+            return ("click", (el.label or f"#{action.id}").strip().lower(), (el.role or "").strip().lower())
+        if isinstance(action, TypeAction) and action.submit:
+            el = snapshot.get_element(action.id)
+            lbl = (el.label if el else f"#{action.id}").strip().lower()
+            role = (el.role if el else "textbox").strip().lower()
+            return ("type_submit", lbl, role)
+        if isinstance(action, PressKeyAction) and action.key.strip().lower() == "enter":
+            return ("press_key", "enter", "key")
+        return None
+
+    def record_successful_state_action(
+        self,
+        action: SparkAction,
+        snapshot: Snapshot,
+        after_sig: str,
+        *,
+        completed: bool = False,
+        snippet: str = "",
+    ) -> None:
+        """Record an earlier successful state-changing action for the repeat-success guard."""
+        key = self._state_action_key(action, snapshot)
+        if key is None:
+            return
+        self.completed_state_actions[key] = {
+            "sig": after_sig,
+            "completed": bool(completed),
+            "snippet": (snippet or "").strip(),
+            "repeat_count": 0,
+        }
+        if snippet:
+            self.latest_completion_snippet = snippet.strip()
+
+    def check_repeat_success(
+        self,
+        action: SparkAction,
+        snapshot: Snapshot,
+        current_sig: str,
+        *,
+        completion_signal_present: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """Intercept repeats of an already-succeeded state-changing action before safety/exec."""
+        key = self._state_action_key(action, snapshot)
+        if key is None:
+            return None
+        rec = self.completed_state_actions.get(key)
+        if rec is None:
+            return None
+        has_signal = bool(completion_signal_present or rec.get("completed"))
+        if current_sig != rec.get("sig") and not has_signal:
+            return None
+        rec["repeat_count"] = int(rec.get("repeat_count") or 0) + 1
+        repeat_n = rec["repeat_count"]
+        return {
+            "intercepted": True,
+            "repeat_attempt": repeat_n,
+            "auto_finish": repeat_n >= 2 and has_signal,
+            "snippet": rec.get("snippet") or self.latest_completion_snippet or "Task completed.",
+            "message": "This action already succeeded and the task looks complete. Call finish.",
+        }
 
     def mark_field_done(self, element_id: int, label: str, value_desc: str) -> None:
         """Record a completed field entry for 'DONE SO FAR' tracking."""

@@ -43,6 +43,11 @@ from spark_cli.agent.actions import (
     parse_action,
     validate_action,
 )
+from spark_cli.agent.completion import (
+    detect_completion_signal,
+    is_state_changing_goal_action,
+    verify_completion_yes_no,
+)
 from spark_cli.agent.executor import execute
 from spark_cli.agent.formfill import run_form_fastpath, should_run_form_fastpath
 from spark_cli.agent.guard import (
@@ -111,6 +116,7 @@ class RunResult(BaseModel):
     run_id: str = ""
     run_dir: Optional[str] = None
     duration_s: float = 0.0
+    loop_completed: bool = False
 
 
 def _describe_action(action: SparkAction, snapshot: Optional[Snapshot] = None) -> str:
@@ -422,6 +428,7 @@ async def run_task(
         last_two_outcomes: list[tuple[bool, bool]] = []
         fastpath_sigs: set[str] = set()
         same_sig_streak = 0
+        loop_completed = False
 
         # Optional Stage 5.5 Form Fast-Path (Phase 1 LLM map -> Phase 2 code fill -> hand off Submit to loop)
         if fastpath and effective_max_steps >= 1:
@@ -745,6 +752,57 @@ async def run_task(
                 if not dashboard.use_live:
                     out_console.print(f"[{CYAN}][{step_num}][/] {icon} {desc} [{RED}]✘ {dl_msg}[/]")
                 warning = dl_msg
+                continue
+
+            # Repeat-success guard (Stage 13F-1): intercept repeats BEFORE safety confirmation or execution
+            rep_check = guard.check_repeat_success(
+                parsed_action,
+                snapshot,
+                before_sig,
+                completion_signal_present=bool(guard.latest_completion_snippet),
+            )
+            if rep_check is not None:
+                if rep_check.get("auto_finish"):
+                    final_success = True
+                    loop_completed = True
+                    final_url = snapshot.url
+                    final_text = str(rep_check.get("snippet") or "Task completed.")
+                    dur_s = time.monotonic() - step_start
+                    auto_res = ActionResult(
+                        ok=True,
+                        changed=False,
+                        message=f"loop-completed: {final_text}",
+                        new_url=final_url,
+                    )
+                    fin_snap = await take_snapshot(active_session.page, include_screenshot=True)
+                    logger.log_step(
+                        step_num,
+                        snapshot,
+                        prompt_text,
+                        raw_output,
+                        parsed_action,
+                        auto_res,
+                        dur_s,
+                        screenshot_jpeg=fin_snap.screenshot_jpeg,
+                    )
+                    for _idx in range(len(plan.subgoals)):
+                        plan.mark_done(_idx)
+                    plan.current_index = len(plan.subgoals)
+                    dashboard.set_plan(plan)
+                    dashboard.finish_step(step_num, "Loop-completed", "ok", dur_s)
+                    if not dashboard.use_live:
+                        out_console.print(f"[{CYAN}][{step_num}][/] [{GREEN}]✔ Loop-completed:[/] {final_text}")
+                    break
+
+                rep_msg = str(rep_check["message"])
+                rep_res = ActionResult(ok=True, changed=False, message=rep_msg, new_url=snapshot.url)
+                dur_s = time.monotonic() - step_start
+                recent_actions.append(f"{step_num}. {desc} -> already succeeded")
+                logger.log_step(step_num, snapshot, prompt_text, raw_output, parsed_action, rep_res, dur_s)
+                dashboard.finish_step(step_num, desc, "noop", dur_s)
+                if not dashboard.use_live:
+                    out_console.print(f"[{CYAN}][{step_num}][/] {icon} {desc} [{YELLOW}]↷ already succeeded[/]")
+                warning = rep_msg
                 continue
 
             # Stage 6 pipeline: classify -> domain consistency -> policy -> confirm -> audit
@@ -1141,6 +1199,66 @@ async def run_task(
                 active_session.page, include_screenshot=True
             )
 
+            # Loop-owned completion detection (Stage 13F-1) after state-changing goal actions
+            if (
+                noop_res is None
+                and res.ok
+                and is_state_changing_goal_action(parsed_action, snapshot, task)
+            ):
+                comp_sig = detect_completion_signal(
+                    snapshot,
+                    after_snap,
+                    action=parsed_action,
+                    task=task,
+                )
+                guard.record_successful_state_action(
+                    parsed_action,
+                    snapshot,
+                    page_signature(after_snap),
+                    completed=bool(comp_sig),
+                    snippet=(comp_sig.snippet if comp_sig else ""),
+                )
+                if comp_sig is not None:
+                    is_done_goal, done_msg = await verify_completion_yes_no(
+                        task,
+                        snapshot,
+                        after_snap,
+                        comp_sig,
+                        helper_provider,
+                    )
+                    if is_done_goal:
+                        final_success = True
+                        loop_completed = True
+                        final_url = after_snap.url
+                        final_text = done_msg
+                        dur_s = time.monotonic() - step_start
+                        logged_res = ActionResult(
+                            ok=True,
+                            changed=res.changed,
+                            message=f"loop-completed: {final_text}",
+                            new_url=final_url,
+                        )
+                        logger.log_step(
+                            step_num,
+                            snapshot,
+                            prompt_text,
+                            raw_output,
+                            parsed_action,
+                            logged_res,
+                            dur_s,
+                            screenshot_jpeg=after_snap.screenshot_jpeg,
+                        )
+                        for _idx in range(len(plan.subgoals)):
+                            plan.mark_done(_idx)
+                        plan.current_index = len(plan.subgoals)
+                        dashboard.set_plan(plan)
+                        dashboard.finish_step(step_num, "Loop-completed", "ok", dur_s)
+                        if not dashboard.use_live:
+                            out_console.print(
+                                f"[{CYAN}][{step_num}][/] [{GREEN}]✔ Loop-completed:[/] {final_text}"
+                            )
+                        break
+
             # Loop-owned sub-goal verification (skip extra LLM call on clear URL advance or unchanged step)
             if (
                 len(plan.subgoals) > 1
@@ -1319,6 +1437,7 @@ async def run_task(
         final_url=final_url,
         files=files_collected,
         duration_s=total_duration,
+        loop_completed=loop_completed,
     )
 
     if final_success:
@@ -1359,6 +1478,7 @@ async def run_task(
         run_id=logger.run_id,
         run_dir=str(logger.run_dir),
         duration_s=total_duration,
+        loop_completed=loop_completed,
     )
     out_console.print(
         dashboard.render_final_panel(

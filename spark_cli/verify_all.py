@@ -605,7 +605,6 @@ async def _check_02_browser_agent(ctx: dict[str, Any]) -> VerifyCheckResult:
                 config=cfg,
                 ui=ctx["console"],
                 headless=True,
-                max_steps=6,
                 yolo=True,
                 fastpath=True,
                 no_dashboard=True,
@@ -618,14 +617,17 @@ async def _check_02_browser_agent(ctx: dict[str, Any]) -> VerifyCheckResult:
                 body_after = (await cur_p.inner_text("body")).lower()
             except Exception:
                 pass
-            if not res.success or "submitted!" not in body_after:
+            if not res.success or "submitted!" not in body_after or res.steps > 4:
                 shot = await _capture_verify_screenshot(sess.page, "browser-agent")
                 return VerifyCheckResult(
                     num=2,
                     id="browser-agent",
                     title="Browser + agent loop",
                     status="FAIL",
-                    reason=(res.result_text or "Agent task failed / form not submitted")[:120],
+                    reason=(
+                        f"Expected success in <=4 steps with Submitted!; "
+                        f"got success={res.success}, steps={res.steps}: {(res.result_text or '')[:80]}"
+                    ),
                     safe_reason="Agent loop did not finish mock form submission",
                     screenshot_path=shot,
                     failing_step="agent.run_task",

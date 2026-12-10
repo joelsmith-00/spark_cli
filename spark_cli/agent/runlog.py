@@ -142,6 +142,8 @@ class RunLogger:
         final_url: Optional[str],
         files: list[str],
         duration_s: float,
+        *,
+        loop_completed: bool = False,
     ) -> None:
         """Write final run summary to result.json."""
         payload = {
@@ -152,6 +154,7 @@ class RunLogger:
             "final_url": final_url,
             "files": files,
             "duration_s": round(duration_s, 3),
+            "loop_completed": bool(loop_completed),
             "finished_at": datetime.now().isoformat(timespec="seconds"),
         }
         self.result_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
