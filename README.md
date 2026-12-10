@@ -181,6 +181,10 @@ Inside interactive `spark`, use `/bg <task>` or append ` &` to any prompt (`summ
 | Symptom | Fix |
 | --- | --- |
 | Google Docs/Forms/Classroom/Gmail shows sign-in | Run `spark login google` once in a visible window (`--show` is default). |
+| Google Forms/Docs overlays block controls | Spark automatically dismisses modals, side panels (e.g. "Help me create"), and Getting Started tooltips via ARIA controls before typing; check `~/.spark/debug/verify/` screenshots if an account dialog persists. |
+| Google Docs or Drive tab closes on download | Spark recovers active pages via `current_page()` and downloads exports through the authenticated session cleanly without breaking on popup tabs. |
+| Google Classroom scanning limits | Classwork scanning checks up to 15 most recently active courses and 60 items by default, expanding cards and item details read-only; narrow scope with `--topic`, `--since`, or `--kinds`. |
+| Inspecting or cleaning verification test items | Run `spark cleanup list` (or `spark cleanup list --links` to show URLs in the terminal) to view test forms, docs, and verify downloads tracked in `~/.spark/created_items.json` for manual deletion. |
 | Canva blocks automated browser | Export `.pptx` manually from Canva and use `spark fill-template --template file.pptx`. |
 | Path denied (`outside allowed roots`) | Allowlist the folder explicitly: `spark access add <folder>`. |
 | Ollama offline or slow on CPU | Start `ollama serve`, pull `qwen2.5:3b-instruct`, or run `spark doctor` / `spark selftest`. |

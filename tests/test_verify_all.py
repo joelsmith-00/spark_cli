@@ -401,3 +401,92 @@ def test_verify_all_strengthened_checks_and_no_false_passes(
         assert "4 item(s)" in res_skip.reason
         assert res_studio_fail.status == "FAIL"
         assert res_chat_fail.status == "FAIL"
+
+
+def test_verify_all_repeat_stop_on_fail_and_cli_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify --repeat N STABILITY table, --stop-on-fail early abort, and multi-token --only CLI."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    ensure_spark_home()
+    cfg = SparkConfig(provider="ollama", headless=True)
+
+    # Space + comma separated --only tokens
+    picked = resolve_verify_targets(["safety,14", "1"])
+    assert [p.id for p in picked] == ["local-model", "safety", "chat-mode"]
+
+    call_log: list[str] = []
+
+    async def _pass_model(_ctx: dict) -> VerifyCheckResult:
+        call_log.append("local-model")
+        return VerifyCheckResult(num=1, id="local-model", title="Local model", status="PASS", reason="ok")
+
+    async def _flaky_safety(_ctx: dict) -> VerifyCheckResult:
+        call_log.append("safety")
+        n = sum(1 for x in call_log if x == "safety")
+        return VerifyCheckResult(
+            num=12,
+            id="safety",
+            title="Safety system",
+            status="PASS" if n == 1 else "FAIL",
+            reason="ok" if n == 1 else "flaked",
+        )
+
+    buf = StringIO()
+    con = Console(file=buf, width=120, no_color=True)
+    rep = asyncio.run(
+        run_verify_all(
+            only=["local-model", "safety"],
+            repeat=2,
+            stop_on_fail=False,
+            cfg=cfg,
+            console=con,
+            input_fn=lambda _p: "YES",
+            handlers_override={"local-model": _pass_model, "safety": _flaky_safety},
+        )
+    )
+    assert rep is not None
+    assert rep.repeat_count == 2
+    assert rep.stability["local-model"]["pass_count"] == 2
+    assert rep.stability["safety"]["pass_count"] == 1
+    assert rep.stability["safety"]["fail_count"] == 1
+    assert "STABILITY (Repeat 2)" in buf.getvalue()
+    assert "2/2" in buf.getvalue()
+    assert "1/2" in buf.getvalue()
+
+    # --stop-on-fail aborts immediately on first FAIL
+    seen_stop: list[str] = []
+
+    async def _always_fail(_ctx: dict) -> VerifyCheckResult:
+        seen_stop.append("fail")
+        return VerifyCheckResult(num=1, id="local-model", title="Local model", status="FAIL", reason="boom")
+
+    async def _never_reached(_ctx: dict) -> VerifyCheckResult:
+        seen_stop.append("after")
+        return VerifyCheckResult(num=12, id="safety", title="Safety system", status="PASS", reason="ok")
+
+    rep_stop = asyncio.run(
+        run_verify_all(
+            only=["local-model", "safety"],
+            repeat=2,
+            stop_on_fail=True,
+            max_attempts=1,
+            cfg=cfg,
+            console=Console(file=StringIO(), width=120, no_color=True),
+            input_fn=lambda _p: "YES",
+            handlers_override={"local-model": _always_fail, "safety": _never_reached},
+        )
+    )
+    assert rep_stop is not None
+    assert seen_stop == ["fail"]
+
+    # CLI accepts `--only safety chat --repeat 1` (without extra-argument error)
+    cli_res = cli_runner.invoke(
+        app,
+        ["verify-all", "--only", "safety", "chat", "--repeat", "1", "--stop-on-fail"],
+        input="NO\n",
+    )
+    # Cancelled at prompt (exit 1), NOT CLI Usage error (exit 2)
+    assert cli_res.exit_code == 1
+    assert "Got unexpected extra argument" not in cli_res.output

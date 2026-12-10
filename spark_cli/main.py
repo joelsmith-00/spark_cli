@@ -7403,12 +7403,27 @@ def verify_all_cmd(
     only: Optional[list[str]] = typer.Option(
         None,
         "--only",
-        help="Run only specified check IDs or aliases (repeatable or comma-separated).",
+        help="Run only specified check IDs or aliases (repeatable, space-separated, or comma-separated).",
+    ),
+    features: Optional[list[str]] = typer.Argument(
+        None,
+        help="Optional extra feature IDs or aliases (e.g. `spark verify-all --only classroom chat`).",
     ),
     list_checks: bool = typer.Option(
         False,
         "--list",
         help="List all 16 checks without executing them.",
+    ),
+    repeat: int = typer.Option(
+        1,
+        "--repeat",
+        min=1,
+        help="Repeat the verification suite N times and show a STABILITY summary.",
+    ),
+    stop_on_fail: bool = typer.Option(
+        False,
+        "--stop-on-fail",
+        help="Stop remaining checks and passes immediately on the first FAIL.",
     ),
 ) -> None:
     """Run one-by-one end-to-end feature verification after displaying plan and YES confirmation."""
@@ -7418,14 +7433,23 @@ def verify_all_cmd(
         render_verify_list(console=console)
         return
 
+    combined_only = [*(only or []), *(features or [])] or None
     try:
-        resolve_verify_targets(only)
+        resolve_verify_targets(combined_only)
     except ValueError as err:
         console.print(f"[bold red]✘ {err}[/bold red]")
         raise typer.Exit(code=1) from err
 
     print_banner()
-    report = _run_async(run_verify_all(only=only, list_only=False, console=console))
+    report = _run_async(
+        run_verify_all(
+            only=combined_only,
+            list_only=False,
+            repeat=repeat,
+            stop_on_fail=stop_on_fail,
+            console=console,
+        )
+    )
     if report is None:
         raise typer.Exit(code=1)
     if report.counts.get("FAIL", 0) > 0:

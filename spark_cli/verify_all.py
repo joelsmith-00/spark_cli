@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import time
@@ -235,6 +236,8 @@ class VerifyAllReport(BaseModel):
     results: list[VerifyCheckResult] = Field(default_factory=list)
     cleanup_items: list[str] = Field(default_factory=list)
     counts: dict[str, int] = Field(default_factory=dict)
+    repeat_count: int = 1
+    stability: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 def resolve_verify_targets(only: Optional[Sequence[str]] = None) -> list[VerifyCheckSpec]:
@@ -251,7 +254,7 @@ def resolve_verify_targets(only: Optional[Sequence[str]] = None) -> list[VerifyC
 
     selected_ids: set[str] = set()
     for raw in only:
-        for token in str(raw).split(","):
+        for token in re.split(r"[,\s]+", str(raw).strip()):
             key = token.strip().lower().lstrip("/")
             if not key:
                 continue
@@ -1890,7 +1893,7 @@ async def _run_one_with_retries(
 
 
 def render_verify_summary(report: VerifyAllReport, console: Optional[Console] = None) -> None:
-    """Render final summary table and cleanup reminder list."""
+    """Render final summary table, optional STABILITY repeat table, and cleanup reminder list."""
     con = console or create_console()
     tbl = Table(
         title=f"[bold {CYAN}]Spark Verify-All Final Report[/]",
@@ -1917,6 +1920,34 @@ def render_verify_summary(report: VerifyAllReport, console: Optional[Console] = 
 
     con.print(tbl)
 
+    if report.repeat_count > 1 and report.stability:
+        stab_tbl = Table(
+            title=f"[bold {YELLOW}]STABILITY (Repeat {report.repeat_count})[/]",
+            box=box.ROUNDED,
+            border_style=ORANGE,
+            header_style=f"bold {YELLOW}",
+            padding=(0, 1),
+        )
+        stab_tbl.add_column("#", justify="right", width=3)
+        stab_tbl.add_column("Feature", style="bold", no_wrap=True)
+        stab_tbl.add_column("Passes", justify="right", width=8)
+        stab_tbl.add_column("Outcomes")
+        stab_tbl.add_column("Avg Time", justify="right", width=8)
+        for cid, entry in report.stability.items():
+            runs = int(entry.get("runs") or 0)
+            passes = int(entry.get("pass_count") or 0)
+            fails = int(entry.get("fail_count") or 0)
+            ratio_col = GREEN if passes == runs and runs > 0 else (RED if fails > 0 else YELLOW)
+            outcomes_str = ", ".join(str(s) for s in entry.get("statuses", []))
+            stab_tbl.add_row(
+                str(entry.get("num") or ""),
+                str(entry.get("title") or cid),
+                f"[{ratio_col}]{passes}/{runs}[/{ratio_col}]",
+                outcomes_str,
+                f"{float(entry.get('avg_elapsed_s') or 0.0):.1f}s",
+            )
+        con.print(stab_tbl)
+
     if report.cleanup_items:
         lines = "\n".join(f"• {item}" for item in report.cleanup_items)
     else:
@@ -1936,6 +1967,8 @@ async def run_verify_all(
     *,
     only: Optional[list[str]] = None,
     list_only: bool = False,
+    repeat: int = 1,
+    stop_on_fail: bool = False,
     cfg: Optional[SparkConfig] = None,
     provider: Optional[Any] = None,
     console: Optional[Console] = None,
@@ -1950,6 +1983,7 @@ async def run_verify_all(
     con = console or create_console()
     config = cfg or load_config()
     ensure_spark_home()
+    repeat_n = max(1, int(repeat))
 
     if list_only:
         render_verify_list(con)
@@ -1957,6 +1991,8 @@ async def run_verify_all(
 
     targets = resolve_verify_targets(only)
     render_verify_plan(targets, con)
+    if repeat_n > 1:
+        con.print(f"[{CYAN}]Repeat mode:[/] {repeat_n} full pass(es){' (stop-on-fail enabled)' if stop_on_fail else ''}.")
 
     if not _prompt_exact_yes(console=con, input_fn=input_fn):
         con.print(f"[{YELLOW}]Cancelled: did not receive exact 'YES'.[/]")
@@ -1979,26 +2015,49 @@ async def run_verify_all(
     cleanup_items: list[str] = []
     try:
         total = len(targets)
-        for idx, spec in enumerate(targets, 1):
-            con.print(f"[{CYAN}][{idx}/{total}] Running {spec.id} ({spec.title})...[/]")
-            res = await _run_one_with_retries(
-                spec,
-                ctx,
-                timeout_s=timeout_s,
-                max_attempts=max_attempts,
-            )
-            results.append(res)
-            cleanup_items.extend(res.cleanup_items)
-            col = OUTCOME_COLORS.get(res.status, DIM_GRAY)
-            con.print(
-                f"  -> [{col}]{res.status}[/{col}] ({res.elapsed_s:.1f}s) {res.reason}"
-            )
-            if spec.num >= 9 and ctx.get("shared_profile_session") is not None:
+        stopped_early = False
+        for run_idx in range(1, repeat_n + 1):
+            if repeat_n > 1:
+                con.print(f"\n[bold {YELLOW}]=== Verify Pass {run_idx}/{repeat_n} ===[/bold {YELLOW}]")
+            # Clear per-run created-item state between independent passes
+            ctx.pop("_verify_form_edit_url", None)
+            ctx.pop("_verify_doc_state", None)
+
+            for idx, spec in enumerate(targets, 1):
+                con.print(f"[{CYAN}][{idx}/{total}] Running {spec.id} ({spec.title})...[/]")
+                res = await _run_one_with_retries(
+                    spec,
+                    ctx,
+                    timeout_s=timeout_s,
+                    max_attempts=max_attempts,
+                )
+                results.append(res)
+                cleanup_items.extend(res.cleanup_items)
+                col = OUTCOME_COLORS.get(res.status, DIM_GRAY)
+                con.print(
+                    f"  -> [{col}]{res.status}[/{col}] ({res.elapsed_s:.1f}s) {res.reason}"
+                )
+                if spec.num >= 9 and ctx.get("shared_profile_session") is not None:
+                    try:
+                        await ctx["shared_profile_session"].close()
+                    except Exception:
+                        pass
+                    ctx["shared_profile_session"] = None
+                if stop_on_fail and res.status == "FAIL":
+                    con.print(f"[{RED}]Stopping early (--stop-on-fail) after {spec.id} FAIL.[/]")
+                    stopped_early = True
+                    break
+
+            # Close shared profile browser cleanly at the end of each pass
+            shared_end = ctx.get("shared_profile_session")
+            if shared_end is not None:
                 try:
-                    await ctx["shared_profile_session"].close()
+                    await shared_end.close()
                 except Exception:
                     pass
                 ctx["shared_profile_session"] = None
+            if stopped_early:
+                break
     finally:
         shared_sess = ctx.get("shared_profile_session")
         if shared_sess is not None:
@@ -2017,11 +2076,33 @@ async def run_verify_all(
     for r in results:
         counts[r.status] = counts.get(r.status, 0) + 1
 
+    stability: dict[str, dict[str, Any]] = {}
+    if repeat_n > 1:
+        for spec in targets:
+            rows = [r for r in results if r.id == spec.id]
+            if not rows:
+                continue
+            avg_t = sum(r.elapsed_s for r in rows) / max(1, len(rows))
+            stability[spec.id] = {
+                "num": spec.num,
+                "title": spec.title,
+                "runs": len(rows),
+                "pass_count": sum(1 for r in rows if r.status == "PASS"),
+                "fail_count": sum(1 for r in rows if r.status == "FAIL"),
+                "skip_count": sum(1 for r in rows if r.status == "SKIPPED"),
+                "needs_human_count": sum(1 for r in rows if r.status == "NEEDS_HUMAN"),
+                "manual_count": sum(1 for r in rows if r.status == "MANUAL"),
+                "avg_elapsed_s": round(avg_t, 2),
+                "statuses": [r.status for r in rows],
+            }
+
     report = VerifyAllReport(
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         results=results,
         cleanup_items=cleanup_items,
         counts=counts,
+        repeat_count=repeat_n,
+        stability=stability,
     )
     render_verify_summary(report, con)
     return report

@@ -1062,12 +1062,26 @@ class InteractiveSession:
                     render_verify_list(console=self.console)
                     return True
                 only_list: list[str] = []
+                repeat_n = 1
+                stop_fail = False
                 i = 0
                 while i < len(args):
                     tok = args[i]
                     if tok == "--only" and i + 1 < len(args):
                         only_list.append(args[i + 1])
                         i += 2
+                        continue
+                    if tok == "--repeat" and i + 1 < len(args):
+                        try:
+                            repeat_n = max(1, int(args[i + 1]))
+                        except ValueError:
+                            self.console.print("[bold red]✘ --repeat must be an integer >= 1[/bold red]")
+                            return True
+                        i += 2
+                        continue
+                    if tok == "--stop-on-fail":
+                        stop_fail = True
+                        i += 1
                         continue
                     if not tok.startswith("-"):
                         only_list.append(tok)
@@ -1076,6 +1090,8 @@ class InteractiveSession:
                     _run_async(
                         run_verify_all(
                             only=only_list or None,
+                            repeat=repeat_n,
+                            stop_on_fail=stop_fail,
                             console=self.console,
                         )
                     )
