@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import os
 from pathlib import Path
 import re
 from typing import Any, Callable, Optional
@@ -26,6 +27,7 @@ from spark_cli.docs.letters.generator import (
 from spark_cli.docs.letters.templates import get_letter_template
 from spark_cli.providers.base import BaseProvider
 from spark_cli.recipes.base import Recipe, RecipeInput, RecipeResult
+from spark_cli.recipes.diagnose import record_locator_attempt
 from spark_cli.recipes.forms.builder import copy_to_clipboard, dismiss_overlays
 from spark_cli.recipes.progress import load_progress
 from spark_cli.recipes.locators import force_english_url
@@ -215,20 +217,124 @@ async def _focus_docs_editor(page: Any) -> bool:
     return False
 
 
-async def _find_title_input(page: Any) -> Any:
-    """Find Google Docs Rename / Document title field via ARIA locators."""
-    candidates = [
-        page.get_by_role("textbox", name=re.compile(r"rename|title|document name", re.I)).first,
-        page.locator('input[aria-label*="Rename" i]').first,
-        page.locator('input[aria-label*="title" i]').first,
+async def _find_title_input(
+    page: Any,
+    state: Optional[dict[str, Any]] = None,
+) -> Any:
+    """Find Google Docs Rename / Document title field via ARIA locators or toolbar label."""
+    editable_candidates = [
+        ('role=textbox name=/rename|document title|untitled document|document name/i', "aria_role", lambda: page.get_by_role("textbox", name=re.compile(r"rename|document title|untitled document|document name", re.I)).first),
+        ('input[aria-label*="Rename" i]', "aria_label", lambda: page.locator('input[aria-label*="Rename" i]').first),
+        ('input[aria-label*="Document title" i]', "aria_label", lambda: page.locator('input[aria-label*="Document title" i]').first),
+        ('input[aria-label*="title" i]', "aria_label", lambda: page.locator('input[aria-label*="title" i]').first),
+        ('[contenteditable="true"][aria-label*="Rename" i]', "aria_label", lambda: page.locator('[contenteditable="true"][aria-label*="Rename" i]').first),
     ]
-    for loc in candidates:
+    for desc, strat, make_loc in editable_candidates:
+        record_locator_attempt(state, desc, strat)
         try:
+            loc = make_loc()
             if await loc.count() > 0 and await loc.is_visible():
                 return loc
         except Exception:
             continue
+
+    click_candidates = [
+        ('role=button name=/rename|document title|untitled document/i', "aria_role_button", lambda: page.get_by_role("button", name=re.compile(r"rename|document title|untitled document", re.I)).first),
+        ('[aria-label*="Rename" i]', "aria_label_any", lambda: page.locator('[aria-label*="Rename" i]').first),
+        ('[aria-label*="Document title" i]', "aria_label_any", lambda: page.locator('[aria-label*="Document title" i]').first),
+        ('text="Untitled document" (topbar)', "visible_text", lambda: page.get_by_text(re.compile(r"^\s*Untitled document\s*$", re.I)).first),
+    ]
+    for desc, strat, make_loc in click_candidates:
+        record_locator_attempt(state, desc, strat)
+        try:
+            loc = make_loc()
+            if await loc.count() > 0 and await loc.is_visible():
+                if strat == "visible_text":
+                    box_rect = await loc.bounding_box()
+                    if box_rect and box_rect.get("y", 999) > 160:
+                        continue
+                return loc
+        except Exception:
+            continue
     return None
+
+
+async def _try_file_rename(
+    page: Any,
+    doc_title: str,
+    state: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Fallback: rename the document via File > Rename menu item."""
+    record_locator_attempt(state, 'role=menuitem name="File" -> role=menuitem name="Rename"', "menu_file_rename")
+    try:
+        await dismiss_overlays(page)
+        file_btn = page.get_by_role("menuitem", name=re.compile(r"^File$", re.I)).first
+        if await file_btn.count() == 0 or not await file_btn.is_visible():
+            file_btn = page.get_by_role("button", name=re.compile(r"^File$", re.I)).first
+        if await file_btn.count() == 0 or not await file_btn.is_visible():
+            return False
+        await file_btn.click(timeout=3000)
+        await asyncio.sleep(0.2)
+
+        rename_item = page.get_by_role("menuitem", name=re.compile(r"^Rename", re.I)).first
+        if await rename_item.count() == 0 or not await rename_item.is_visible():
+            rename_item = page.get_by_text(re.compile(r"^\s*Rename\s*$", re.I)).first
+        if await rename_item.count() == 0 or not await rename_item.is_visible():
+            await page.keyboard.press("Escape")
+            return False
+        await rename_item.click(timeout=3000)
+        await asyncio.sleep(0.25)
+
+        title_loc = await _find_title_input(page, state=state)
+        if title_loc is not None:
+            try:
+                is_input = bool(
+                    await title_loc.evaluate(
+                        "el => el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable"
+                    )
+                )
+            except Exception:
+                is_input = False
+            if is_input:
+                await title_loc.click(timeout=3000)
+                await title_loc.fill(doc_title, timeout=3000)
+                await title_loc.press("Enter", timeout=3000)
+            else:
+                await title_loc.click(timeout=3000)
+                await asyncio.sleep(0.15)
+                await page.keyboard.press("Control+a")
+                await page.keyboard.type(doc_title, delay=10)
+                await page.keyboard.press("Enter")
+        else:
+            active_ok = False
+            try:
+                active_ok = bool(
+                    await page.evaluate(
+                        "() => { const a = document.activeElement; return Boolean(a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)); }"
+                    )
+                )
+            except Exception:
+                active_ok = False
+            if not active_ok:
+                return False
+            await page.keyboard.press("Control+a")
+            await page.keyboard.type(doc_title, delay=10)
+            await page.keyboard.press("Enter")
+
+        ok_btn = page.get_by_role("button", name=re.compile(r"^\s*(OK|Rename|Save)\s*$", re.I)).first
+        try:
+            if await ok_btn.count() > 0 and await ok_btn.is_visible():
+                await ok_btn.click(timeout=2000)
+        except Exception:
+            pass
+        await asyncio.sleep(0.2)
+        return True
+    except Exception:
+        try:
+            await page.keyboard.press("Escape")
+        except Exception:
+            pass
+        return False
 
 
 def is_forbidden_share_action(action_label: str) -> bool:
@@ -358,10 +464,10 @@ async def execute_google_docs_build(
         return await detect_blocker(page) is None
 
     async def _step_wait_editor(sess: BrowserSession, state: dict[str, Any]) -> str:
-        for _ in range(20):
+        for _ in range(25):
             page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
             await dismiss_overlays(page)
-            title_loc = await _find_title_input(page)
+            title_loc = await _find_title_input(page, state=state)
             focused_ok = await _focus_docs_editor(page)
             if title_loc is not None or focused_ok:
                 _record_doc(page.url, state)
@@ -369,30 +475,95 @@ async def execute_google_docs_build(
             await asyncio.sleep(0.35)
         raise RuntimeError("Google Docs editor surface or title box did not appear.")
 
+    async def _read_title_text(loc: Any) -> str:
+        if loc is None:
+            return ""
+        try:
+            return str(await loc.input_value(timeout=1500)).strip()
+        except Exception:
+            pass
+        try:
+            return str(await loc.inner_text(timeout=1500)).strip()
+        except Exception:
+            return ""
+
     async def _step_set_title(sess: BrowserSession, state: dict[str, Any]) -> str:
         page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
         await dismiss_overlays(page)
-        title_loc = await _find_title_input(page)
-        if title_loc is None:
-            raise RuntimeError("Could not locate Document title ('Rename') input via ARIA label.")
-        await title_loc.click(timeout=3000)
-        await title_loc.fill(doc_title, timeout=3000)
-        await title_loc.press("Enter", timeout=3000)
-        await asyncio.sleep(0.2)
+        title_loc = await _find_title_input(page, state=state)
+        if title_loc is not None:
+            await dismiss_overlays(page, target_locator=title_loc)
+            try:
+                is_input = bool(
+                    await title_loc.evaluate(
+                        "el => el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable"
+                    )
+                )
+            except Exception:
+                is_input = False
+            try:
+                await title_loc.click(timeout=3000)
+                if is_input:
+                    await title_loc.fill(doc_title, timeout=3000)
+                    await title_loc.press("Enter", timeout=3000)
+                else:
+                    await asyncio.sleep(0.2)
+                    revealed = await _find_title_input(page, state=state)
+                    rev_is_input = False
+                    if revealed is not None:
+                        try:
+                            rev_is_input = bool(
+                                await revealed.evaluate(
+                                    "el => el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable"
+                                )
+                            )
+                        except Exception:
+                            rev_is_input = False
+                    if revealed is not None and rev_is_input:
+                        await revealed.fill(doc_title, timeout=3000)
+                        await revealed.press("Enter", timeout=3000)
+                    else:
+                        active_editable = await page.evaluate(
+                            "() => { const a = document.activeElement; return Boolean(a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)); }"
+                        )
+                        if active_editable:
+                            await page.keyboard.press("Control+a")
+                            await page.keyboard.type(doc_title, delay=10)
+                            await page.keyboard.press("Enter")
+                await asyncio.sleep(0.2)
+                after_loc = await _find_title_input(page, state=state)
+                after_val = await _read_title_text(after_loc)
+                if doc_title[:10].lower() in after_val.lower() or after_val.strip() == doc_title:
+                    state["title"] = doc_title
+                    state["title_deferred"] = False
+                    _record_doc(page.url, state)
+                    return f"Set title '{doc_title}'."
+            except Exception:
+                pass
+
+        if await _try_file_rename(page, doc_title, state=state):
+            state["title"] = doc_title
+            state["title_via_menu"] = True
+            state["title_deferred"] = False
+            _record_doc(page.url, state)
+            return f"Set title via File > Rename: '{doc_title}'."
+
         state["title"] = doc_title
+        state["title_deferred"] = True
+        state["title_warning"] = (
+            "Title field could not be edited before body; deferred to File > Rename after autosave."
+        )
+        ui.print(f"[{YELLOW}]⚠ {state['title_warning']}[/]")
         _record_doc(page.url, state)
-        return f"Set title '{doc_title}'."
+        return "Skipped titling for now (deferred to end)."
 
     async def _check_title(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
-        page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
-        title_loc = await _find_title_input(page)
-        if title_loc is None:
-            return False
-        try:
-            val = await title_loc.input_value(timeout=2000)
-            return doc_title[:12] in val or val.strip() == doc_title
-        except Exception:
+        if state.get("title_deferred") or state.get("title_via_menu"):
             return True
+        page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+        title_loc = await _find_title_input(page, state=state)
+        val = await _read_title_text(title_loc)
+        return bool(val) and (doc_title[:10].lower() in val.lower() or val.strip() == doc_title)
 
     async def _step_type_content(sess: BrowserSession, state: dict[str, Any]) -> str:
         page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
@@ -488,6 +659,19 @@ async def execute_google_docs_build(
         want_docx = fmt in ("docx", "both")
         want_pdf = fmt in ("pdf", "both")
         recovery_url = str(state.get("doc_url") or resume_doc_url or target_url)
+
+        if state.get("title_deferred"):
+            cur_p = await sess.current_page(fallback_url=recovery_url)
+            if await _try_file_rename(cur_p, doc_title, state=state):
+                state["title_deferred"] = False
+                state["title"] = doc_title
+                state["title_warning"] = ""
+            else:
+                state["title_warning"] = (
+                    f"Google Docs title could not be set via Rename or File > Rename; "
+                    f"local exports saved as '{doc_title}'."
+                )
+                ui.print(f"[{YELLOW}]⚠ {state['title_warning']}[/]")
 
         async def _attempt_menu_download(item_regex: str, ext: str) -> Path:
             page = await sess.current_page(fallback_url=recovery_url)
@@ -693,9 +877,11 @@ async def execute_google_docs_build(
                 name="Set document title",
                 action_fn=_step_set_title,
                 check_fn=_check_title,
-                max_retries=2,
+                max_retries=1,
                 fallback_goal=f"Set the document title input ('Rename') to '{doc_title}'",
                 risk_hint=docs_risk,
+                allow_fallback=False,
+                optional=True,
             ),
             Step(
                 name="Type document content",
@@ -707,8 +893,9 @@ async def execute_google_docs_build(
             Step(
                 name="Apply minimal formatting",
                 action_fn=_step_format,
-                max_retries=2,
+                max_retries=1,
                 fallback_goal="Ensure left alignment and bold formatting on the Subject/Heading line",
+                optional=True,
             ),
             Step(
                 name="Wait for autosave",
@@ -741,6 +928,7 @@ async def execute_google_docs_build(
         did = extract_doc_id_from_url(resume_doc_url)
         if did:
             state["doc_id"] = did
+    preapproved_kinds = {"create_edit"} if (ctx.get("caution_preapproved") or yes) else None
     all_ok, progress, final_state, step_results = await execute_recipe_steps(
         recipe_name,
         steps,
@@ -753,6 +941,9 @@ async def execute_google_docs_build(
         logger=logger,
         state=state,
         yolo=yolo,
+        resume_progress=ctx.get("resume_progress"),
+        preapproved_caution_kinds=preapproved_kinds,
+        allow_recovery_menu=bool(ctx.get("allow_recovery_menu", True)),
     )
 
     failed_shot: Optional[str] = None
@@ -803,6 +994,8 @@ async def execute_google_docs_build(
     ]
     if failed_shot:
         summary_lines.append(f"[bold {RED}]Debug Screenshot:[/] {failed_shot}")
+    if final_state.get("title_warning"):
+        summary_lines.append(f"[bold {YELLOW}]Title Note:[/] {final_state['title_warning']}")
     if not success and should_suggest_local_fallback():
         summary_lines.append(
             f"[{YELLOW}]Suggestion: Google Docs failed repeatedly — re-run with --local to build A4 .docx and PDF locally.[/]"
@@ -919,6 +1112,7 @@ class GoogleDocLetterRecipe(Recipe):
                 tone=str(inputs.get("tone") or "formal"),  # type: ignore[arg-type]
                 language=str(inputs.get("language") or "English"),
                 ask_missing=not bool(inputs.get("_non_interactive")),
+                persist_profile=not bool(inputs.get("_non_interactive")),
             )
             ok, approved_spec = await approve_letter_spec(
                 gen.spec,
@@ -931,7 +1125,19 @@ class GoogleDocLetterRecipe(Recipe):
             letter_spec = approved_spec
 
         template = get_letter_template(letter_spec.letter_type)
-        doc_title = f"{template.label} - {letter_spec.date}"
+        explicit_title = str(inputs.get("doc_title") or inputs.get("title") or "").strip()
+        event_date = ""
+        for dk in ("start_date", "last_working_day", "event_date", "incident_date", "deadline"):
+            dv = str(letter_spec.fields.get(dk) or "").strip()
+            if dv and not dv.startswith("[MISSING:"):
+                event_date = dv
+                end_dv = str(letter_spec.fields.get("end_date") or "").strip() if dk == "start_date" else ""
+                if end_dv and end_dv != dv and not end_dv.startswith("[MISSING:"):
+                    event_date = f"{dv} to {end_dv}"
+                break
+        doc_title = explicit_title or f"{template.label} - {event_date or letter_spec.date}"
+        if os.environ.get("SPARK_LIVE_TEST") == "1" and not doc_title.lower().startswith("spark test"):
+            doc_title = f"Spark Test - {doc_title}"
         target_url = force_english_url(str(inputs.get("url") or "https://docs.new"))
         fmt = str(inputs.get("format") or "both").strip().lower()
         if fmt not in ("docx", "pdf", "both"):
@@ -948,6 +1154,7 @@ class GoogleDocLetterRecipe(Recipe):
             "copy": bool(inputs.get("copy")),
             "open_folder": bool(inputs.get("open_folder")),
             "yes": bool(inputs.get("yes")),
+            "_caution_preapproved": True,
         }
 
     async def execute(
@@ -1001,6 +1208,9 @@ class GoogleDocLetterRecipe(Recipe):
                 outputs=out,
             )
 
+        exec_ctx = dict(context or {})
+        if spec.get("_caution_preapproved"):
+            exec_ctx.setdefault("caution_preapproved", True)
         return await execute_google_docs_build(
             recipe_name=self.name,
             doc_title=doc_title,
@@ -1016,5 +1226,5 @@ class GoogleDocLetterRecipe(Recipe):
             ui=ui,
             provider=provider,
             config=config,
-            context=context,
+            context=exec_ctx,
         )

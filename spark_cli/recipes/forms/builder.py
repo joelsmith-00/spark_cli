@@ -201,8 +201,11 @@ _OVERLAY_CONTAINER_SELECTORS = (
     '[aria-modal="true"]',
     '[aria-label*="Gemini" i]',
     '[aria-label*="Help me create" i]',
+    '[aria-label*="Help me write" i]',
     '[aria-label*="Getting started" i]',
+    '[aria-label*="Get started" i]',
     '[aria-label*="Try the new" i]',
+    '[aria-label*="Template gallery" i]',
 )
 
 
@@ -307,6 +310,8 @@ async def dismiss_overlays(
             gemini_or_callout = page.locator(
                 '[role="combobox"][aria-label*="Enter a prompt here" i], '
                 '[aria-label*="Help me create" i], '
+                '[aria-label*="Help me write" i], '
+                '[aria-label*="Get started" i], '
                 'button:has-text("Got it"), button:has-text("No thanks"), '
                 '[role="button"]:has-text("Got it"), [role="button"]:has-text("No thanks")'
             ).first

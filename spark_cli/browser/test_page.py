@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import threading
 from typing import Any, Optional
 
@@ -2119,6 +2120,69 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
                 <script>document.getElementById('auto-dl').click();</script>
                 </body></html>"""
             )
+        elif self.path.startswith("/docs/document/d/mock-overlay-doc/edit"):
+            base_html = _render_mock_docs_editor_html(self.server)  # type: ignore[arg-type]
+            # Remove inline title input, inject Gemini-like blocking overlay + File > Rename menu item
+            mod = base_html.replace(
+                '<input id="doc-title" type="text" aria-label="Rename" value="',
+                '<span id="doc-title-static" data-hidden="',
+            )
+            mod = re.sub(
+                r'<span id="doc-title-static"[^>]*/>',
+                '<span id="doc-title-static">Untitled document</span>',
+                mod,
+            )
+            rename_menu_html = (
+                '<button type="button" role="menuitem" id="menu-rename" class="menu-item" '
+                'onclick="openMockRename()">Rename</button>\n'
+            )
+            mod = mod.replace(
+                '<button type="button" role="menuitem" id="menu-download"',
+                rename_menu_html + '<button type="button" role="menuitem" id="menu-download"',
+                1,
+            )
+            overlay_html = """
+<div id="rename-dialog" role="dialog" aria-label="Rename document" hidden
+     style="position:fixed;top:90px;left:120px;background:#fff;border:1px solid #888;padding:12px;z-index:50;">
+  <input id="rename-input" type="text" aria-label="Document title" value="Untitled document" />
+  <button type="button" onclick="applyMockRename()">OK</button>
+</div>
+<div id="gemini-docs-overlay" role="dialog" aria-label="Help me write" aria-modal="true"
+     style="position:fixed;inset:0;background:rgba(0,0,0,0.25);z-index:99;display:flex;align-items:center;justify-content:center;">
+  <div style="background:#fff;padding:18px;border-radius:8px;">
+    <p>Help me write with Gemini</p>
+    <button type="button" aria-label="Got it" onclick="document.getElementById('gemini-docs-overlay').remove()">Got it</button>
+  </div>
+</div>
+<script>
+function openMockRename() {
+  const dlg = document.getElementById('rename-dialog');
+  dlg.hidden = false;
+  document.getElementById('file-menu').hidden = true;
+  document.getElementById('rename-input').focus();
+}
+function applyMockRename() {
+  const v = document.getElementById('rename-input').value;
+  docState.title = v;
+  document.getElementById('doc-title-static').textContent = v;
+  document.getElementById('rename-dialog').hidden = true;
+  fetch('/docs/api/state', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(docState)});
+}
+const ri = document.getElementById('rename-input');
+if (ri) {
+  ri.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); applyMockRename(); } });
+}
+</script>
+"""
+            mod = mod.replace("titleInput.value", "(document.getElementById('doc-title-static')?.textContent || docState.title || '')")
+            mod = mod.replace("titleInput.addEventListener", "if (titleInput) titleInput.addEventListener")
+            self._send_html(mod.replace("</body>", overlay_html + "</body>", 1))
+        elif self.path.startswith("/docs/document/d/mock-notitle-doc/edit"):
+            base_html = _render_mock_docs_editor_html(self.server)  # type: ignore[arg-type]
+            mod = re.sub(r'<input id="doc-title"[^>]*/>', '<span id="no-title-pill">Doc</span>', base_html)
+            mod = mod.replace("titleInput.value", "(docState.title || 'Untitled')")
+            mod = mod.replace("titleInput.addEventListener", "if (titleInput) titleInput.addEventListener")
+            self._send_html(mod)
         elif self.path.startswith("/docs/document/d/mock-doc-123/edit"):
             self._send_html(_render_mock_docs_editor_html(self.server))  # type: ignore[arg-type]
         elif self.path.startswith("/docs/download/docx"):

@@ -72,11 +72,12 @@ SLASH_COMMANDS: dict[str, str] = {
     "/act": "Execute a JSON action on a URL once",
     "/playground": "Launch interactive no-LLM action playground",
     "/runs": "List recent agent runs or show details (show <id>)",
+    "/diagnose": "Inspect failure step, locators, elements & overlays (/diagnose [run_id])",
     "/bg": "Queue a background task (/bg <task> | --recipe ... --arg k=v)",
     "/jobs": "List or watch background jobs (/jobs [--watch | clear])",
     "/job": "Show details and step log for one job (/job <id>)",
     "/pause": "Pause a background job (/pause <id>)",
-    "/resume": "Resume a paused background job (/resume <id>)",
+    "/resume": "Resume a paused job or failed recipe run (/resume <id>)",
     "/cancel": "Cancel a background job (/cancel <id>)",
     "/recipes": "List built-in and user recipes",
     "/form": "Create a Google Form from a topic (/form <topic> --questions N)",
@@ -1223,11 +1224,33 @@ class InteractiveSession:
                     self.console.print(f"[bold red]✘ Could not pause '{jid}'.[/bold red]")
                 return True
 
+            if cmd == "/diagnose":
+                from spark_cli.recipes.diagnose import load_diagnostic, render_diagnose_panel
+
+                rid = args[0].strip() if args else None
+                try:
+                    _rd, rep = load_diagnostic(rid)
+                    render_diagnose_panel(rep, console=self.console)
+                except FileNotFoundError as exc:
+                    self.console.print(f"[bold red]✘ Diagnose failed:[/bold red] {exc}")
+                return True
+
             if cmd == "/resume":
                 if not args:
-                    self.console.print("[yellow]Usage:[/yellow] /resume <id>")
+                    self.console.print("[yellow]Usage:[/yellow] /resume <run_or_job_id>")
                     return True
                 jid = args[0].strip()
+                from spark_cli.config import get_spark_home
+
+                if (get_spark_home() / "runs" / jid / "progress.json").exists():
+                    from spark_cli.recipes.diagnose import resume_recipe_run
+
+                    res = _run_async(resume_recipe_run(jid, console=self.console))
+                    if getattr(res, "success", False):
+                        self.console.print(f"[green]✔ {res.message}[/green]")
+                    else:
+                        self.console.print(f"[bold red]✘ {getattr(res, 'message', 'Resume failed.')}[/bold red]")
+                    return True
                 runner = self._ensure_bg_runner()
                 if runner.resume(jid):
                     self.console.print(f"[green]▶ Resumed job {jid}.[/green]")

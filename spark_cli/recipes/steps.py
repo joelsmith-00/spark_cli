@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
+import sys
 import time
 from typing import Any, Awaitable, Callable, Literal, Optional, Sequence
 
@@ -62,6 +64,7 @@ class Step:
     expect_snapshot_change: bool = False
     risk_hint: Optional[Risk] = None
     allow_fallback: bool = True
+    optional: bool = False
 
 
 async def run_step(
@@ -195,17 +198,26 @@ async def execute_recipe_steps(
     logger: Optional[RunLogger] = None,
     state: Optional[dict[str, Any]] = None,
     yolo: bool = False,
+    resume_progress: Optional[RecipeProgress] = None,
+    skip_step_indices: Optional[set[int]] = None,
+    preapproved_caution_kinds: Optional[set[str]] = None,
+    recovery_input_fn: Optional[Callable[[str], str]] = None,
+    allow_recovery_menu: bool = True,
 ) -> tuple[bool, RecipeProgress, dict[str, Any], list[StepResult]]:
-    """Run ordered recipe Steps with safety checks, progress.json persistence, audit, and dashboard."""
+    """Run ordered recipe Steps with safety checks, diagnostics, recovery menu, and progress."""
+    from spark_cli.recipes.diagnose import capture_recipe_diagnostic
+
     cfg = config or load_config()
     out_console = ui or create_console()
     domain_policy = load_domain_policy()
     effective_mode = resolve_effective_mode(cfg, domain_policy, yolo=yolo)
-    remembered_caution_kinds: set[str] = set()
+    remembered_caution_kinds: set[str] = set(preapproved_caution_kinds or ())
     shared_state: dict[str, Any] = dict(state or {})
+    if resume_progress is not None:
+        for k, v in (resume_progress.outputs or {}).items():
+            shared_state.setdefault(k, v)
 
     run_id = logger.run_id if logger is not None else f"recipe_{int(time.time())}"
-    run_dir = logger.run_dir if logger is not None else (cfg.screenshots_dir and None)
     if logger is not None:
         run_dir = logger.run_dir
     else:
@@ -213,29 +225,95 @@ async def execute_recipe_steps(
         run_dir = get_spark_home() / "runs" / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
 
+    completed_set: set[int] = set(skip_step_indices or ())
+    if resume_progress is not None:
+        completed_set |= set(resume_progress.completed_steps)
+
     plan = Plan(subgoals=[s.name for s in steps], start_url=inputs.get("url"))
+    for c_idx in sorted(completed_set):
+        if 0 <= c_idx < len(steps):
+            plan.mark_done(c_idx + 1)
     if logger is not None:
         logger.set_plan(plan)
     if dashboard is not None:
         dashboard.set_plan(plan)
+
+    step_items: list[RecipeStepProgress] = []
+    for idx, s in enumerate(steps):
+        prior = (
+            resume_progress.steps[idx]
+            if (resume_progress is not None and idx < len(resume_progress.steps))
+            else None
+        )
+        if idx in completed_set:
+            st_val = prior.status if prior and prior.status in ("done", "skipped") else "done"
+            step_items.append(
+                RecipeStepProgress(
+                    step_index=idx,
+                    name=s.name,
+                    status=st_val,
+                    attempts=prior.attempts if prior else 0,
+                    used_fallback=prior.used_fallback if prior else False,
+                    message=prior.message if prior else "Completed in prior run.",
+                    duration_s=prior.duration_s if prior else 0.0,
+                )
+            )
+        else:
+            step_items.append(RecipeStepProgress(step_index=idx, name=s.name))
 
     progress = RecipeProgress(
         run_id=run_id,
         recipe_name=recipe_name,
         inputs=inputs,
         step_names=[s.name for s in steps],
-        steps=[
-            RecipeStepProgress(step_index=idx, name=s.name)
-            for idx, s in enumerate(steps)
-        ],
+        completed_steps=sorted(completed_set),
+        current_step=next((i for i in range(len(steps)) if i not in completed_set), len(steps)),
+        steps=step_items,
+        outputs=dict(resume_progress.outputs if resume_progress is not None else {}),
     )
     save_progress(run_dir, progress)
+
+    def _can_prompt_recovery() -> bool:
+        if not allow_recovery_menu:
+            return False
+        if recovery_input_fn is not None:
+            return True
+        if os.environ.get("SPARK_NON_INTERACTIVE") == "1":
+            return False
+        try:
+            return bool(sys.stdin.isatty())
+        except Exception:
+            return False
+
+    async def _record_failure_diagnostic(idx: int, step_obj: Step, err_msg: str) -> None:
+        diag = await capture_recipe_diagnostic(
+            run_id=run_id,
+            run_dir=run_dir,
+            recipe_name=recipe_name,
+            failing_step=step_obj.name,
+            failing_step_index=idx,
+            error_message=err_msg,
+            session=session,
+            state=shared_state,
+            optional_step=step_obj.optional,
+        )
+        shared_state["failed_step"] = step_obj.name
+        if diag.locators_tried:
+            shared_state["failed_locator"] = diag.locators_tried[-1].get("locator", "")
+        if diag.screenshot_path:
+            shared_state["failed_screenshot"] = diag.screenshot_path
+        _sync_progress_outputs(progress, shared_state)
+        save_progress(run_dir, progress)
 
     results: list[StepResult] = []
     all_ok = True
 
     for idx, step in enumerate(steps):
         step_num = idx + 1
+        if idx in completed_set:
+            if dashboard is not None:
+                dashboard.finish_step(step_num, step.name, "ok", 0.0)
+            continue
         if is_stop_requested():
             progress.status = "stopped"
             save_progress(run_dir, progress)
@@ -288,6 +366,8 @@ async def execute_recipe_steps(
                 )
                 if dashboard is not None:
                     dashboard.finish_step(step_num, step.name, "blocked", 0.0)
+                await _record_failure_diagnostic(idx, step, decision.reason)
+                out_console.print(f"[{YELLOW}]Run: spark diagnose {run_id}[/]")
                 break
             if decision.decision == "ask":
                 if dashboard is not None:
@@ -321,6 +401,8 @@ async def execute_recipe_steps(
                     )
                     if dashboard is not None:
                         dashboard.finish_step(step_num, step.name, "refused", 0.0)
+                    await _record_failure_diagnostic(idx, step, f"User refused step ({choice}).")
+                    out_console.print(f"[{YELLOW}]Run: spark diagnose {run_id}[/]")
                     break
                 if choice in ("a", "y") and step.risk_hint.level == RiskLevel.CAUTION:
                     remembered_caution_kinds.add(step.risk_hint.kind)
@@ -333,72 +415,167 @@ async def execute_recipe_steps(
                     url=cur_url,
                 )
 
-        res = await run_step(
-            step,
-            session,
-            shared_state,
-            provider=provider,
-            config=cfg,
-            ui=out_console,
-            yolo=yolo,
-        )
-        results.append(res)
+        step_done_or_skipped = False
+        while True:
+            shared_state["_locators_tried"] = []
+            res = await run_step(
+                step,
+                session,
+                shared_state,
+                provider=provider,
+                config=cfg,
+                ui=out_console,
+                yolo=yolo,
+            )
+            results.append(res)
 
-        try:
-            snap_after = await take_snapshot(session.page, include_screenshot=bool(logger))
-        except Exception:
-            snap_after = Snapshot(url=cur_url)
+            try:
+                snap_after = await take_snapshot(session.page, include_screenshot=bool(logger))
+            except Exception:
+                snap_after = Snapshot(url=cur_url)
 
-        if logger is not None:
-            logger.log_step(
-                step_num,
-                snap_after,
-                f"RECIPE {recipe_name} STEP {step_num}: {step.name}",
+            if logger is not None:
+                logger.log_step(
+                    step_num,
+                    snap_after,
+                    f"RECIPE {recipe_name} STEP {step_num}: {step.name}",
+                    res.message,
+                    None,
+                    ActionResult(
+                        ok=res.ok,
+                        message=res.message,
+                        new_url=snap_after.url,
+                        changed=res.ok,
+                    ),
+                    res.duration_s,
+                    screenshot_jpeg=snap_after.screenshot_jpeg,
+                )
+
+            log_audit_event(
+                run_id,
+                f"recipe:{recipe_name}:{step.name}",
+                step.risk_hint.level.value if step.risk_hint else RiskLevel.SAFE.value,
+                "auto",
                 res.message,
-                None,
-                ActionResult(
-                    ok=res.ok,
-                    message=res.message,
-                    new_url=snap_after.url,
-                    changed=res.ok,
-                ),
-                res.duration_s,
-                screenshot_jpeg=snap_after.screenshot_jpeg,
+                url=snap_after.url or cur_url,
             )
 
-        log_audit_event(
-            run_id,
-            f"recipe:{recipe_name}:{step.name}",
-            step.risk_hint.level.value if step.risk_hint else RiskLevel.SAFE.value,
-            "auto" if step.risk_hint is None else "auto",
-            res.message,
-            url=snap_after.url or cur_url,
-        )
+            progress.steps[idx].attempts = res.attempts
+            progress.steps[idx].used_fallback = res.used_fallback
+            progress.steps[idx].message = res.message
+            progress.steps[idx].duration_s = res.duration_s
+            _sync_progress_outputs(progress, shared_state)
 
-        progress.steps[idx].attempts = res.attempts
-        progress.steps[idx].used_fallback = res.used_fallback
-        progress.steps[idx].message = res.message
-        progress.steps[idx].duration_s = res.duration_s
-        _sync_progress_outputs(progress, shared_state)
+            if res.ok:
+                progress.steps[idx].status = "done"
+                if idx not in progress.completed_steps:
+                    progress.completed_steps.append(idx)
+                plan.mark_done(step_num)
+                if dashboard is not None:
+                    dashboard.set_plan(plan)
+                    dashboard.finish_step(step_num, step.name, "ok", res.duration_s)
+                else:
+                    out_console.print(f"[{CYAN}][{step_num}/{len(steps)}][/] {step.name} [{GREEN}]✔[/]")
+                save_progress(run_dir, progress)
+                step_done_or_skipped = True
+                break
 
-        if res.ok:
-            progress.steps[idx].status = "done"
-            progress.completed_steps.append(idx)
-            plan.mark_done(step_num)
+            await _record_failure_diagnostic(idx, step, res.message)
+            if not _can_prompt_recovery():
+                progress.steps[idx].status = "failed"
+                progress.status = "failed"
+                save_progress(run_dir, progress)
+                if dashboard is not None:
+                    dashboard.finish_step(step_num, step.name, "fail", res.duration_s)
+                else:
+                    out_console.print(f"[{CYAN}][{step_num}/{len(steps)}][/] {step.name} [{RED}]✘[/] {res.message}")
+                out_console.print(f"[{YELLOW}]Run: spark diagnose {run_id}[/]")
+                break
+
             if dashboard is not None:
-                dashboard.set_plan(plan)
-                dashboard.finish_step(step_num, step.name, "ok", res.duration_s)
-            else:
-                out_console.print(f"[{CYAN}][{step_num}/{len(steps)}][/] {step.name} [{GREEN}]✔[/]")
-            save_progress(run_dir, progress)
-        else:
+                dashboard.pause()
+            prompt_call = recovery_input_fn or input
+            out_console.print(f"\n[bold {RED}]✘ Step {step_num}/{len(steps)} failed:[/] {step.name} — {res.message}")
+            out_console.print(f"[{YELLOW}]Run: spark diagnose {run_id}[/]")
+            menu_opts = (
+                "[r] retry step  [s] skip step  [c] continue manually in browser then resume  [a] abort"
+                if step.optional
+                else "[r] retry step  [c] continue manually in browser then resume  [a] abort"
+            )
+            action_taken = "abort"
+            while True:
+                try:
+                    choice = prompt_call(f"{menu_opts}: ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    choice = "a"
+                if choice in ("r", "retry"):
+                    action_taken = "retry"
+                    break
+                if choice in ("s", "skip"):
+                    if not step.optional:
+                        out_console.print(f"[{YELLOW}]'{step.name}' is required and cannot be skipped.[/]")
+                        continue
+                    action_taken = "skip"
+                    break
+                if choice in ("c", "continue"):
+                    try:
+                        manual_ack = prompt_call(
+                            f"Complete '{step.name}' manually in the browser, then press Enter to resume (or 'a' to abort): "
+                        ).strip().lower()
+                    except (EOFError, KeyboardInterrupt):
+                        manual_ack = "a"
+                    if manual_ack in ("a", "abort"):
+                        action_taken = "abort"
+                    else:
+                        action_taken = "continue"
+                    break
+                if choice in ("a", "abort", ""):
+                    action_taken = "abort"
+                    break
+                out_console.print(f"[{YELLOW}]Please choose r, {'s, ' if step.optional else ''}c, or a.[/]")
+
+            if dashboard is not None and action_taken != "abort":
+                dashboard.resume()
+
+            if action_taken == "retry":
+                out_console.print(f"[{CYAN}]Retrying '{step.name}'...[/]")
+                continue
+            if action_taken == "skip":
+                progress.steps[idx].status = "skipped"
+                progress.steps[idx].message = f"Skipped by user after failure: {res.message}"
+                if idx not in progress.completed_steps:
+                    progress.completed_steps.append(idx)
+                shared_state.setdefault("skipped_steps", []).append(step.name)
+                plan.mark_done(step_num)
+                if dashboard is not None:
+                    dashboard.set_plan(plan)
+                    dashboard.finish_step(step_num, step.name, "ok", res.duration_s)
+                else:
+                    out_console.print(f"[{CYAN}][{step_num}/{len(steps)}][/] {step.name} [{YELLOW}]skipped[/]")
+                save_progress(run_dir, progress)
+                step_done_or_skipped = True
+                break
+            if action_taken == "continue":
+                progress.steps[idx].status = "done"
+                progress.steps[idx].message = "Completed manually in browser and resumed."
+                if idx not in progress.completed_steps:
+                    progress.completed_steps.append(idx)
+                plan.mark_done(step_num)
+                if dashboard is not None:
+                    dashboard.set_plan(plan)
+                    dashboard.finish_step(step_num, step.name, "ok", res.duration_s)
+                save_progress(run_dir, progress)
+                step_done_or_skipped = True
+                break
+
             progress.steps[idx].status = "failed"
             progress.status = "failed"
             save_progress(run_dir, progress)
             if dashboard is not None:
                 dashboard.finish_step(step_num, step.name, "fail", res.duration_s)
-            else:
-                out_console.print(f"[{CYAN}][{step_num}/{len(steps)}][/] {step.name} [{RED}]✘[/] {res.message}")
+            break
+
+        if not step_done_or_skipped:
             all_ok = False
             break
 

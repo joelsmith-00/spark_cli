@@ -123,6 +123,7 @@ async def run_recipe(
     profile: Optional[str] = None,
     out_dir: Optional[str] = None,
     no_dashboard: bool = False,
+    extra_context: Optional[dict[str, Any]] = None,
 ) -> RecipeResult:
     """Generate spec/content and run a Recipe with Dashboard, Safety, Progress, and Audit Logs."""
     t0 = time.monotonic()
@@ -210,17 +211,20 @@ async def run_recipe(
         if owns_session and not skip_browser_launch:
             await active_session.start()
 
+        exec_ctx: dict[str, Any] = {
+            "dashboard": dashboard,
+            "logger": logger,
+            "yolo": yolo,
+        }
+        if extra_context:
+            exec_ctx.update(extra_context)
         result = await recipe.execute(
             spec,
             active_session,
             out_console,
             provider=active_provider,
             config=cfg,
-            context={
-                "dashboard": dashboard,
-                "logger": logger,
-                "yolo": yolo,
-            },
+            context=exec_ctx,
         )
         if result.success:
             verified = await recipe.verify(result, active_session)

@@ -20,7 +20,7 @@ from rich.panel import Panel
 from spark_cli.agent.actions import _parse_dict_tolerantly
 from spark_cli.config import ensure_spark_home, get_outputs_dir
 from spark_cli.docs.letters.templates import LetterTemplate, get_letter_template
-from spark_cli.docs.profile import UserProfile, load_user_profile
+from spark_cli.docs.profile import UserProfile, load_user_profile, save_user_profile
 from spark_cli.providers.base import BaseProvider
 from spark_cli.ui.theme import CYAN, GREEN, PURPLE, RED, YELLOW, create_console
 
@@ -197,6 +197,179 @@ def _resolve_month_day(day: int, month: int, year: Optional[int], ref: date) -> 
         return None
 
 
+def _has_ambiguous_date_cue(low: str) -> bool:
+    """Return True if ``low`` contains vague or non-committal date wording."""
+    for pat in _AMBIGUOUS_DATE_CUES:
+        if pat == r"\bor\b":
+            # Treat "Monday or Tuesday" / "12 or 13 December" as ambiguous, not "fever or cold"
+            if re.search(
+                r"\b(?:\d{1,2}|monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat|sunday|sun|today|tomorrow|week|month)\s+or\s+"
+                r"(?:\d{1,2}|monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat|sunday|sun|today|tomorrow|week|month)\b",
+                low,
+            ):
+                return True
+            continue
+        if re.search(pat, low):
+            return True
+    return False
+
+
+def _resolve_ordinal_day(day: int, ref: date) -> Optional[date]:
+    """Resolve an explicit ordinal day without month name ('12th') on or after ``ref``."""
+    if day < 1 or day > 31:
+        return None
+    year, month = ref.year, ref.month
+    for offset in range(4):
+        m = ((month - 1 + offset) % 12) + 1
+        y = year + ((month - 1 + offset) // 12)
+        try:
+            cand = date(y, m, day)
+        except ValueError:
+            continue
+        if cand >= ref:
+            return cand
+    return None
+
+
+def normalize_recipient_title(request: str, extracted_title: str) -> str:
+    """Resolve canonical recipient role from prompt/abbreviations; never default to Manager."""
+    req = (request or "").strip()
+    ext = (extracted_title or "").strip()
+
+    abbr_map = {
+        "md": "Managing Director",
+        "m.d": "Managing Director",
+        "m.d.": "Managing Director",
+        "hod": "Head of the Department",
+        "h.o.d": "Head of the Department",
+        "h.o.d.": "Head of the Department",
+        "hr": "Human Resources Manager",
+        "ceo": "Chief Executive Officer",
+    }
+
+    role_patterns: list[tuple[str, str]] = [
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*m\.?d\.?\b|\bmanaging\s+director\b", "Managing Director"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*h\.?o\.?d\.?\b|\bhead\s+of\s+(?:the\s+)?department\b", "Head of the Department"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*hr\s+manager\b", "HR Manager"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*hr\b", "Human Resources Manager"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*vice\s+principal\b", "Vice Principal"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*principal\b", "Principal"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*dean\b", "Dean"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*class\s+teacher\b", "Class Teacher"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*teacher\b", "Teacher"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*professor\b", "Professor"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*c\.?e\.?o\.?\b|\bchief\s+executive\s+officer\b", "Chief Executive Officer"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*engineering\s+manager\b", "Engineering Manager"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*reporting\s+manager\b", "Reporting Manager"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*director\b", "Director"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*manager\b", "Manager"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*supervisor\b", "Supervisor"),
+        (r"\b(?:to\s+)?(?:my|the|our)?\s*team\s+lead\b", "Team Lead"),
+    ]
+
+    for pat, canonical in role_patterns:
+        if re.search(pat, req, flags=re.IGNORECASE):
+            return canonical
+
+    ext_low = ext.lower()
+    if ext_low in abbr_map:
+        return abbr_map[ext_low]
+
+    if ext_low == "manager" and not re.search(r"\bmanager\b", req, flags=re.IGNORECASE):
+        # Prevent LLM from silently defaulting arbitrary recipients to "Manager"
+        ext = ""
+
+    if not ext:
+        m_rec = re.search(
+            r"\bto\s+(?:my|the)\s+([a-zA-Z][a-zA-Z .]{1,35}?)(?=\s+(?:for|on|about|regarding|because|due|that|since|to)\b|[.,]|$)",
+            req,
+            flags=re.IGNORECASE,
+        )
+        if m_rec:
+            cand = m_rec.group(1).strip()
+            if cand.lower() in abbr_map:
+                return abbr_map[cand.lower()]
+            if cand.lower() not in ("take", "request", "apply", "write", "attend"):
+                return cand if cand.isupper() else cand.title()
+        return ""
+
+    return ext
+
+
+def _strip_greeting_and_signoff(
+    paragraphs: list[str],
+    *,
+    sender_name: str,
+    closing: str,
+) -> list[str]:
+    """Remove duplicate greetings, closings, or sender signatures accidentally generated in body."""
+    greet_re = re.compile(
+        r"^(?:dear|respected)\s+[^,\n.!?;:]{1,60}[,:]?\s*"
+        r"|^to\s+whom\s+it\s+may\s+concern[,:]?\s*"
+        r"|(?:^(?:hello|hi)\b[^,\n.!?]{0,40}[,:]?\s*)",
+        re.IGNORECASE,
+    )
+    closing_head = re.escape(closing.strip().rstrip(",").lower()) if closing else "yours sincerely"
+    signoff_line_re = re.compile(
+        rf"^(?:{closing_head}|yours\s+(?:sincerely|faithfully|truly|obediently)"
+        r"|sincerely|warm\s+regards|best\s+regards|kind\s+regards|regards"
+        r"|thanking\s+you|respectfully(?:\s+yours)?)\b[,:\s]*$",
+        re.IGNORECASE,
+    )
+    inline_signoff_re = re.compile(
+        r"(?:\n+|\s{2,})(?:yours\s+(?:sincerely|faithfully|truly|obediently)|sincerely|warm\s+regards|best\s+regards|kind\s+regards)\b[,:\s].*$",
+        re.IGNORECASE | re.DOTALL,
+    )
+    sender_clean = (sender_name or "").strip().lower()
+
+    cleaned: list[str] = []
+    for idx, raw_p in enumerate(paragraphs):
+        lines = [ln.strip() for ln in str(raw_p).splitlines() if ln.strip()]
+        kept_lines: list[str] = []
+        stop_after = False
+        for li, ln in enumerate(lines):
+            if idx == 0 and li == 0:
+                ln = greet_re.sub("", ln).strip()
+                if not ln:
+                    continue
+            elif greet_re.match(ln) and len(ln) < 70 and (ln.endswith(",") or ln.endswith(":")):
+                continue
+            if signoff_line_re.match(ln):
+                stop_after = True
+                break
+            if sender_clean and not sender_clean.startswith("[missing:") and ln.lower() == sender_clean:
+                continue
+            ln = inline_signoff_re.sub("", ln).strip()
+            if ln:
+                kept_lines.append(ln)
+        if kept_lines:
+            joined = " ".join(kept_lines).strip()
+            if sender_clean and not sender_clean.startswith("[missing:") and joined.lower() == sender_clean:
+                continue
+            cleaned.append(joined)
+        if stop_after:
+            break
+    return cleaned
+
+
+def _format_event_date_span(fields: dict[str, str]) -> tuple[str, str, str]:
+    """Return ``(primary_date, end_date, span_label)`` from validated letter fields."""
+    primary = ""
+    end_d = ""
+    for dk in ("start_date", "last_working_day", "event_date", "incident_date", "deadline"):
+        val = str(fields.get(dk) or "").strip()
+        if val and not val.startswith("[MISSING:"):
+            primary = val
+            if dk == "start_date":
+                ev = str(fields.get("end_date") or "").strip()
+                if ev and ev != val and not ev.startswith("[MISSING:"):
+                    end_d = ev
+            break
+    if primary and end_d:
+        return primary, end_d, f"{primary} to {end_d}"
+    return primary, "", primary
+
+
 def parse_natural_dates(
     raw_text: str,
     *,
@@ -227,29 +400,56 @@ def parse_natural_dates(
                 return [], True
         return parsed_iso, False
 
-    if re.fullmatch(r"(?:today)", low):
+    # Numeric slash/hyphen dates: "12/12", "12/12/2026", "12-12-2026"
+    num_matches = list(re.finditer(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", low))
+    if num_matches:
+        parsed_num: list[str] = []
+        for nm in num_matches:
+            p1, p2 = int(nm.group(1)), int(nm.group(2))
+            y_raw = nm.group(3)
+            yr: Optional[int] = None
+            if y_raw:
+                yr = int(y_raw) + 2000 if len(y_raw) == 2 else int(y_raw)
+            if 1 <= p2 <= 12 and 1 <= p1 <= 31:
+                dt = _resolve_month_day(p1, p2, yr, ref)
+            elif 1 <= p1 <= 12 and 1 <= p2 <= 31:
+                dt = _resolve_month_day(p2, p1, yr, ref)
+            else:
+                return [], True
+            if dt is None:
+                return [], True
+            fmt = dt.strftime("%d %B %Y")
+            if fmt not in parsed_num:
+                parsed_num.append(fmt)
+        return parsed_num, False
+
+    if re.search(r"\btoday\b", low):
         return [ref.strftime("%d %B %Y")], False
-    if re.fullmatch(r"(?:tomorrow)", low):
+    if re.search(r"\btomorrow\b", low):
         return [(ref + timedelta(days=1)).strftime("%d %B %Y")], False
 
-    # Relative weekday: "next Monday", "this Friday"
-    wd_match = re.search(
-        r"\b(this|next)?\s*(monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat|sunday|sun)\b",
-        low,
-    )
-    if wd_match:
-        mod = (wd_match.group(1) or "").strip()
-        target_wd = _WEEKDAYS[wd_match.group(2)]
-        days_ahead = (target_wd - ref.weekday()) % 7
-        if mod == "next":
-            days_ahead = days_ahead + 7 if days_ahead == 0 else (days_ahead + 7 if days_ahead < 3 else days_ahead)
-        elif days_ahead == 0 and mod != "this":
-            days_ahead = 7
-        return [(ref + timedelta(days=days_ahead)).strftime("%d %B %Y")], False
+    # Two or more explicit "<day> <month>" tokens (handles "from 12 December to 14 December")
+    single_pat = r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-zA-Z]+)(?:\s+(\d{4}))?\b"
+    single_hits = [m for m in re.finditer(single_pat, low) if m.group(2).lower() in _MONTHS]
+    if len(single_hits) >= 2:
+        parsed_multi_toks: list[str] = []
+        for sm in single_hits:
+            dt = _resolve_month_day(
+                int(sm.group(1)),
+                _MONTHS[sm.group(2).lower()],
+                int(sm.group(3)) if sm.group(3) else None,
+                ref,
+            )
+            if dt is None:
+                return [], True
+            fmt = dt.strftime("%d %B %Y")
+            if fmt not in parsed_multi_toks:
+                parsed_multi_toks.append(fmt)
+        return parsed_multi_toks, False
 
-    # Multi-day or single-day with month name: "12 and 13 December", "12-14 Dec 2026", "12 December"
+    # Multi-day with shared month name: "12 and 13 December", "from 12 to 14 Dec 2026"
     m_multi = re.search(
-        r"\b(\d{1,2})\s*(?:and|&|to|-)\s*(\d{1,2})\s+([a-zA-Z]+)(?:\s+(\d{4}))?\b",
+        r"\b(?:from\s+)?(\d{1,2})(?:st|nd|rd|th)?\s*(?:and|&|to|-)\s*(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-zA-Z]+)(?:,?\s*(\d{4}))?\b",
         low,
     )
     if m_multi:
@@ -263,22 +463,21 @@ def parse_natural_dates(
                 return [dt1.strftime("%d %B %Y"), dt2.strftime("%d %B %Y")], False
         return [], True
 
-    m_single = re.search(
-        r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-zA-Z]+)(?:\s+(\d{4}))?\b",
-        low,
-    )
-    if m_single:
-        d1 = int(m_single.group(1))
-        mon = _MONTHS.get(m_single.group(2).lower())
-        yr = int(m_single.group(3)) if m_single.group(3) else None
-        if mon is not None:
-            dt1 = _resolve_month_day(d1, mon, yr, ref)
-            if dt1:
-                return [dt1.strftime("%d %B %Y")], False
+    if len(single_hits) == 1:
+        sm = single_hits[0]
+        dt1 = _resolve_month_day(
+            int(sm.group(1)),
+            _MONTHS[sm.group(2).lower()],
+            int(sm.group(3)) if sm.group(3) else None,
+            ref,
+        )
+        if dt1:
+            return [dt1.strftime("%d %B %Y")], False
         return [], True
 
+    # Month first: "December 12", "Dec 12 and 14, 2026"
     m_mon_first = re.search(
-        r"\b([a-zA-Z]+)\s+(\d{1,2})(?:\s*(?:and|&|to|-)\s*(\d{1,2}))?(?:,?\s*(\d{4}))?\b",
+        r"\b([a-zA-Z]+)\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*(?:and|&|to|-)\s*(\d{1,2})(?:st|nd|rd|th)?)?(?:,?\s*(\d{4}))?\b",
         low,
     )
     if m_mon_first and m_mon_first.group(1).lower() in _MONTHS:
@@ -296,7 +495,34 @@ def parse_natural_dates(
             return [dt1.strftime("%d %B %Y"), dt2.strftime("%d %B %Y")], False
         return [dt1.strftime("%d %B %Y")], False
 
-    # Bare slash/ambiguous numbers like "12/13" without context or vague phrase
+    # Relative weekday: "next Monday", "this Friday"
+    wd_match = re.search(
+        r"\b(this|next)?\s*(monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat|sunday|sun)\b",
+        low,
+    )
+    if wd_match:
+        mod = (wd_match.group(1) or "").strip()
+        target_wd = _WEEKDAYS[wd_match.group(2)]
+        days_ahead = (target_wd - ref.weekday()) % 7
+        if mod == "next":
+            days_ahead = days_ahead + 7 if days_ahead == 0 else (days_ahead + 7 if days_ahead < 3 else days_ahead)
+        elif days_ahead == 0 and mod != "this":
+            days_ahead = 7
+        return [(ref + timedelta(days=days_ahead)).strftime("%d %B %Y")], False
+
+    # Bare ordinal day without month name: "12th", "on the 12th"
+    ord_hits = re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)\b", low)
+    if ord_hits:
+        parsed_ord: list[str] = []
+        for ds in ord_hits:
+            dt_ord = _resolve_ordinal_day(int(ds), ref)
+            if dt_ord is None:
+                return [], True
+            fmt = dt_ord.strftime("%d %B %Y")
+            if fmt not in parsed_ord:
+                parsed_ord.append(fmt)
+        return parsed_ord, False
+
     return [], True
 
 
@@ -372,6 +598,13 @@ async def _generate_subject_and_paragraphs(
 ) -> tuple[str, list[str]]:
     min_w, max_w = LENGTH_WORD_TARGETS.get(length, (150, 250))
     safe_facts = {k: v for k, v in fields.items() if v}
+    primary_dt, end_dt, span_dt = _format_event_date_span(safe_facts)
+    date_rule = (
+        f" CRITICAL: The event/leave/effective date MUST be written as '{span_dt}' "
+        "in both subject and paragraphs (do NOT substitute today's date)."
+        if span_dt
+        else ""
+    )
     has_missing_marker = any(
         isinstance(v, str) and v.startswith("[MISSING:") for v in safe_facts.values()
     )
@@ -387,8 +620,9 @@ async def _generate_subject_and_paragraphs(
             "content": (
                 "Return ONLY JSON with `subject` and `paragraphs` (array of strings). "
                 "Write ONLY body paragraphs and subject line. Do NOT include date, To address, "
-                "salutation, closing, or signature inside `paragraphs`. Do NOT invent any personal "
-                "names, dates, IDs, venues, or reasons beyond the facts provided."
+                "salutation ('Dear ...'), closing ('Yours sincerely'), or sender signature inside `paragraphs`. "
+                "Do NOT invent any personal names, dates, IDs, venues, or reasons beyond the facts provided."
+                + date_rule
                 + missing_rule
             ),
         },
@@ -459,11 +693,55 @@ def assemble_letter_spec(
     recipient_title = fields.get("recipient_title") or "[MISSING: recipient_title]"
     recipient_org = fields.get("recipient_org", "")
 
-    salutation_target = recipient_name or recipient_title or "Sir/Madam"
-    if salutation_target.startswith("[MISSING:"):
-        salutation = "Dear Sir/Madam,"
+    if recipient_name and not recipient_name.startswith("[MISSING:"):
+        salutation = f"Dear {recipient_name},"
     else:
-        salutation = f"Dear {salutation_target},"
+        salutation = "Dear Sir/Madam,"
+
+    # Strip any duplicate salutation, closing, or sender name from generated body paragraphs
+    clean_paras = _strip_greeting_and_signoff(
+        list(paragraphs),
+        sender_name=sender_name,
+        closing=template.default_closing,
+    )
+    if not clean_paras:
+        clean_paras = list(paragraphs)
+
+    # Ensure explicit leave/event date(s) appear in subject and body (never replaced by today's header date)
+    primary_dt, end_dt, span_dt = _format_event_date_span(fields)
+    clean_subject = (subject or template.label).strip()
+    if span_dt:
+        short_primary = " ".join(primary_dt.split()[:2])  # e.g. "12 December"
+        header_short = " ".join(header_date.split()[:2])
+        if header_date != primary_dt:
+            clean_subject = clean_subject.replace(header_date, span_dt)
+            if header_short and header_short != short_primary:
+                clean_subject = re.sub(rf"\b{re.escape(header_short)}(?:\s+\d{{4}})?\b", span_dt, clean_subject)
+            clean_paras = [
+                re.sub(
+                    rf"\b{re.escape(header_short)}(?:\s+\d{{4}})?\b",
+                    span_dt,
+                    p.replace(header_date, span_dt),
+                )
+                if header_short
+                else p.replace(header_date, span_dt)
+                for p in clean_paras
+            ]
+        if short_primary.lower() not in clean_subject.lower() and primary_dt.lower() not in clean_subject.lower():
+            clean_subject = f"{clean_subject} ({span_dt})"
+        if end_dt:
+            short_end = " ".join(end_dt.split()[:2])
+            if short_end.lower() not in clean_subject.lower():
+                clean_subject = f"{clean_subject} to {end_dt}"
+
+        joined_paras = " ".join(clean_paras).lower()
+        missing_primary = short_primary.lower() not in joined_paras
+        missing_end = bool(end_dt and " ".join(end_dt.split()[:2]).lower() not in joined_paras)
+        if missing_primary or missing_end:
+            clean_paras[0] = f"{clean_paras[0].rstrip()} (Date(s): {span_dt}.)"
+
+    subject = clean_subject
+    paragraphs = clean_paras
 
     sig_lines = [sender_name]
     if sender_desig:
@@ -539,6 +817,7 @@ async def generate_letter_spec(
     input_fn: Optional[Callable[[str], str]] = None,
     console: Optional[Console] = None,
     today: Optional[date] = None,
+    persist_profile: Optional[bool] = None,
 ) -> LetterGenerationResult:
     """Extract facts, ask ONLY missing fields, parse dates, and generate body JSON."""
     ref_date = today or date.today()
@@ -578,36 +857,36 @@ async def generate_letter_spec(
         "recommendation": ("deadline", None),
     }
     primary_date_key, end_date_key = date_field_map.get(template.letter_type, ("start_date", None))
-    raw_date_str = fields.get("raw_dates") or fields.get(primary_date_key) or ""
-    if raw_date_str:
-        parsed_dates, ambiguous = parse_natural_dates(raw_date_str, today=ref_date)
-        if ambiguous or not parsed_dates:
-            fields.pop("raw_dates", None)
-            fields.pop(primary_date_key, None)
-            if end_date_key:
-                fields.pop(end_date_key, None)
-        else:
-            fields[primary_date_key] = parsed_dates[0]
-            if len(parsed_dates) > 1 and end_date_key:
-                fields[end_date_key] = parsed_dates[-1]
-    elif primary_date_key in template.required_fields:
-        # Deterministic fallback: 3B models occasionally omit raw_dates present verbatim in request
-        req_dates, req_amb = parse_natural_dates(request, today=ref_date)
-        if not req_amb and req_dates:
-            fields[primary_date_key] = req_dates[0]
-            if len(req_dates) > 1 and end_date_key:
-                fields[end_date_key] = req_dates[-1]
+    # Prioritize explicit unambiguous dates found verbatim in the user's request
+    req_dates, req_amb = parse_natural_dates(request, today=ref_date)
+    if req_amb:
+        fields.pop("raw_dates", None)
+        fields.pop(primary_date_key, None)
+        if end_date_key:
+            fields.pop(end_date_key, None)
+    elif req_dates:
+        fields[primary_date_key] = req_dates[0]
+        if len(req_dates) > 1 and end_date_key:
+            fields[end_date_key] = req_dates[-1]
+    else:
+        raw_date_str = fields.get("raw_dates") or fields.get(primary_date_key) or ""
+        if raw_date_str:
+            parsed_dates, ambiguous = parse_natural_dates(raw_date_str, today=ref_date)
+            if ambiguous or not parsed_dates:
+                fields.pop("raw_dates", None)
+                fields.pop(primary_date_key, None)
+                if end_date_key:
+                    fields.pop(end_date_key, None)
+            else:
+                fields[primary_date_key] = parsed_dates[0]
+                if len(parsed_dates) > 1 and end_date_key:
+                    fields[end_date_key] = parsed_dates[-1]
 
-    if not fields.get("recipient_title"):
-        m_rec = re.search(
-            r"\bto\s+(?:my|the)?\s*([a-zA-Z][a-zA-Z .]{1,35}?)(?=\s+(?:for|on|about|regarding|because|due|that|since|to)\b|[.,]|$)",
-            request,
-            flags=re.IGNORECASE,
-        )
-        if m_rec:
-            cand_rec = m_rec.group(1).strip()
-            if cand_rec.lower() not in ("take", "request", "apply", "write", "attend"):
-                fields["recipient_title"] = cand_rec if cand_rec.isupper() else cand_rec.title()
+    norm_title = normalize_recipient_title(request, str(fields.get("recipient_title") or ""))
+    if norm_title:
+        fields["recipient_title"] = norm_title
+    else:
+        fields.pop("recipient_title", None)
 
     if template.letter_type == "leave" and not fields.get("reason"):
         m_why = re.search(
@@ -655,7 +934,23 @@ async def generate_letter_spec(
                         break
                     out_console.print(f"[{YELLOW}]  Date seems ambiguous; please give an exact date (e.g. 12 December 2026).[/]")
                     continue
-                fields[field_key] = ans
+                if field_key == "recipient_title":
+                    fields[field_key] = normalize_recipient_title("", ans) or ans
+                else:
+                    fields[field_key] = ans
+                if field_key == "sender_name":
+                    should_persist = (
+                        persist_profile if persist_profile is not None else (input_fn is None)
+                    )
+                    if should_persist:
+                        profile = UserProfile(
+                            full_name=ans,
+                            designation=profile.designation,
+                            organization=profile.organization,
+                            phone=profile.phone,
+                            city=profile.city,
+                        )
+                        save_user_profile(profile)
                 break
     elif missing:
         for field_key in missing:

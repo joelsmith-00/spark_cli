@@ -379,3 +379,148 @@ def test_approval_edit_rewrite_yes_guard_and_letter_draft_cli(
     assert "Saved letter draft" in res.output
     saved_jsons = list((tmp_path / "outputs" / "letters").glob("*/letter_spec.json"))
     assert len(saved_jsons) >= 2
+
+
+def test_letter_dates_recipients_salutation_strip_and_profile_casing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers Stage 14A letter regressions: dates, MD/HOD recipients, no Manager default, salutation, strip, casing."""
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path))
+    ref = date(2026, 12, 11)  # Today in prompt example
+
+    # 1. All required natural/numeric date variants
+    assert parse_natural_dates("12 December", today=ref) == (["12 December 2026"], False)
+    assert parse_natural_dates("12 Dec", today=ref) == (["12 December 2026"], False)
+    assert parse_natural_dates("12th", today=ref) == (["12 December 2026"], False)
+    assert parse_natural_dates("tomorrow", today=ref) == (["12 December 2026"], False)
+    assert parse_natural_dates("next Monday", today=ref) == (["14 December 2026"], False)
+    assert parse_natural_dates("12 and 13 December", today=ref) == (
+        ["12 December 2026", "13 December 2026"],
+        False,
+    )
+    assert parse_natural_dates("from 12 to 14 December", today=ref) == (
+        ["12 December 2026", "14 December 2026"],
+        False,
+    )
+    assert parse_natural_dates("from 12 December to 14 December", today=ref) == (
+        ["12 December 2026", "14 December 2026"],
+        False,
+    )
+    assert parse_natural_dates("on 12/12", today=ref) == (["12 December 2026"], False)
+
+    # 2. Exact profile casing preserved (Mixed Case never forced to UPPERCASE; ask once & persist)
+    save_user_profile(
+        UserProfile(
+            full_name="Test Person",
+            designation="Analyst",
+            organization="Example Company",
+        )
+    )
+
+    # Simulate LLM wrongly outputting "Manager" + today's date (11 Dec) + duplicate salutation & closing in body
+    provider = FakeLetterProvider(
+        responses=[
+            json.dumps(
+                {
+                    "letter_type": "leave",
+                    "recipient_title": "Manager",
+                    "raw_dates": None,
+                    "reason": "fever",
+                }
+            ),
+            json.dumps(
+                {
+                    "subject": "Leave Application - 11 December 2026",
+                    "paragraphs": [
+                        "Dear Manager,\nI request leave on 11 December 2026 because of fever.",
+                        "I will resume duties promptly.\n\nYours sincerely,\nTest Person",
+                    ],
+                }
+            ),
+        ]
+    )
+    gen = asyncio.run(
+        generate_letter_spec(
+            "write a leave letter to my MD for 12 December because of fever",
+            provider=provider,
+            ask_missing=False,
+            console=Console(file=StringIO(), no_color=True),
+            today=ref,
+        )
+    )
+    assert gen.had_missing_fields is False
+    assert gen.spec.date == "11 December 2026"  # header date = today
+    assert gen.spec.fields["start_date"] == "12 December 2026"  # leave date preserved!
+    assert gen.spec.recipient_title == "Managing Director"
+    assert gen.spec.salutation == "Dear Sir/Madam,"
+    assert "12 December 2026" in gen.spec.subject
+    assert "11 December 2026" not in gen.spec.subject
+    body_joined = "\n".join(gen.spec.paragraphs)
+    assert "12 December 2026" in body_joined
+    assert "Dear Manager" not in body_joined
+    assert "Dear Sir/Madam" not in body_joined
+    assert "Yours sincerely" not in body_joined
+    rendered = render_letter_text(gen.spec)
+    assert "Test Person" in rendered
+    assert "TEST PERSON" not in rendered
+    assert rendered.count("Dear Sir/Madam,") == 1
+    assert rendered.count("Yours sincerely,") == 1
+
+    # 3. Ask once and store sender_name + HOD recipient resolution
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / "fresh_home"))
+    prov_hod = FakeLetterProvider(
+        responses=[
+            json.dumps(
+                {
+                    "letter_type": "leave",
+                    "recipient_title": "Manager",  # wrong LLM guess overridden by prompt "my HOD"
+                    "reason": "family function",
+                    "raw_dates": "15 and 16 December",
+                }
+            ),
+            json.dumps(
+                {
+                    "subject": "Leave Request",
+                    "paragraphs": ["Requesting leave for a family function."],
+                }
+            ),
+        ]
+    )
+    ans = iter(["Sample MixedCase"])
+    gen_hod = asyncio.run(
+        generate_letter_spec(
+            "leave letter to my HOD for 15 and 16 December, family function",
+            provider=prov_hod,
+            ask_missing=True,
+            input_fn=lambda _: next(ans),
+            persist_profile=True,
+            console=Console(file=StringIO(), no_color=True),
+            today=ref,
+        )
+    )
+    assert gen_hod.spec.recipient_title == "Head of the Department"
+    assert gen_hod.spec.salutation == "Dear Sir/Madam,"
+    assert gen_hod.spec.sender_name == "Sample MixedCase"
+    assert load_user_profile().full_name == "Sample MixedCase"
+    assert "15 December 2026" in gen_hod.spec.subject
+    assert "16 December 2026" in gen_hod.spec.subject
+    assert "15 December 2026" in "\n".join(gen_hod.spec.paragraphs)
+
+    # 4. Bare "write a leave letter" with no recipient does NOT default to "Manager"
+    prov_norec = FakeLetterProvider(
+        responses=[
+            json.dumps({"letter_type": "leave", "recipient_title": "Manager", "raw_dates": "12 December"}),
+            json.dumps({"subject": "Leave", "paragraphs": ["Leave on 12 December 2026."]}),
+        ]
+    )
+    gen_norec = asyncio.run(
+        generate_letter_spec(
+            "write a leave letter for 12 December because of fever",
+            provider=prov_norec,
+            ask_missing=False,
+            console=Console(file=StringIO(), no_color=True),
+            today=ref,
+        )
+    )
+    assert "recipient_title" in gen_norec.missing_fields
+    assert gen_norec.spec.recipient_title == "[MISSING: recipient_title]"

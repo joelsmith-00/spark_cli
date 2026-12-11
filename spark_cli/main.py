@@ -7601,5 +7601,63 @@ def cleanup_list_cmd(
     render_cleanup_list(items, show_links=links, console=console)
 
 
+@app.command(name="diagnose")
+def diagnose_cmd(
+    run_id: Optional[str] = typer.Argument(
+        None,
+        help="Run ID to inspect (defaults to the latest failed run).",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Print diagnostic artifact as JSON."),
+) -> None:
+    """Inspect failing step, tried locators, visible elements, overlays, and screenshot."""
+    from spark_cli.recipes.diagnose import load_diagnostic, render_diagnose_panel
+
+    try:
+        _run_dir, report = load_diagnostic(run_id)
+    except FileNotFoundError as exc:
+        console.print(f"[bold red]✘ Diagnose failed:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    if json_out:
+        typer.echo(report.model_dump_json(indent=2))
+        return
+    print_banner()
+    render_diagnose_panel(report, console=console)
+
+
+@app.command(name="resume")
+def resume_cmd(
+    run_id: str = typer.Argument(..., help="Failed or stopped run ID to resume from its failed step."),
+    headless: Optional[bool] = typer.Option(None, "--headless/--show", help="Run headless or visible browser."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompts where permitted."),
+    yolo: bool = typer.Option(False, "--yolo", help="Auto-approve non-blocked actions."),
+    request: Optional[str] = typer.Option(
+        None, "--request", help="Letter/task request override when content was not stored in run logs."
+    ),
+) -> None:
+    """Resume a failed or stopped recipe run at its failed step without redoing completed steps."""
+    from spark_cli.recipes.diagnose import resume_recipe_run
+
+    print_banner()
+    try:
+        res = _run_async(
+            resume_recipe_run(
+                run_id,
+                headless=headless,
+                yes=yes,
+                yolo=yolo,
+                request_override=request,
+                console=console,
+            )
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[bold red]✘ Resume failed:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+    if not getattr(res, "success", False):
+        console.print(f"[bold red]✘ Resume did not finish:[/bold red] {getattr(res, 'message', '')}")
+        raise typer.Exit(code=1)
+    console.print(f"[bold green]✔ {getattr(res, 'message', 'Resumed successfully.')}[/bold green]")
+
+
 if __name__ == "__main__":
     app()
