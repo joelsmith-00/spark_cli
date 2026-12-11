@@ -359,9 +359,16 @@ class BackgroundJobRunner:
         recipe: Optional[str] = None,
         inputs: Optional[dict[str, Any]] = None,
         url: Optional[str] = None,
+        allow_exclusive: bool = True,
     ) -> Job:
         mgr = self.manager
-        job = mgr.submit(task, recipe=recipe, inputs=inputs, url=url)
+        job = mgr.submit(
+            task,
+            recipe=recipe,
+            inputs=inputs,
+            url=url,
+            allow_exclusive=allow_exclusive,
+        )
         assert self._loop is not None
         asyncio.run_coroutine_threadsafe(mgr.dispatch_ready(), self._loop)
         return job

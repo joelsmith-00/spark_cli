@@ -81,6 +81,33 @@ FEATURE_ALIASES: dict[str, str] = {
 }
 
 DEFAULT_STATUS_TIMEOUT_S: float = 60.0
+LIVE_VERIFY_TTL_DAYS: int = 14
+
+
+def parse_recent_verified_date(
+    iso_ts: Optional[str],
+    *,
+    max_days: int = LIVE_VERIFY_TTL_DAYS,
+    now: Optional[datetime] = None,
+) -> Optional[str]:
+    """Return ``YYYY-MM-DD`` if ``iso_ts`` is a valid timestamp within ``max_days`` days, else None."""
+    raw = (iso_ts or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ref = now or datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    delta_s = (ref - dt).total_seconds()
+    # Allow up to 1 day future tolerance across timezones; enforce <= max_days old
+    if delta_s < -86400 or delta_s > (max_days * 86400):
+        return None
+    return dt.strftime("%Y-%m-%d")
 
 
 class FeatureStatus(BaseModel):
@@ -181,7 +208,7 @@ def save_cached_status_report(report: StatusReport, *, update_live: bool = False
         from spark_cli.safety.secrets import redact_secrets
 
         for feat in report.features:
-            if feat.source == "live" and feat.id in LIVE_PROBE_URLS:
+            if feat.source == "live" and feat.id != "gmail-send":
                 live_map[feat.id] = {
                     "state": feat.state,
                     "summary": redact_secrets(feat.summary),
@@ -401,10 +428,26 @@ def _apply_cached_live(
     c_state = entry.get("state")
     if c_state not in ("ok", "unverified", "failing", "not_set_up"):
         return offline_state, offline_summary, offline_hint, None, "offline"
-    ts = entry.get("last_live_checked")
+    ts = str(entry.get("last_live_checked") or "").strip() or None
+    if c_state == "ok" and parse_recent_verified_date(ts) is None:
+        return offline_state, offline_summary, offline_hint, None, "offline"
     summary = str(entry.get("summary") or offline_summary)
     hint = str(entry.get("hint") or "")
-    return c_state, summary, hint, str(ts) if ts else None, "cached_live"
+    return c_state, summary, hint, ts, "cached_live"
+
+
+def _apply_recent_verified_badge(feat: FeatureStatus, cached: dict[str, dict[str, Any]]) -> FeatureStatus:
+    """Attach recent verified timestamp onto offline-healthy features when verified within 14 days."""
+    if feat.state != "ok" or feat.id == "gmail-send":
+        return feat
+    entry = cached.get(feat.id)
+    if not isinstance(entry, dict) or entry.get("state") != "ok":
+        return feat
+    ts = str(entry.get("last_live_checked") or "").strip()
+    if parse_recent_verified_date(ts) is not None:
+        feat.last_live_checked = ts
+        feat.source = "cached_live"
+    return feat
 
 
 def collect_offline_status(cfg: Optional[SparkConfig] = None) -> StatusReport:
@@ -418,21 +461,27 @@ def collect_offline_status(cfg: Optional[SparkConfig] = None) -> StatusReport:
     has_prof = _has_saved_profile(config)
 
     features: list[FeatureStatus] = [
-        FeatureStatus(
-            id="local-model",
-            name="Local model",
-            category="Core",
-            state=model_state,
-            summary=model_sum,
-            hint=model_hint,
+        _apply_recent_verified_badge(
+            FeatureStatus(
+                id="local-model",
+                name="Local model",
+                category="Core",
+                state=model_state,
+                summary=model_sum,
+                hint=model_hint,
+            ),
+            cached_live,
         ),
-        FeatureStatus(
-            id="browser-engine",
-            name="Browser engine",
-            category="Core",
-            state=browser_state,
-            summary=browser_sum,
-            hint=browser_hint,
+        _apply_recent_verified_badge(
+            FeatureStatus(
+                id="browser-engine",
+                name="Browser engine",
+                category="Core",
+                state=browser_state,
+                summary=browser_sum,
+                hint=browser_hint,
+            ),
+            cached_live,
         ),
     ]
 
@@ -509,50 +558,71 @@ def collect_offline_status(cfg: Optional[SparkConfig] = None) -> StatusReport:
 
     # Files & Office
     idx_s, idx_sum, idx_h = _check_index_fast()
+    idx_st, idx_sm, idx_hn, idx_ts, idx_src = _apply_cached_live(
+        "file-index", idx_s, idx_sum, idx_h, cached_live
+    )
     features.append(
-        FeatureStatus(id="file-index", name="File index", category="Files & Office", state=idx_s, summary=idx_sum, hint=idx_h)
+        FeatureStatus(
+            id="file-index",
+            name="File index",
+            category="Files & Office",
+            state=idx_st if idx_st == "ok" else idx_s,
+            summary=idx_sm if idx_st == "ok" else idx_sum,
+            hint=idx_hn if idx_st == "ok" else idx_h,
+            last_live_checked=idx_ts if idx_st == "ok" else None,
+            source=idx_src if idx_st == "ok" else "offline",
+        )
     )
 
     office_deps_ok = all(_module_available(m) for m in ("docx", "pptx", "pypdf"))
     has_reportlab = _module_available("reportlab")
     features.append(
-        FeatureStatus(
-            id="office-tools",
-            name="Office / PDF tools",
-            category="Files & Office",
-            state="ok" if office_deps_ok else "failing",
-            summary=(
-                "DOCX, PPTX, PDF engines ready"
-                + (" (reportlab optional)" if not has_reportlab else " (+reportlab)")
-            )
-            if office_deps_ok
-            else "Missing docx/pptx/pypdf",
-            hint="" if office_deps_ok else "Reinstall office dependencies",
+        _apply_recent_verified_badge(
+            FeatureStatus(
+                id="office-tools",
+                name="Office / PDF tools",
+                category="Files & Office",
+                state="ok" if office_deps_ok else "failing",
+                summary=(
+                    "DOCX, PPTX, PDF engines ready"
+                    + (" (reportlab optional)" if not has_reportlab else " (+reportlab)")
+                )
+                if office_deps_ok
+                else "Missing docx/pptx/pypdf",
+                hint="" if office_deps_ok else "Reinstall office dependencies",
+            ),
+            cached_live,
         )
     )
 
     ref_ok = office_deps_ok and _module_available("spark_cli.office.template_builder")
     features.append(
-        FeatureStatus(
-            id="doc-from-reference",
-            name="Doc-from-reference",
-            category="Files & Office",
-            state="ok" if ref_ok else "failing",
-            summary="Style extraction & builder ready" if ref_ok else "Template builder dependencies missing",
-            hint="" if ref_ok else "Check spark_cli.office.template_builder",
+        _apply_recent_verified_badge(
+            FeatureStatus(
+                id="doc-from-reference",
+                name="Doc-from-reference",
+                category="Files & Office",
+                state="ok" if ref_ok else "failing",
+                summary="Style extraction & builder ready" if ref_ok else "Template builder dependencies missing",
+                hint="" if ref_ok else "Check spark_cli.office.template_builder",
+            ),
+            cached_live,
         )
     )
 
     pptx_ok = _module_available("pptx") and _module_available("spark_cli.office.fill_template")
     features.append(
-        FeatureStatus(
-            id="pptx-fill-template",
-            name="PPTX fill-template",
-            category="Files & Office",
-            state="ok" if pptx_ok else "failing",
-            summary="PPTX template mode ready (Canva live blocked -> export .pptx)" if pptx_ok else "fill_template unavailable",
-            hint="" if pptx_ok else "Reinstall python-pptx",
-            live_probeable=False,
+        _apply_recent_verified_badge(
+            FeatureStatus(
+                id="pptx-fill-template",
+                name="PPTX fill-template",
+                category="Files & Office",
+                state="ok" if pptx_ok else "failing",
+                summary="PPTX template mode ready (Canva live blocked -> export .pptx)" if pptx_ok else "fill_template unavailable",
+                hint="" if pptx_ok else "Reinstall python-pptx",
+                live_probeable=False,
+            ),
+            cached_live,
         )
     )
 
@@ -566,12 +636,30 @@ def collect_offline_status(cfg: Optional[SparkConfig] = None) -> StatusReport:
 
     features.extend(
         [
-            FeatureStatus(id="safety-system", name="Safety system", category="Safety & Automation", state=saf_s, summary=saf_sum, hint=saf_h),
-            FeatureStatus(id="queue-engine", name="Queue engine", category="Safety & Automation", state=q_s, summary=q_sum, hint=q_h),
-            FeatureStatus(id="scheduler", name="Scheduler", category="Safety & Automation", state=sch_s, summary=sch_sum, hint=sch_h),
-            FeatureStatus(id="plugins", name="Plugins", category="Safety & Automation", state=pl_s, summary=pl_sum, hint=pl_h),
-            FeatureStatus(id="dataset-train", name="Dataset / Train kit", category="Safety & Automation", state=ds_s, summary=ds_sum, hint=ds_h),
-            FeatureStatus(id="notifications", name="Notifications", category="Safety & Automation", state=nt_s, summary=nt_sum, hint=nt_h),
+            _apply_recent_verified_badge(
+                FeatureStatus(id="safety-system", name="Safety system", category="Safety & Automation", state=saf_s, summary=saf_sum, hint=saf_h),
+                cached_live,
+            ),
+            _apply_recent_verified_badge(
+                FeatureStatus(id="queue-engine", name="Queue engine", category="Safety & Automation", state=q_s, summary=q_sum, hint=q_h),
+                cached_live,
+            ),
+            _apply_recent_verified_badge(
+                FeatureStatus(id="scheduler", name="Scheduler", category="Safety & Automation", state=sch_s, summary=sch_sum, hint=sch_h),
+                cached_live,
+            ),
+            _apply_recent_verified_badge(
+                FeatureStatus(id="plugins", name="Plugins", category="Safety & Automation", state=pl_s, summary=pl_sum, hint=pl_h),
+                cached_live,
+            ),
+            _apply_recent_verified_badge(
+                FeatureStatus(id="dataset-train", name="Dataset / Train kit", category="Safety & Automation", state=ds_s, summary=ds_sum, hint=ds_h),
+                cached_live,
+            ),
+            _apply_recent_verified_badge(
+                FeatureStatus(id="notifications", name="Notifications", category="Safety & Automation", state=nt_s, summary=nt_sum, hint=nt_h),
+                cached_live,
+            ),
         ]
     )
 
@@ -732,7 +820,12 @@ def render_status_report(report: StatusReport, console: Optional[Console] = None
         cat_cell = feat.category if feat.category != last_cat else ""
         last_cat = feat.category
         color = STATE_COLORS.get(feat.state, DIM_GRAY)
-        status_cell = f"[{color}]{STATE_LABELS[feat.state]}[/{color}]"
+        label_txt = STATE_LABELS[feat.state]
+        if feat.state == "ok":
+            v_date = parse_recent_verified_date(feat.last_live_checked)
+            if v_date:
+                label_txt = f"✔ OK (verified {v_date})"
+        status_cell = f"[{color}]{label_txt}[/{color}]"
         detail_parts = [feat.summary]
         if feat.hint:
             detail_parts.append(f"[{DIM_GRAY}]({feat.hint})[/{DIM_GRAY}]")

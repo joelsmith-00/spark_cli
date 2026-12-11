@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -202,6 +203,42 @@ VERIFY_CHECKS: tuple[VerifyCheckSpec, ...] = (
         cleanup_note="N/A",
         aliases=("send", "mail-send"),
     ),
+    VerifyCheckSpec(
+        num=17,
+        id="jobs-mock",
+        title="Background jobs (mock pages)",
+        status_id=None,
+        will_open_or_create="Run 2+1 background jobs on local mock pages, test RAM/pool cap, model queue waits, /jobs, & STOP",
+        cleanup_note="Temp jobs.json & STOP file cleaned",
+        aliases=("bg-mock", "jobs"),
+    ),
+    VerifyCheckSpec(
+        num=18,
+        id="jobs-real",
+        title="Background jobs (REAL read-only)",
+        status_id=None,
+        will_open_or_create="Run 2 parallel page-summarizer jobs on example.com & example.org (read-only)",
+        cleanup_note="Temp jobs & summary markdown files cleaned",
+        aliases=("bg-real", "parallel"),
+    ),
+    VerifyCheckSpec(
+        num=19,
+        id="jobs-exclusive",
+        title="Exclusive recipes guard",
+        status_id=None,
+        will_open_or_create="Confirm gmail-send-files & verify-all are refused as background jobs",
+        cleanup_note="Isolated temp jobs state",
+        aliases=("exclusive", "bg-exclusive"),
+    ),
+    VerifyCheckSpec(
+        num=20,
+        id="cleanup-list",
+        title="Cleanup list",
+        status_id=None,
+        will_open_or_create="Run `spark cleanup list` and report counts of tracked created items",
+        cleanup_note="Read-only inspection",
+        aliases=("cleanup",),
+    ),
 )
 
 OUTCOME_COLORS: dict[VerifyOutcome, str] = {
@@ -268,10 +305,10 @@ def resolve_verify_targets(only: Optional[Sequence[str]] = None) -> list[VerifyC
 
 
 def render_verify_list(console: Optional[Console] = None) -> None:
-    """Print all 16 checks supported by `spark verify-all` without executing anything."""
+    """Print all 20 checks supported by `spark verify-all` without executing anything."""
     con = console or create_console()
     tbl = Table(
-        title=f"[bold {CYAN}]Spark Verify-All Feature Checks (16)[/]",
+        title=f"[bold {CYAN}]Spark Verify-All Feature Checks ({len(VERIFY_CHECKS)})[/]",
         box=box.ROUNDED,
         border_style=BLUE,
         header_style=f"bold {YELLOW}",
@@ -439,8 +476,7 @@ def _persist_verify_results_to_status_json(
         feat.summary = safe_msg
         feat.hint = "run spark login google" if res.status == "NEEDS_HUMAN" else ""
         feat.last_live_checked = now_iso
-        if spec.status_id in LIVE_PROBE_URLS:
-            feat.source = "live"
+        feat.source = "live"
 
     from spark_cli.status import _compute_counts, format_summary_line, get_status_json_path
 
@@ -1797,6 +1833,491 @@ async def _check_16_gmail_send(ctx: dict[str, Any]) -> VerifyCheckResult:
     )
 
 
+def _list_child_browser_pids() -> set[int]:
+    """Return PIDs of descendant chromium/chrome processes for zombie checks."""
+    try:
+        import psutil
+
+        cur = psutil.Process(os.getpid())
+        out: set[int] = set()
+        for ch in cur.children(recursive=True):
+            try:
+                nm = (ch.name() or "").lower()
+                if "chrom" in nm or "headless_shell" in nm:
+                    out.add(ch.pid)
+            except Exception:
+                continue
+        return out
+    except Exception:
+        return set()
+
+
+async def _check_17_jobs_mock(ctx: dict[str, Any]) -> VerifyCheckResult:
+    from spark_cli.browser.test_page import LocalTestServer
+    from spark_cli.config import get_outputs_dir
+    from spark_cli.jobs.manager import JobManager
+    from spark_cli.jobs.ui import render_jobs_table
+    from spark_cli.main import app
+    from spark_cli.providers.base import BaseProvider
+    from spark_cli.providers.factory import get_provider
+    from spark_cli.safety.audit import clear_stop_file, is_stop_requested, write_stop_file
+    from typer.testing import CliRunner
+
+    cfg: SparkConfig = ctx["cfg"]
+    base_prov = ctx.get("provider") or get_provider(cfg)
+
+    class _CountingSerializedProvider(BaseProvider):
+        def __init__(self, inner: BaseProvider) -> None:
+            self._inner = inner
+
+        @property
+        def name(self) -> str:
+            return self._inner.name
+
+        @property
+        def supports_vision(self) -> bool:
+            return self._inner.supports_vision
+
+        @property
+        def model(self) -> str:
+            return str(getattr(self._inner, "model", self._inner.name))
+
+        def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
+            time.sleep(0.12)
+            return self._inner.chat(messages, **kwargs)
+
+        def chat_json(self, messages: list[dict[str, Any]], json_schema: dict[str, Any], temperature: float = 0.1, **kwargs: Any) -> str:
+            time.sleep(0.12)
+            return self._inner.chat_json(messages, json_schema, temperature=temperature, **kwargs)
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return self._inner.embed(texts)
+
+    sum_dir = get_outputs_dir() / "summaries"
+    before_sums = set(sum_dir.iterdir()) if sum_dir.is_dir() else set()
+    prov = _CountingSerializedProvider(base_prov)
+
+    with tempfile.TemporaryDirectory(prefix="spark_verify_jobs_m_") as td:
+        td_p = Path(td)
+        jobs_file = td_p / "jobs.json"
+        cli_runner = CliRunner()
+
+        # Verify CLI `spark bg` submits & persists a job cleanly (without spawning OS daemon)
+        old_home = os.environ.get("HOME")
+        old_sh = os.environ.get("SPARK_HOME")
+        try:
+            os.environ["HOME"] = str(td_p)
+            os.environ["SPARK_HOME"] = str(td_p / ".spark")
+            ensure_spark_home()
+            r_cli = cli_runner.invoke(
+                app,
+                ["bg", "--recipe", "page-summarizer", "--arg", "url=https://example.com", "--no-start"],
+            )
+            if r_cli.exit_code != 0 or "Queued background job" not in r_cli.output:
+                return VerifyCheckResult(
+                    num=17,
+                    id="jobs-mock",
+                    title="Background jobs (mock pages)",
+                    status="FAIL",
+                    reason=f"spark bg CLI failed: {r_cli.output[:120]}",
+                    safe_reason="spark bg CLI queuing failed",
+                    failing_step="spark bg CLI",
+                )
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+            if old_sh is None:
+                os.environ.pop("SPARK_HOME", None)
+            else:
+                os.environ["SPARK_HOME"] = old_sh
+
+        with LocalTestServer() as srv:
+            # Test A: 2 concurrent workers + 3rd queued + distinct tabs + model queue serialization
+            cfg_pool = cfg.model_copy(update={"max_workers": 2, "parallel_model_slots": 1, "fast_model": ""})
+            mgr = JobManager(
+                config=cfg_pool,
+                provider=prov,
+                jobs_path=jobs_file,
+                free_ram_mb_fn=lambda: 4096,
+                headless=True,
+                notify_fn=lambda *a, **kw: None,
+            )
+            try:
+                j1 = mgr.submit(
+                    "Summarize local home page",
+                    recipe="page-summarizer",
+                    inputs={"url": f"{srv.base_url}/"},
+                    url=f"{srv.base_url}/",
+                )
+                j2 = mgr.submit(
+                    "Summarize local scrape page",
+                    recipe="page-summarizer",
+                    inputs={"url": f"{srv.base_url}/scrape"},
+                    url=f"{srv.base_url}/scrape",
+                )
+                j3 = mgr.submit(
+                    "Summarize local form page",
+                    recipe="page-summarizer",
+                    inputs={"url": f"{srv.base_url}/form"},
+                    url=f"{srv.base_url}/form",
+                )
+                await mgr.dispatch_ready()
+                j3_queued_reason = j3.waiting_reason or ""
+                if j3.status != "queued" or "worker pool busy" not in j3_queued_reason:
+                    return VerifyCheckResult(
+                        num=17,
+                        id="jobs-mock",
+                        title="Background jobs (mock pages)",
+                        status="FAIL",
+                        reason=f"3rd job expected queued with worker-pool reason; got status={j3.status}, reason={j3_queued_reason}",
+                        safe_reason="Worker pool cap failed on 3rd job",
+                        failing_step="worker pool cap",
+                    )
+
+                await mgr.wait_until_idle(timeout=90.0)
+                if not all(j.status == "done" for j in (j1, j2, j3)):
+                    statuses = {j.id: (j.status, j.error) for j in (j1, j2, j3)}
+                    return VerifyCheckResult(
+                        num=17,
+                        id="jobs-mock",
+                        title="Background jobs (mock pages)",
+                        status="FAIL",
+                        reason=f"Mock background jobs failed: {statuses}",
+                        safe_reason="Mock background job did not reach done",
+                        failing_step="wait_until_idle",
+                    )
+                tabs = {j1.tab_id, j2.tab_id, j3.tab_id}
+                if None in tabs or len(tabs) != 3:
+                    return VerifyCheckResult(
+                        num=17,
+                        id="jobs-mock",
+                        title="Background jobs (mock pages)",
+                        status="FAIL",
+                        reason=f"Expected 3 distinct tabs, got {tabs}",
+                        safe_reason="Background job tab isolation check failed",
+                        failing_step="tab isolation",
+                    )
+                total_wait = sum(j.llm_wait_s for j in (j1, j2, j3))
+                if total_wait <= 0.0:
+                    return VerifyCheckResult(
+                        num=17,
+                        id="jobs-mock",
+                        title="Background jobs (mock pages)",
+                        status="FAIL",
+                        reason=f"Model queue did not record wait time across parallel jobs (total_wait={total_wait})",
+                        safe_reason="ModelQueue wait serialization check failed",
+                        failing_step="model queue wait",
+                    )
+                render_buf = StringIO()
+                render_jobs_table(mgr.list_jobs(), console=Console(file=render_buf, width=120, no_color=True))
+                if "done" not in render_buf.getvalue().lower():
+                    return VerifyCheckResult(
+                        num=17,
+                        id="jobs-mock",
+                        title="Background jobs (mock pages)",
+                        status="FAIL",
+                        reason="render_jobs_table output missing done rows",
+                        safe_reason="/jobs table rendering failed",
+                        failing_step="render_jobs_table",
+                    )
+            finally:
+                await mgr.shutdown()
+
+            # Test B: Low-memory RAM guard + STOP kill switch within 10s
+            async def _slow_runner(job: Any, _adapter: Any, _mgr: Any) -> dict[str, Any]:
+                for _ in range(40):
+                    await asyncio.sleep(0.1)
+                    if is_stop_requested():
+                        raise RuntimeError("STOP observed")
+                return {"success": True, "result": "ok"}
+
+            cfg_ram = cfg.model_copy(update={"max_workers": 2, "min_free_ram_mb": 1200})
+            mgr_ram = JobManager(
+                config=cfg_ram,
+                jobs_path=td_p / "jobs_ram.json",
+                free_ram_mb_fn=lambda: 100,
+                runner_fn=_slow_runner,
+                headless=True,
+                notify_fn=lambda *a, **kw: None,
+            )
+            try:
+                r1 = mgr_ram.submit("Hold slot 1", url=f"{srv.base_url}/")
+                r2 = mgr_ram.submit("Wait low ram", url=f"{srv.base_url}/scrape")
+                await mgr_ram.dispatch_ready()
+                if r1.status != "running" or r2.status != "queued" or r2.waiting_reason != "low memory":
+                    return VerifyCheckResult(
+                        num=17,
+                        id="jobs-mock",
+                        title="Background jobs (mock pages)",
+                        status="FAIL",
+                        reason=f"Low-RAM guard mismatch: r1={r1.status}, r2={r2.status} ({r2.waiting_reason})",
+                        safe_reason="Low-memory RAM guard failed",
+                        failing_step="RAM guard",
+                    )
+                t_stop0 = time.monotonic()
+                write_stop_file()
+                await asyncio.wait_for(mgr_ram.wait_until_idle(timeout=10.0), timeout=10.0)
+                stop_dt = time.monotonic() - t_stop0
+                if r1.status != "cancelled" or r2.status != "cancelled" or stop_dt > 10.0:
+                    return VerifyCheckResult(
+                        num=17,
+                        id="jobs-mock",
+                        title="Background jobs (mock pages)",
+                        status="FAIL",
+                        reason=f"STOP cancellation mismatch: r1={r1.status}, r2={r2.status}, elapsed={stop_dt:.1f}s",
+                        safe_reason="STOP kill switch failed on background jobs",
+                        failing_step="STOP cancel",
+                    )
+            finally:
+                clear_stop_file()
+                await mgr_ram.shutdown()
+
+    after_sums = set(sum_dir.iterdir()) if sum_dir.is_dir() else set()
+    for new_sum in after_sums - before_sums:
+        try:
+            new_sum.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return VerifyCheckResult(
+        num=17,
+        id="jobs-mock",
+        title="Background jobs (mock pages)",
+        status="PASS",
+        reason=f"3 mock jobs done (distinct tabs, queue wait={total_wait:.2f}s, pool/RAM cap & STOP<{stop_dt:.1f}s)",
+        safe_reason="Mock parallel jobs, tab isolation, RAM/pool cap, model queue, STOP verified",
+    )
+
+
+async def _check_18_jobs_real(ctx: dict[str, Any]) -> VerifyCheckResult:
+    from spark_cli.config import get_outputs_dir
+    from spark_cli.jobs.manager import JobManager
+    from spark_cli.providers.factory import get_provider
+
+    cfg: SparkConfig = ctx["cfg"]
+    provider = ctx.get("provider") or get_provider(cfg)
+    urls: dict[str, str] = ctx.get("urls") or {}
+    u1 = urls.get("jobs_real_1", "https://example.com")
+    u2 = urls.get("jobs_real_2", "https://example.org")
+
+    sum_dir = get_outputs_dir() / "summaries"
+    before_sums = set(sum_dir.iterdir()) if sum_dir.is_dir() else set()
+    pids_before = _list_child_browser_pids()
+
+    with tempfile.TemporaryDirectory(prefix="spark_verify_jobs_r_") as td:
+        jobs_file = Path(td) / "jobs.json"
+        cfg_par = cfg.model_copy(
+            update={
+                "max_workers": 2,
+                "min_free_ram_mb": min(int(getattr(cfg, "min_free_ram_mb", 1200)), 300),
+            }
+        )
+        mgr = JobManager(
+            config=cfg_par,
+            provider=provider,
+            jobs_path=jobs_file,
+            free_ram_mb_fn=lambda: max(400, int(getattr(cfg_par, "min_free_ram_mb", 300))),
+            headless=True,
+            notify_fn=lambda *a, **kw: None,
+        )
+        t0 = time.monotonic()
+        try:
+            j1 = mgr.submit("Summarize public page 1", recipe="page-summarizer", inputs={"url": u1}, url=u1)
+            j2 = mgr.submit("Summarize public page 2", recipe="page-summarizer", inputs={"url": u2}, url=u2)
+            await mgr.wait_until_idle(timeout=150.0)
+            elapsed_par = max(0.01, time.monotonic() - t0)
+        finally:
+            await mgr.shutdown()
+
+    # Give Chromium child exit up to 2s to reap cleanly
+    for _ in range(10):
+        extra_pids = _list_child_browser_pids() - pids_before
+        if not extra_pids:
+            break
+        await asyncio.sleep(0.2)
+    extra_pids = _list_child_browser_pids() - pids_before
+
+    after_sums = set(sum_dir.iterdir()) if sum_dir.is_dir() else set()
+    new_sum_files = sorted(after_sums - before_sums, key=lambda p: p.name)
+
+    def _extract_summary_path(job: Any) -> Optional[Path]:
+        txt = str(getattr(job, "result", "") or "")
+        m = re.search(r"((?:/|[A-Za-z]:\\)\S+\.md)\b", txt)
+        if m:
+            cand = Path(m.group(1))
+            if cand.is_file():
+                return cand
+        return None
+
+    verified_paths: set[Path] = set()
+    for job in (j1, j2):
+        ep = _extract_summary_path(job)
+        if ep is not None and ep.stat().st_size > 20 and ep.read_text(encoding="utf-8", errors="ignore").strip():
+            verified_paths.add(ep)
+    if len(verified_paths) < 2:
+        for p in new_sum_files:
+            if p.is_file() and p.stat().st_size > 20 and p.read_text(encoding="utf-8", errors="ignore").strip():
+                verified_paths.add(p)
+
+    for p in set(new_sum_files) | verified_paths:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if j1.status != "done" or j2.status != "done":
+        return VerifyCheckResult(
+            num=18,
+            id="jobs-real",
+            title="Background jobs (REAL read-only)",
+            status="FAIL",
+            reason=f"Parallel jobs incomplete: j1={j1.status} ({j1.error}), j2={j2.status} ({j2.error})",
+            safe_reason="Parallel real page-summarizer jobs failed",
+            failing_step="parallel run",
+        )
+    if any("already in use" in str(x or "").lower() for x in (j1.error, j2.error, j1.result, j2.result)):
+        return VerifyCheckResult(
+            num=18,
+            id="jobs-real",
+            title="Background jobs (REAL read-only)",
+            status="FAIL",
+            reason="Profile-lock error occurred between parallel tabs",
+            safe_reason="Parallel jobs hit profile lock error",
+            failing_step="shared browser context",
+        )
+    if not j1.tab_id or not j2.tab_id or j1.tab_id == j2.tab_id:
+        return VerifyCheckResult(
+            num=18,
+            id="jobs-real",
+            title="Background jobs (REAL read-only)",
+            status="FAIL",
+            reason=f"Jobs did not receive distinct tabs: {j1.tab_id}, {j2.tab_id}",
+            safe_reason="Tab isolation failed on parallel jobs",
+            failing_step="tab_id",
+        )
+    if not (j1.result or "").strip() or not (j2.result or "").strip() or len(verified_paths) < 2:
+        return VerifyCheckResult(
+            num=18,
+            id="jobs-real",
+            title="Background jobs (REAL read-only)",
+            status="FAIL",
+            reason=f"Expected 2 distinct non-empty summary files, got {len(verified_paths)}",
+            safe_reason="Parallel jobs did not produce 2 summary files",
+            failing_step="summary verification",
+        )
+    if extra_pids:
+        return VerifyCheckResult(
+            num=18,
+            id="jobs-real",
+            title="Background jobs (REAL read-only)",
+            status="FAIL",
+            reason=f"Leftover browser process(es) after shutdown: {sorted(extra_pids)}",
+            safe_reason="Leftover browser process after parallel shutdown",
+            failing_step="zombie check",
+        )
+
+    def _job_dur(job: Any) -> float:
+        try:
+            s_t = datetime.fromisoformat(str(job.started_at))
+            e_t = datetime.fromisoformat(str(job.finished_at))
+            return max(0.01, (e_t - s_t).total_seconds())
+        except Exception:
+            return elapsed_par
+
+    seq_est = _job_dur(j1) + _job_dur(j2)
+    ctx["console"].print(
+        f"[{CYAN}]Parallel 2-site timing:[/] parallel={elapsed_par:.1f}s vs sequential_est={seq_est:.1f}s "
+        f"(tabs: {j1.tab_id}, {j2.tab_id}; wait={j1.llm_wait_s + j2.llm_wait_s:.2f}s)"
+    )
+    return VerifyCheckResult(
+        num=18,
+        id="jobs-real",
+        title="Background jobs (REAL read-only)",
+        status="PASS",
+        reason=f"2 parallel summaries done (par={elapsed_par:.1f}s vs seq~{seq_est:.1f}s, 0 locks/zombies)",
+        safe_reason=f"2 parallel public summaries passed (par={elapsed_par:.1f}s, seq~{seq_est:.1f}s)",
+    )
+
+
+async def _check_19_jobs_exclusive(ctx: dict[str, Any]) -> VerifyCheckResult:
+    from spark_cli.main import app
+    from typer.testing import CliRunner
+
+    runner = CliRunner()
+    with tempfile.TemporaryDirectory(prefix="spark_verify_excl_") as td:
+        td_p = Path(td)
+        old_home = os.environ.get("HOME")
+        old_sh = os.environ.get("SPARK_HOME")
+        try:
+            os.environ["HOME"] = str(td_p)
+            os.environ["SPARK_HOME"] = str(td_p / ".spark")
+            ensure_spark_home()
+            r1 = runner.invoke(app, ["bg", "--recipe", "gmail-send-files", "--no-start"])
+            r2 = runner.invoke(app, ["bg", "spark verify-all", "--no-start"])
+            r3 = runner.invoke(app, ["bg", "--recipe", "verify-all", "--no-start"])
+            for label, res_cli in (("gmail-send-files", r1), ("verify-all task", r2), ("verify-all recipe", r3)):
+                if res_cli.exit_code == 0 or "exclusive: runs alone" not in res_cli.output:
+                    return VerifyCheckResult(
+                        num=19,
+                        id="jobs-exclusive",
+                        title="Exclusive recipes guard",
+                        status="FAIL",
+                        reason=f"{label} was not refused cleanly (code={res_cli.exit_code}): {res_cli.output[:100]}",
+                        safe_reason=f"Exclusive background guard failed for {label}",
+                        failing_step="bg exclusive refusal",
+                    )
+            jobs_p = td_p / ".spark" / "jobs" / "jobs.json"
+            if jobs_p.is_file():
+                raw = json.loads(jobs_p.read_text(encoding="utf-8") or "[]")
+                if raw:
+                    return VerifyCheckResult(
+                        num=19,
+                        id="jobs-exclusive",
+                        title="Exclusive recipes guard",
+                        status="FAIL",
+                        reason=f"Refused exclusive jobs left {len(raw)} entries in jobs.json",
+                        safe_reason="Refused exclusive jobs persisted unexpectedly",
+                        failing_step="jobs.json empty check",
+                    )
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+            if old_sh is None:
+                os.environ.pop("SPARK_HOME", None)
+            else:
+                os.environ["SPARK_HOME"] = old_sh
+
+    return VerifyCheckResult(
+        num=19,
+        id="jobs-exclusive",
+        title="Exclusive recipes guard",
+        status="PASS",
+        reason="Refused gmail-send-files and verify-all in background (`exclusive: runs alone`)",
+        safe_reason="Exclusive background job guard verified",
+    )
+
+
+async def _check_20_cleanup_list(ctx: dict[str, Any]) -> VerifyCheckResult:
+    from spark_cli.cleanup import list_created_items, render_cleanup_list
+
+    items = list_created_items()
+    render_cleanup_list(items, console=ctx["console"], show_links=False)
+    forms_n = sum(1 for it in items if str(it.get("type") or "") == "google-form")
+    docs_n = sum(1 for it in items if str(it.get("type") or "") == "google-doc")
+    return VerifyCheckResult(
+        num=20,
+        id="cleanup-list",
+        title="Cleanup list",
+        status="PASS",
+        reason=f"Listed {len(items)} tracked item(s) ({forms_n} form(s), {docs_n} doc(s))",
+        safe_reason=f"Cleanup list ok ({len(items)} item(s): {forms_n} forms, {docs_n} docs)",
+    )
+
+
 _CHECK_HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[VerifyCheckResult]]] = {
     "local-model": _check_01_local_model,
     "browser-agent": _check_02_browser_agent,
@@ -1814,6 +2335,10 @@ _CHECK_HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[VerifyCheckResul
     "chat-mode": _check_14_chat_mode,
     "scheduler": _check_15_scheduler,
     "gmail-send": _check_16_gmail_send,
+    "jobs-mock": _check_17_jobs_mock,
+    "jobs-real": _check_18_jobs_real,
+    "jobs-exclusive": _check_19_jobs_exclusive,
+    "cleanup-list": _check_20_cleanup_list,
 }
 
 

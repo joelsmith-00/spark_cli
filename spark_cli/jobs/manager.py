@@ -181,6 +181,19 @@ def is_exclusive_job(
     return False
 
 
+def ensure_background_allowed(
+    task: str,
+    recipe: Optional[str] = None,
+    inputs: Optional[dict[str, Any]] = None,
+) -> None:
+    """Refuse submitting exclusive/DANGEROUS/verify/train jobs as background tasks."""
+    if is_exclusive_job(task, recipe, inputs):
+        target = recipe or task
+        raise PermissionError(
+            f"Cannot queue '{target}' as a background job (exclusive: runs alone). Run interactively instead."
+        )
+
+
 def extract_lock_keys(
     task: str = "",
     recipe: Optional[str] = None,
@@ -465,6 +478,16 @@ class TabBrowserAdapter:
             return self._current_page
         raise SparkBrowserError(f"No open tab remaining for job {self.job_id}.")
 
+    async def current_page(
+        self,
+        fallback_url: Optional[str] = None,
+        *,
+        navigate_fallback: bool = True,
+    ) -> Any:
+        """Return the live Playwright page for this isolated job tab."""
+        _ = (fallback_url, navigate_fallback)
+        return self.page
+
     async def __aenter__(self) -> "TabBrowserAdapter":
         return self
 
@@ -726,9 +749,12 @@ class JobManager:
         exclusive: Optional[bool] = None,
         domain: Optional[str] = None,
         lock_keys: Optional[Sequence[str]] = None,
+        allow_exclusive: bool = True,
     ) -> Job:
         """Queue a new background job and persist to ``jobs.json`` atomically."""
         inp_copy = dict(inputs or {})
+        if not allow_exclusive:
+            ensure_background_allowed(task, recipe=recipe, inputs=inp_copy)
         eff_domain = domain if domain is not None else infer_job_domain(task, recipe, url)
         eff_exclusive = (
             bool(exclusive)

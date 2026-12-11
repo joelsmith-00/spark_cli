@@ -1734,7 +1734,11 @@ class InteractiveSession:
             self.console.print("[yellow]Usage:[/yellow] /bg <task> or <task> &")
             return
         runner = self._ensure_bg_runner()
-        job = runner.submit(task, recipe=recipe, inputs=inputs, url=url)
+        try:
+            job = runner.submit(task, recipe=recipe, inputs=inputs, url=url, allow_exclusive=False)
+        except PermissionError as exc:
+            self.console.print(f"[bold red]✘ {exc}[/bold red]")
+            return
         r_cnt, w_cnt = count_jobs_by_activity(runner.list_jobs())
         self._toolbar_cache.set_job_counts(r_cnt, w_cnt)
         self.console.print(f"[bold green]✔ Queued background job:[/bold green] [cyan]{job.id}[/cyan] — {job.task}")

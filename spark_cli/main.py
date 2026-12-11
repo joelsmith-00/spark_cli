@@ -7494,7 +7494,11 @@ def bg_cmd(
         raise typer.Exit(code=1)
 
     mgr = JobManager()
-    job = mgr.submit(eff_task, recipe=recipe, inputs=parsed_inputs, url=url)
+    try:
+        job = mgr.submit(eff_task, recipe=recipe, inputs=parsed_inputs, url=url, allow_exclusive=False)
+    except PermissionError as exc:
+        console.print(f"[bold red]✘ {exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
     if not no_start:
         spawn_detached_jobs_worker()
 

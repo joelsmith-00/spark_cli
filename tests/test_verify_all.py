@@ -143,7 +143,8 @@ def test_verify_all_list_and_exact_yes_required(
     assert list_res.exit_code == 0
     assert "local-model" in list_res.stdout
     assert "gmail-send" in list_res.stdout
-    assert "16" in list_res.stdout
+    assert "jobs-mock" in list_res.stdout
+    assert "20" in list_res.stdout
 
     executed: list[str] = []
 
@@ -234,8 +235,9 @@ def test_verify_all_order_failure_isolation_and_manual_gmail_send(
         )
     )
     assert rep is not None
-    assert order_seen == list(range(1, 16))  # 1..15 ran; 16 never ran handler
-    assert [r.num for r in rep.results] == list(range(1, 17))
+    expected_ran = [n for n in range(1, 21) if n != 16]
+    assert order_seen == expected_ran  # 1..15, 17..20 ran; 16 never ran handler
+    assert [r.num for r in rep.results] == list(range(1, 21))
     by_id = {r.id: r for r in rep.results}
     assert by_id["browser-agent"].status == "FAIL"
     assert by_id["page-summarizer"].status == "PASS"
@@ -270,6 +272,8 @@ def test_verify_all_full_mock_server_end_to_end(
             "classroom": f"{srv.base_url}/classroom?hl=en",
             "gmail": f"{srv.base_url}/mail?hl=en",
             "studio": f"{srv.base_url}/studio?hl=en",
+            "jobs_real_1": f"{srv.base_url}/",
+            "jobs_real_2": f"{srv.base_url.replace('127.0.0.1', 'localhost')}/scrape",
         }
         buf = StringIO()
         con = Console(file=buf, width=120, no_color=True)
@@ -304,6 +308,10 @@ def test_verify_all_full_mock_server_end_to_end(
         "queue-engine",
         "chat-mode",
         "scheduler",
+        "jobs-mock",
+        "jobs-real",
+        "jobs-exclusive",
+        "cleanup-list",
     ):
         assert by_id[check_id].status == "PASS", f"{check_id} failed: {by_id[check_id]}"
 
