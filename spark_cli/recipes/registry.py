@@ -337,6 +337,81 @@ async def extract_recipe_inputs(
             ft_inputs["text"] = m_with.group(1).strip() if m_with else cleaned_task
         return recipe.resolve_inputs(ft_inputs)
 
+    if recipe.name == "doc-from-reference":
+        cleaned_task = (task or "").strip()
+        dfr_inputs: dict[str, Any] = {}
+        ref_matches = re.findall(r"([~/][^\s'\"]+\.(?:docx|dotx|pdf)|\.?/[^\s'\"]+\.(?:docx|dotx|pdf))", cleaned_task, re.I)
+        cnt_matches = re.findall(r"([~/][^\s'\"]+\.(?:docx|md|txt)|\.?/[^\s'\"]+\.(?:docx|md|txt))", cleaned_task, re.I)
+        if ref_matches:
+            dfr_inputs["template"] = ref_matches[0].rstrip(".,;)")
+        for cm in cnt_matches:
+            c_clean = cm.rstrip(".,;)")
+            if c_clean != dfr_inputs.get("template"):
+                dfr_inputs["content"] = c_clean
+                break
+        m_out = re.search(r"--out\s+([^\s'\"]+)", cleaned_task, re.I)
+        if m_out:
+            dfr_inputs["out"] = m_out.group(1)
+        if "--yes" in cleaned_task.lower():
+            dfr_inputs["yes"] = True
+        if "template" in dfr_inputs and "content" in dfr_inputs:
+            return recipe.resolve_inputs(dfr_inputs)
+
+    if recipe.name == "classroom-download":
+        cleaned_task = (task or "").strip()
+        low_c = cleaned_task.lower()
+        cls_inputs: dict[str, Any] = {}
+        if re.search(r"\b(?:list|show|what\s+are)\s+(?:my\s+)?(?:google\s+)?(?:classroom\s+)?(?:classes|courses)\b", low_c):
+            cls_inputs["class_name"] = "__list__"
+            return recipe.resolve_inputs(cls_inputs)
+        m_cls = re.search(r"\b(?:from|in)\s+(?:classroom\s+)?[\"']?([^\"'\n]+?)[\"']?(?:\s+--|\s+topic|\s*$)", cleaned_task, re.I)
+        if m_cls:
+            cand_c = re.sub(r"^(?:the|my)\s+", "", m_cls.group(1).strip(), flags=re.I)
+            cand_c = re.sub(r"\s+topic$", "", cand_c, flags=re.I)
+            if cand_c:
+                cls_inputs["class_name"] = cand_c
+        m_top = re.search(r"\bfrom\s+(?:the\s+)?[\"']?([^\"'\n]+?)[\"']?\s+topic\b", cleaned_task, re.I)
+        if m_top:
+            cls_inputs["topic"] = m_top.group(1).strip()
+        if "pdf" in low_c:
+            cls_inputs["kinds"] = "pdf"
+        elif "slides" in low_c:
+            cls_inputs["kinds"] = "slides"
+        m_lim = re.search(r"\b(?:cap|max|limit)\s+(\d+)\b", low_c)
+        if m_lim:
+            cls_inputs["max_files"] = int(m_lim.group(1))
+        if cls_inputs.get("class_name"):
+            return recipe.resolve_inputs(cls_inputs)
+
+    if recipe.name == "gmail-search":
+        return recipe.resolve_inputs({"question": (task or "").strip()})
+
+    if recipe.name == "youtube-upload":
+        t_low = (task or "").lower()
+        yt_extracted: dict[str, Any] = {}
+        m_path = re.search(r"([~/][^\s'\"]+)", task or "")
+        if m_path:
+            yt_extracted["folder"] = m_path.group(1).rstrip(".,;)")
+        if "public" in t_low:
+            yt_extracted["visibility"] = "public"
+        elif "unlisted" in t_low:
+            yt_extracted["visibility"] = "unlisted"
+        else:
+            yt_extracted["visibility"] = "private"
+        if "not made for kids" in t_low or "--made-for-kids no" in t_low:
+            yt_extracted["made_for_kids"] = "no"
+        elif "yes, made for kids" in t_low or "--made-for-kids yes" in t_low:
+            yt_extracted["made_for_kids"] = "yes"
+        else:
+            yt_extracted["made_for_kids"] = None
+        m_lim = re.search(r"\blimit\s+(\d+)\b", t_low)
+        if m_lim:
+            yt_extracted["limit"] = int(m_lim.group(1))
+        if "preview" in t_low or "dry-run" in t_low or "dry run" in t_low or "--dry-run" in t_low:
+            yt_extracted["dry_run"] = True
+        if yt_extracted.get("folder"):
+            return recipe.resolve_inputs(yt_extracted)
+
     schema = build_input_extraction_schema(recipe)
     inputs_desc = "\n".join(
         f"- {inp.name} ({inp.type}, default={inp.default!r}): {inp.description}"
@@ -398,6 +473,14 @@ async def extract_recipe_inputs(
     if "topic" in input_names and not extracted.get("topic"):
         extracted["topic"] = (task or "").strip()
 
+    t_low_gen = (task or "").lower()
+    if "quiz" in input_names and ("quiz" in t_low_gen or "answer key" in t_low_gen):
+        extracted["quiz"] = True
+    if "email" in input_names and (
+        "collect email" in t_low_gen or "email collection" in t_low_gen or "with emails" in t_low_gen
+    ):
+        extracted["email"] = True
+
     if recipe.name == "youtube-upload":
         t_low = (task or "").lower()
         # Deterministic folder path extraction
@@ -423,5 +506,7 @@ async def extract_recipe_inputs(
             m_lim = re.search(r"\blimit\s+(\d+)\b", t_low)
             if m_lim:
                 extracted["limit"] = int(m_lim.group(1))
+        if "preview" in t_low or "dry-run" in t_low or "dry run" in t_low or "--dry-run" in t_low:
+            extracted["dry_run"] = True
 
     return recipe.resolve_inputs(extracted)

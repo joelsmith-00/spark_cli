@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any, Optional
@@ -152,6 +153,9 @@ class GoogleFormRecipe(Recipe):
                 collect_email=bool(inputs.get("email", False)),
                 source_text=inputs.get("source_text"),
             )
+
+        if os.environ.get("SPARK_LIVE_TEST") == "1" and "spark test" not in (form_spec.title or "").lower():
+            form_spec = form_spec.model_copy(update={"title": f"Spark Test - {form_spec.title}"})
 
         return {
             "form_spec": form_spec.model_dump(),

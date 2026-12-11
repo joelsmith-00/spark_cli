@@ -115,10 +115,14 @@ def classify_local_route(task: str) -> Optional[dict[str, Any]]:
         }
 
     if re.search(r"\bmerge\b", low) and re.search(r"\bpdfs?\b", low):
-        all_paths = [m.rstrip(".,;)?!") for m in _TRAILING_PATH_RE.findall(raw)]
+        m_out = re.search(r"--out\s+(['\"]?)([^\s'\"]+)\1", raw)
+        out_override = m_out.group(2).rstrip(".,;)?!") if m_out else None
+        cleaned_raw = re.sub(r"--out\s+(['\"]?)[^\s'\"]+\1", "", raw)
+        all_paths = [m.rstrip(".,;)?!") for m in _TRAILING_PATH_RE.findall(cleaned_raw)]
         return {
             "route": "office_pdf_merge",
             "paths": all_paths,
+            "out": out_override,
         }
 
     # 1. Duplicates: "find duplicates", "duplicate files in <folder>"
@@ -133,11 +137,12 @@ def classify_local_route(task: str) -> Optional[dict[str, Any]]:
     if ("folder summary" in low or "summarize folder" in low) and path_tok:
         return {"route": "index_folder_summary", "path": path_tok}
 
-    # 3. Explain file: "explain <file>"
+    # 3. Explain file: "explain <file>" (never intercept mail/email references)
     m_explain = re.match(r"^explain(?:\s+the)?(?:\s+file)?\s+(.+)$", raw, flags=re.I)
     if m_explain:
         target = path_tok or m_explain.group(1).strip().strip("'\"").rstrip("?.!")
-        return {"route": "index_explain", "target": target, "is_path": bool(path_tok)}
+        if not re.search(r"\b(?:mail|mails|email|emails|gmail|inbox|message|messages)\b", target, flags=re.I):
+            return {"route": "index_explain", "target": target, "is_path": bool(path_tok)}
 
     # 4. Content questions: "which file mentions exam timetable", "what file contains ..."
     if re.search(r"\b(?:which|what)\s+(?:file|files|doc|docs|document|documents)\s+(?:mentions?|contains?|has|talks?\s+about)\b", low) or re.search(
@@ -223,6 +228,7 @@ async def execute_local_route(
     console: Optional[Console] = None,
     provider: Optional[BaseProvider] = None,
     input_fn: Optional[Callable[[str], str]] = None,
+    out_path: Optional[str] = None,
 ) -> bool:
     """Execute a routed local file/index/app task via allowlist-guarded tools."""
     out = console or create_console()
@@ -574,7 +580,8 @@ async def execute_local_route(
                 out.print(f"[{YELLOW}]PDF merge cancelled.[/]")
                 return True
 
-        res = merge_pdfs(pdf_paths)
+        out_override = out_path or str(route_spec.get("out") or "").strip() or None
+        res = merge_pdfs(pdf_paths, out=out_override)
         out.print(
             Panel(
                 f"[bold {CYAN}]Merged {len(pdf_paths)} PDFs ({res['total_pages']} pages) ->[/] {res['output']}",

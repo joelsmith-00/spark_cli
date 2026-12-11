@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 import os
 from pathlib import Path
 import tomllib
@@ -55,6 +55,17 @@ class FastSparkConfig:
     parallel_model_slots: int = 1
     min_free_ram_mb: int = 1200
     actions_per_minute: int = 60
+
+    def model_copy(self, *, update: dict[str, Any] | None = None) -> "FastSparkConfig":
+        """Return an updated copy compatible with Pydantic's ``model_copy``."""
+        if not update:
+            return self
+        valid = {k: v for k, v in update.items() if hasattr(self, k)}
+        return replace(self, **valid)
+
+    def model_dump(self) -> dict[str, Any]:
+        """Return a dict representation compatible with Pydantic's ``model_dump``."""
+        return asdict(self)
 
 
 def load_config_fast() -> FastSparkConfig:

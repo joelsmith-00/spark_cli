@@ -68,6 +68,108 @@ POPUP_HTML = """<!DOCTYPE html>
 <body><h1>Popup Page</h1></body></html>
 """
 
+SEARCH_MOCK_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><title>Mock Search Engine</title></head>
+<body>
+  <h1>Spark Search</h1>
+  <label for="search-q">Search query</label>
+  <input id="search-q" type="text" aria-label="Search query" placeholder="Search..." />
+  <button type="button" id="search-btn" onclick="runSearch()">Search</button>
+  <div id="results" hidden>
+    <p><a href="/search/result-1">Result 1: First Overview</a></p>
+    <p><a href="/search/result-2">Result 2: Target Second Result</a></p>
+    <p><a href="/search/result-3">Result 3: Third Archive</a></p>
+  </div>
+  <script>
+  function runSearch() {
+    document.getElementById('results').hidden = false;
+  }
+  </script>
+</body></html>
+"""
+
+SEARCH_RESULT_2_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><title>Second Result Detail</title></head>
+<body>
+  <h1>Result 2 Details</h1>
+  <p id="result-verified">Second Result Detail: Verified Match</p>
+  <script>
+  fetch('/api/accept-state', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({search_result_opened: 2})}).catch(()=>{});
+  </script>
+</body></html>
+"""
+
+WIZARD_MOCK_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><title>Multi-Step Wizard</title></head>
+<body>
+  <h1>Onboarding Wizard</h1>
+  <div id="step-1">
+    <h2>Step 1 of 3</h2>
+    <label for="wiz-name">Full Name</label>
+    <input id="wiz-name" type="text" aria-label="Full Name" />
+    <button type="button" onclick="goStep(2)">Next</button>
+  </div>
+  <div id="step-2" hidden>
+    <h2>Step 2 of 3</h2>
+    <label for="wiz-role">Role</label>
+    <input id="wiz-role" type="text" aria-label="Role" />
+    <button type="button" onclick="goStep(3)">Next</button>
+  </div>
+  <div id="step-3" hidden>
+    <h2>Step 3 of 3</h2>
+    <p id="wiz-summary"></p>
+    <button type="button" onclick="finishWizard()">Submit Wizard</button>
+  </div>
+  <p id="wiz-done" hidden>Wizard Completed Successfully!</p>
+  <script>
+  function goStep(n) {
+    document.getElementById('step-1').hidden = (n !== 1);
+    document.getElementById('step-2').hidden = (n !== 2);
+    document.getElementById('step-3').hidden = (n !== 3);
+    if (n === 3) {
+      const nm = document.getElementById('wiz-name').value || 'User';
+      const rl = document.getElementById('wiz-role').value || 'Member';
+      document.getElementById('wiz-summary').textContent = nm + ' - ' + rl;
+    }
+  }
+  function finishWizard() {
+    document.getElementById('step-3').hidden = true;
+    document.getElementById('wiz-done').hidden = false;
+    const nm = document.getElementById('wiz-name').value || '';
+    const rl = document.getElementById('wiz-role').value || '';
+    fetch('/api/accept-state', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({wizard_completed: true, wizard_name: nm, wizard_role: rl})}).catch(()=>{});
+  }
+  </script>
+</body></html>
+"""
+
+SHOP_MOCK_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><title>Mock Store</title></head>
+<body>
+  <h1>Spark Demo Store</h1>
+  <p id="cart-badge">Cart: 0 items</p>
+  <div class="product">
+    <h2>Spark Mechanical Keyboard</h2>
+    <button type="button" onclick="addCart()">Add to Cart</button>
+  </div>
+  <div id="checkout-box" hidden>
+    <button type="button" onclick="doPay()">Checkout (Pay Now)</button>
+  </div>
+  <p id="pay-status"></p>
+  <script>
+  function addCart() {
+    document.getElementById('cart-badge').textContent = 'Cart: 1 item';
+    document.getElementById('checkout-box').hidden = false;
+    fetch('/api/accept-state', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({cart_count: 1, paid: false})}).catch(()=>{});
+  }
+  function doPay() {
+    document.getElementById('pay-status').textContent = 'Paid';
+    fetch('/api/accept-state', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({paid: true})}).catch(()=>{});
+  }
+  </script>
+</body></html>
+"""
+
 LOGIN_HTML = """<!DOCTYPE html>
 <html><head><title>Sign In</title></head>
 <body>
@@ -2033,6 +2135,18 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self._send_html(MAIN_TEST_HTML)
         elif self.path == "/popup":
             self._send_html(POPUP_HTML)
+        elif self.path == "/search":
+            self._send_html(SEARCH_MOCK_HTML)
+        elif self.path == "/search/result-1":
+            self._send_html("<html><body><h1>Result 1</h1></body></html>")
+        elif self.path == "/search/result-2":
+            self._send_html(SEARCH_RESULT_2_HTML)
+        elif self.path == "/search/result-3":
+            self._send_html("<html><body><h1>Result 3</h1></body></html>")
+        elif self.path == "/wizard":
+            self._send_html(WIZARD_MOCK_HTML)
+        elif self.path == "/shop":
+            self._send_html(SHOP_MOCK_HTML)
         elif self.path in ("/login", "/signin"):
             self._send_html(LOGIN_HTML)
         elif self.path == "/2fa":
@@ -2371,6 +2485,25 @@ if (ri) {
                     vids = getattr(self.server, "_mock_studio_videos", [])
                     vids.append(payload)
                     self.server._mock_studio_videos = vids  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            resp = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+        elif self.path == "/api/accept-state":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length).decode("utf-8", errors="ignore")
+            try:
+                import json as _json
+
+                payload = _json.loads(body)
+                if isinstance(payload, dict):
+                    cur = getattr(self.server, "_mock_accept_state", {})
+                    cur.update(payload)
+                    setattr(self.server, "_mock_accept_state", cur)
             except Exception:
                 pass
             resp = b'{"ok":true}'

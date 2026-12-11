@@ -757,8 +757,14 @@ class GmailSearchRecipe(Recipe):
         "search mail",
         "search email",
         "what mails",
+        "mails about",
+        "which mails",
         "which emails",
         "check my mail",
+        "explain mail",
+        "2nd mail",
+        "1st mail",
+        "need action from me",
     ]
     inputs = [
         RecipeInput(name="question", type="str", description="Natural-language email question or Gmail query", required=True),
@@ -780,10 +786,49 @@ class GmailSearchRecipe(Recipe):
         config: Optional[SparkConfig] = None,
         context: Optional[dict[str, Any]] = None,
     ) -> RecipeResult:
+        question = str(spec["question"])
+        gmail_url = str(spec.get("url") or GMAIL_URL)
+        m_open = re.search(
+            r"\b(?:explain|open|read|summarize)\s+(?:the\s+)?(\d+)(?:st|nd|rd|th)?\s+(?:mail|email|message)\b",
+            question,
+            re.I,
+        )
+        if m_open:
+            idx_num = int(m_open.group(1))
+            exp = await open_and_explain_mail(
+                session,
+                idx_num,
+                url=gmail_url,
+                provider=provider,
+                console=ui,
+            )
+            return RecipeResult(
+                success=True,
+                recipe_name=self.name,
+                message=f"Explained mail #{idx_num}: {exp.get('subject', '')}",
+                steps_run=1,
+                outputs={"index": idx_num, "explanation": exp},
+            )
+        if re.search(r"\b(?:need\s+action|action\s+from\s+me|deadlines)\b", question, re.I):
+            acts = await extract_mail_actions(
+                session,
+                since="7d",
+                url=gmail_url,
+                max_results=int(spec.get("max") or 25),
+                provider=provider,
+                console=ui,
+            )
+            return RecipeResult(
+                success=True,
+                recipe_name=self.name,
+                message=f"Found {len(acts)} mail(s) needing action.",
+                steps_run=1,
+                outputs={"actions": acts, "count": len(acts)},
+            )
         res = await search_gmail(
             session,
-            str(spec["question"]),
-            url=str(spec.get("url") or GMAIL_URL),
+            question,
+            url=gmail_url,
             max_results=int(spec.get("max") or 25),
             provider=provider,
             yes=bool(spec.get("yes")),

@@ -896,6 +896,7 @@ class YouTubeUploadRecipe(Recipe):
         RecipeInput(name="playlist", type="str", description="Optional playlist name", default=None, required=False),
         RecipeInput(name="limit", type="int", description="Optional maximum number of videos to queue", default=None, required=False),
         RecipeInput(name="studio_url", type="str", description="YouTube Studio URL", default=DEFAULT_STUDIO_URL, required=False),
+        RecipeInput(name="dry_run", type="bool", description="Preview upload queue only without uploading", default=False, required=False),
     ]
 
     def resolve_inputs(self, raw_inputs: dict[str, Any]) -> dict[str, Any]:
@@ -982,6 +983,7 @@ class YouTubeUploadRecipe(Recipe):
             "yes": bool(inputs.get("yes", False)),
             "queue_id": inputs.get("queue_id"),
             "backoff_base_s": float(inputs.get("backoff_base_s", 1.5)),
+            "dry_run": bool(inputs.get("dry_run", False)),
         }
 
     async def execute(
@@ -1007,6 +1009,23 @@ class YouTubeUploadRecipe(Recipe):
             )
 
         _render_upload_preview(items, ui)
+        if bool(spec.get("dry_run")):
+            ui.print(
+                f"[{YELLOW}]Preview / dry-run mode:[/] queued {len(items)} item(s) "
+                f"(visibility={spec.get('visibility', 'private')}, made_for_kids={spec.get('made_for_kids')}). No upload executed."
+            )
+            return RecipeResult(
+                success=True,
+                recipe_name=self.name,
+                message=f"YouTube upload preview ready ({len(items)} item(s), visibility={spec.get('visibility', 'private')}, no upload).",
+                outputs={
+                    "preview_only": True,
+                    "visibility": spec.get("visibility", "private"),
+                    "made_for_kids": spec.get("made_for_kids"),
+                    "queue_count": len(items),
+                    "items": items,
+                },
+            )
         auto_yes = bool(spec.get("yes") or ctx.get("yolo"))
         confirm_fn = ctx.get("confirm_fn")
         if not auto_yes:

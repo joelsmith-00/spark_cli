@@ -699,7 +699,7 @@ def run_task(
         local_route = classify_local_route(task)
         if local_route is not None:
             try:
-                if _run_async(execute_local_route(local_route, console=console)):
+                if _run_async(execute_local_route(local_route, console=console, out_path=out)):
                     return
             except PermissionError as err:
                 _handle_files_permission_error(err, str(local_route.get("path") or local_route.get("target") or ""))
@@ -753,7 +753,7 @@ def run_task(
         local_route = classify_local_route(task)
         if local_route is not None:
             try:
-                if _run_async(execute_local_route(local_route, console=console)):
+                if _run_async(execute_local_route(local_route, console=console, out_path=out)):
                     return
             except PermissionError as err:
                 _handle_files_permission_error(err, str(local_route.get("path") or ""))
@@ -7657,6 +7657,37 @@ def resume_cmd(
         console.print(f"[bold red]✘ Resume did not finish:[/bold red] {getattr(res, 'message', '')}")
         raise typer.Exit(code=1)
     console.print(f"[bold green]✔ {getattr(res, 'message', 'Resumed successfully.')}[/bold green]")
+
+
+@app.command(name="accept")
+def accept_cmd(
+    feature: Optional[list[str]] = typer.Option(
+        None,
+        "--feature",
+        "-f",
+        help="Feature group(s) to run (google-form, google-doc, classroom, gmail-read, file-index, office, youtube-preview, chat, bg-jobs, agent-mock).",
+    ),
+    repeat: int = typer.Option(3, "--repeat", "-r", min=1, max=10, help="Number of times to run each prompt."),
+    list_only: bool = typer.Option(False, "--list", help="List planned features and prompt variants without running."),
+    mock_only: bool = typer.Option(False, "--mock-only", help="Run all acceptance prompts offline against LocalTestServer."),
+) -> None:
+    """Run real-UI acceptance suite through interactive PTY across varied natural prompts."""
+    from spark_cli.accept import run_acceptance_cli
+
+    print_banner()
+    try:
+        ok = run_acceptance_cli(
+            features=list(feature) if feature else None,
+            repeat=repeat,
+            list_only=list_only,
+            mock_only=mock_only,
+            console=console,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]✘ Acceptance suite error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+    if not ok:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

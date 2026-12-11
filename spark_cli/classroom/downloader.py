@@ -1166,6 +1166,7 @@ async def download_classroom_items(
     yes: bool = False,
     headless: Optional[bool] = None,
     pause_range: tuple[float, float] = (1.0, 3.0),
+    max_files: Optional[int] = None,
     console: Optional[Console] = None,
     input_fn: Optional[Callable[[str], str]] = None,
 ) -> dict[str, Any]:
@@ -1195,6 +1196,9 @@ async def download_classroom_items(
     if not attachments:
         out.print(f"[{YELLOW}]No matching Classroom attachments found.[/]")
         return {"cancelled": False, "course": matched.name, "results": []}
+
+    if max_files is not None and max_files > 0 and len(attachments) > max_files:
+        attachments = attachments[:max_files]
 
     _render_preview_table(attachments, out)
     if not _prompt_yes_no(
@@ -1325,6 +1329,13 @@ class ClassroomDownloadRecipe(Recipe):
         "download classroom",
         "classwork",
         "download class notes",
+        "list my classes",
+        "show my classes",
+        "my classes",
+        "download all pdf notes",
+        "download pdf notes",
+        "download notes from",
+        "fetch slides",
     ]
     inputs = [
         RecipeInput(name="class_name", type="str", description="Class name (fuzzy matched)", required=True),
@@ -1336,6 +1347,7 @@ class ClassroomDownloadRecipe(Recipe):
         RecipeInput(name="index", type="bool", description="Index downloaded folder afterwards", default=False, required=False),
         RecipeInput(name="url", type="str", description="Classroom URL override", default=CLASSROOM_URL, required=False),
         RecipeInput(name="yes", type="bool", description="Auto-confirm preview prompts", default=False, required=False),
+        RecipeInput(name="max_files", type="int", description="Optional cap on downloaded files", default=0, required=False),
     ]
 
     async def generate(self, inputs: dict[str, Any], provider: BaseProvider) -> dict[str, Any]:
@@ -1351,6 +1363,20 @@ class ClassroomDownloadRecipe(Recipe):
         config: Optional[SparkConfig] = None,
         context: Optional[dict[str, Any]] = None,
     ) -> RecipeResult:
+        if str(spec.get("class_name") or "").strip() == "__list__":
+            courses = await list_classes(
+                session,
+                url=str(spec.get("url") or CLASSROOM_URL),
+                console=ui,
+            )
+            return RecipeResult(
+                success=True,
+                recipe_name=self.name,
+                message=f"Found {len(courses)} Classroom course(s).",
+                steps_run=1,
+                outputs={"courses": courses, "count": len(courses)},
+            )
+        max_f = int(spec.get("max_files") or 0) or None
         res = await download_classroom_items(
             str(spec["class_name"]),
             session=session,
@@ -1362,6 +1388,7 @@ class ClassroomDownloadRecipe(Recipe):
             export_pdf=bool(spec.get("pdf")),
             run_index=bool(spec.get("index")),
             yes=bool(spec.get("yes")),
+            max_files=max_f,
             console=ui,
         )
         files_out = [r["path"] for r in res.get("results", []) if r.get("path")]

@@ -72,6 +72,8 @@ SLASH_COMMANDS: dict[str, str] = {
     "/act": "Execute a JSON action on a URL once",
     "/playground": "Launch interactive no-LLM action playground",
     "/runs": "List recent agent runs or show details (show <id>)",
+    "/chat": "Start persistent multi-turn browser chat (/chat [url])",
+    "/accept": "Run real-UI acceptance suite (/accept [--feature F] [--repeat N])",
     "/diagnose": "Inspect failure step, locators, elements & overlays (/diagnose [run_id])",
     "/bg": "Queue a background task (/bg <task> | --recipe ... --arg k=v)",
     "/jobs": "List or watch background jobs (/jobs [--watch | clear])",
@@ -1224,6 +1226,66 @@ class InteractiveSession:
                     self.console.print(f"[bold red]✘ Could not pause '{jid}'.[/bold red]")
                 return True
 
+            if cmd == "/chat":
+                from spark_cli.main import chat_cmd
+
+                chat_url = None
+                chat_headless: Optional[bool] = None
+                chat_yolo = False
+                for a in args:
+                    if a == "--headless":
+                        chat_headless = True
+                    elif a == "--show":
+                        chat_headless = False
+                    elif a == "--yolo":
+                        chat_yolo = True
+                    elif not a.startswith("-") and chat_url is None:
+                        chat_url = a
+                chat_cmd(
+                    url=chat_url,
+                    profile=None,
+                    headless=chat_headless,
+                    resume=None,
+                    max_steps=15,
+                    yolo=chat_yolo,
+                    provider=None,
+                    model=None,
+                    no_dashboard=True,
+                    no_recipe=False,
+                )
+                return True
+
+            if cmd == "/accept":
+                from spark_cli.accept import run_acceptance_cli
+
+                list_only = "--list" in args
+                mock_only = "--mock-only" in args
+                rep_val = 3
+                feats: list[str] = []
+                ai = 0
+                while ai < len(args):
+                    tok = args[ai]
+                    if tok == "--repeat" and ai + 1 < len(args):
+                        try:
+                            rep_val = max(1, int(args[ai + 1]))
+                        except ValueError:
+                            pass
+                        ai += 2
+                        continue
+                    if tok == "--feature" and ai + 1 < len(args):
+                        feats.append(args[ai + 1])
+                        ai += 2
+                        continue
+                    ai += 1
+                run_acceptance_cli(
+                    features=feats or None,
+                    repeat=rep_val,
+                    list_only=list_only,
+                    mock_only=mock_only,
+                    console=self.console,
+                )
+                return True
+
             if cmd == "/diagnose":
                 from spark_cli.recipes.diagnose import load_diagnostic, render_diagnose_panel
 
@@ -1743,9 +1805,10 @@ class InteractiveSession:
 
     def _ensure_bg_runner(self) -> Any:
         if self._bg_runner is None:
+            from spark_cli.config import load_config
             from spark_cli.jobs.ui import BackgroundJobRunner
 
-            cfg_now = self._explicit_config or load_config_fast()
+            cfg_now = self._explicit_config or load_config()
             self._bg_runner = BackgroundJobRunner(config=cfg_now, console=self.console)
         return self._bg_runner
 

@@ -338,6 +338,15 @@ async def try_route_and_run_recipe(
         "fill-template",
     ):
         extracted["yes"] = yes
+        if out_dir and recipe.name in (
+            "summarize-document",
+            "make-slides",
+            "excel-from-text",
+            "fix-document",
+            "doc-from-reference",
+            "fill-template",
+        ):
+            extracted["out"] = out_dir
         if input_fn is not None and recipe.name in (
             "summarize-document",
             "make-slides",
