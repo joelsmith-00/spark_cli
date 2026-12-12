@@ -27,6 +27,14 @@ from spark_cli.index.extract import (
 )
 from spark_cli.index.store import IndexStore
 from spark_cli.providers.base import BaseProvider
+from spark_cli.rag.grounded import (
+    GroundedSource,
+    _call_with_timeout,
+    _run_map_phase,
+    is_fake_provider,
+    resolve_fast_provider,
+    verify_and_prune_grounded,
+)
 from spark_cli.safety.audit import log_audit_event
 from spark_cli.safety.paths import check_path
 from spark_cli.system.apps import open_path
@@ -516,9 +524,12 @@ def explain_file(
     *,
     provider: BaseProvider,
     store: Optional[IndexStore] = None,
-    max_chunks: int = 6,
+    max_chunks: int = 8,
+    fast_provider: Optional[BaseProvider] = None,
+    chunk_timeout_s: float = 45.0,
+    console: Optional[Console] = None,
 ) -> dict[str, Any]:
-    """Read an allowlisted non-excluded file in chunks and explain it via the local LLM."""
+    """Read an allowlisted non-excluded file in chunks and explain it via grounded analysis."""
     safe_file = check_path(path, mode="read")
     if not safe_file.exists():
         raise FileNotFoundError(f"File not found: '{safe_file}'")
@@ -558,28 +569,95 @@ def explain_file(
             "modified": float(st.st_mtime),
             "chunks_used": 0,
             "explanation": explanation,
+            "citations": [str(safe_file)],
+            "grounded": False,
         }
 
     selected = chunks[:max_chunks]
-    joined = "\n\n".join(f"[Chunk {i + 1}]\n{ch}" for i, ch in enumerate(selected))
-    reply = provider.chat(
-        [
+    fast = resolve_fast_provider(provider, fast_provider=fast_provider, config=cfg)
+    step_timings: list[dict[str, Any]] = []
+    partial = False
+    full_text = "\n\n".join(selected)
+    src = GroundedSource(label=safe_file.name, location=str(safe_file), text=full_text)
+
+    if len(selected) > 1:
+        chunk_dicts = [
             {
-                "role": "system",
-                "content": (
-                    "You are a local file assistant. Explain what this file is about clearly and concisely, "
-                    "citing the exact file path provided."
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"File path: {safe_file}\n\n{joined}",
-            },
+                "label": safe_file.name,
+                "location": f"{safe_file}, chunk {i + 1}/{len(selected)}",
+                "citation": f"[{safe_file} (chunk {i + 1}/{len(selected)})]",
+                "chunk_index": i,
+                "total_chunks": len(selected),
+                "text": ch,
+            }
+            for i, ch in enumerate(selected)
         ]
+        mapped, partial = _run_map_phase(
+            chunk_dicts,
+            f"Explain contents of {safe_file.name}",
+            fast,
+            chunk_timeout_s,
+            console,
+            step_timings,
+        )
+        joined = "\n".join(f"{m['citation']}: {m['text']}" for m in mapped)
+    else:
+        joined = f"[Chunk 1]\n{selected[0]}"
+
+    t0 = time.monotonic()
+    reply, timed_out, err = _call_with_timeout(
+        lambda: provider.chat(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a local file assistant. Explain what this file is about using ONLY facts "
+                        "stated in the file text, citing the exact file path provided. Never invent details."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"File path: {safe_file}\n\n{joined}",
+                },
+            ]
+        ),
+        chunk_timeout_s,
     )
-    explanation = (reply or "").strip() or f"Summary unavailable for {safe_file}."
-    if str(safe_file) not in explanation:
-        explanation = f"Source: {safe_file}\n{explanation}"
+    elapsed = time.monotonic() - t0
+    step_timings.append(
+        {
+            "step": "explain_reduce",
+            "model": getattr(provider, "model", getattr(provider, "name", "main")),
+            "elapsed_s": round(elapsed, 3),
+            "status": "timeout" if timed_out else ("error" if err else "ok"),
+        }
+    )
+    if console is not None:
+        console.print(f"[{DIM_GRAY}][Explain {safe_file.name}] ({elapsed:.2f}s)[/]")
+
+    if timed_out or not reply:
+        partial = True
+        explanation = f"Source: {safe_file}\n[Partial excerpt]\n{selected[0][:500]}"
+        kept: list[str] = [explanation]
+        removed: list[str] = []
+    else:
+        raw_exp = reply.strip()
+        do_llm = not is_fake_provider(fast) or fast is not provider
+        kept, removed = verify_and_prune_grounded(
+            [raw_exp],
+            [src],
+            fast_provider=fast,
+            run_llm_check=do_llm,
+            chunk_timeout_s=min(chunk_timeout_s, 30.0),
+            console=console,
+            step_timings=step_timings,
+        )
+        if kept:
+            explanation = kept[0]
+        else:
+            explanation = f"Source: {safe_file}\nNot found in the source."
+        if str(safe_file) not in explanation:
+            explanation = f"Source: {safe_file}\n{explanation}"
 
     log_audit_event("index", f"explain_file({safe_file})", "SAFE", "allowed", f"chunks={len(selected)}")
     return {
@@ -590,6 +668,11 @@ def explain_file(
         "modified": float(st.st_mtime),
         "chunks_used": len(selected),
         "explanation": explanation,
+        "citations": [str(safe_file)],
+        "grounded": bool(kept),
+        "removed_claims": removed,
+        "partial": partial,
+        "step_timings": step_timings,
     }
 
 
@@ -599,8 +682,11 @@ def answer_file_question(
     provider: Optional[BaseProvider] = None,
     store: Optional[IndexStore] = None,
     limit: int = 10,
+    fast_provider: Optional[BaseProvider] = None,
+    chunk_timeout_s: float = 45.0,
+    console: Optional[Console] = None,
 ) -> dict[str, Any]:
-    """Answer a natural-language question using the local index without inventing paths."""
+    """Answer a natural-language question using the local index without inventing paths or facts."""
     owns_store = store is None
     idx_store = store or IndexStore()
     try:
@@ -617,6 +703,8 @@ def answer_file_question(
                 "found": False,
                 "health_warning": health_msg,
                 "hits": [],
+                "citations": [],
+                "grounded": False,
                 "answer": (
                     "No matching files were found in the local index. "
                     "Run `spark index build` to build or refresh your file index."
@@ -624,19 +712,39 @@ def answer_file_question(
             }
 
         answer_text = ""
+        citations = [str(h["path"]) for h in hits[:6]]
+        removed_claims: list[str] = []
+        step_timings: list[dict[str, Any]] = []
+        partial = False
+        grounded = True
+
         if provider is not None:
+            fast = resolve_fast_provider(provider, fast_provider=fast_provider)
             context_lines = []
+            sources: list[GroundedSource] = []
             for idx, h in enumerate(hits[:6], 1):
                 snip = h.get("snippet") or "(filename/metadata match)"
-                context_lines.append(f"{idx}. {h['path']} — {snip}")
-            try:
-                reply = provider.chat(
+                stored = idx_store.get_chunks_for_path(str(h["path"]))
+                full_file_txt = "\n".join(str(c["text"]) for c in stored[:4]) if stored else snip
+                context_lines.append(f"{idx}. {h['path']} — {full_file_txt[:1400] if stored else snip}")
+                sources.append(
+                    GroundedSource(
+                        label=Path(str(h["path"])).name,
+                        location=str(h["path"]),
+                        text=f"{h['path']} {snip}\n{full_file_txt}",
+                    )
+                )
+
+            t0 = time.monotonic()
+            reply, timed_out, err = _call_with_timeout(
+                lambda: provider.chat(
                     [
                         {
                             "role": "system",
                             "content": (
                                 "Answer the user's file question using ONLY the exact file paths and snippets provided. "
-                                "Never invent or guess any file path. Cite the full absolute path."
+                                "Never invent or guess any file path or fact. Cite the full absolute path. "
+                                "If the answer is not in the provided files, say 'Not found in the source.'"
                             ),
                         },
                         {
@@ -644,10 +752,40 @@ def answer_file_question(
                             "content": f"Question: {question}\n\nMatches:\n" + "\n".join(context_lines),
                         },
                     ]
-                )
-                answer_text = (reply or "").strip()
-            except Exception:
+                ),
+                chunk_timeout_s,
+            )
+            elapsed = time.monotonic() - t0
+            step_timings.append(
+                {
+                    "step": "ask_files_answer",
+                    "model": getattr(provider, "model", getattr(provider, "name", "main")),
+                    "elapsed_s": round(elapsed, 3),
+                    "status": "timeout" if timed_out else ("error" if err else "ok"),
+                }
+            )
+            if timed_out:
+                partial = True
                 answer_text = ""
+            elif reply and reply.strip():
+                raw_ans = reply.strip()
+                do_llm = not is_fake_provider(fast) or fast is not provider
+                kept, removed_claims = verify_and_prune_grounded(
+                    [raw_ans],
+                    sources,
+                    fast_provider=fast,
+                    run_llm_check=do_llm,
+                    chunk_timeout_s=min(chunk_timeout_s, 30.0),
+                    console=console,
+                    step_timings=step_timings,
+                )
+                if kept:
+                    answer_text = kept[0]
+                    if hits and str(hits[0]["path"]) not in answer_text:
+                        answer_text = f"{answer_text}\nSources: {', '.join(citations[:3])}"
+                else:
+                    grounded = False
+                    answer_text = "Not found in the source."
 
         if not answer_text:
             top = hits[0]
@@ -655,9 +793,14 @@ def answer_file_question(
             answer_text = f"Top match: {top['path']}{snip}"
 
         return {
-            "found": True,
+            "found": grounded,
+            "grounded": grounded,
             "health_warning": health_msg,
             "hits": hits,
+            "citations": citations,
+            "removed_claims": removed_claims,
+            "partial": partial,
+            "step_timings": step_timings,
             "answer": answer_text,
         }
     finally:

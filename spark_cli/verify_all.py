@@ -1883,11 +1883,11 @@ async def _check_17_jobs_mock(ctx: dict[str, Any]) -> VerifyCheckResult:
             return str(getattr(self._inner, "model", self._inner.name))
 
         def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
-            time.sleep(0.12)
+            time.sleep(0.35)
             return self._inner.chat(messages, **kwargs)
 
         def chat_json(self, messages: list[dict[str, Any]], json_schema: dict[str, Any], temperature: float = 0.1, **kwargs: Any) -> str:
-            time.sleep(0.12)
+            time.sleep(0.35)
             return self._inner.chat_json(messages, json_schema, temperature=temperature, **kwargs)
 
         def embed(self, texts: list[str]) -> list[list[float]]:

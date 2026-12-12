@@ -313,7 +313,21 @@ class YamlRecipe(Recipe):
                 res_data: Any,
                 _exp_txt: Optional[str] = expect_text,
                 _exp_loc: Union[str, dict[str, Any], None] = expect_loc,
+                _action_name: str = s_spec.action,
             ) -> bool:
+                if res_data is False:
+                    return False
+                if _action_name == "goto":
+                    try:
+                        cur = sess.page.url or ""
+                    except Exception:
+                        cur = ""
+                    if not cur or cur.startswith("about:blank"):
+                        return False
+                if _action_name == "download" and isinstance(res_data, (str, Path)):
+                    p = Path(str(res_data))
+                    if not p.is_file() or p.stat().st_size == 0:
+                        return False
                 if _exp_txt:
                     body_txt = await sess.page.evaluate(
                         "() => document.body ? (document.body.innerText || '') : ''"
@@ -330,7 +344,7 @@ class YamlRecipe(Recipe):
                 Step(
                     name=s_spec.name,
                     action_fn=_make_action,
-                    check_fn=_make_check if (expect_text or expect_loc) else None,
+                    check_fn=_make_check,
                     max_retries=s_spec.max_retries,
                     fallback_goal=_render_template(s_spec.fallback_goal, tpl_vars) if s_spec.fallback_goal else None,
                     risk_hint=risk_hint if risk_hint.level != RiskLevel.SAFE else None,

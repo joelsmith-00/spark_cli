@@ -109,5 +109,15 @@ class Recipe(ABC):
         result: RecipeResult,
         session: BrowserSession,
     ) -> bool:
-        """Optional post-execution verification hook."""
-        return result.success
+        """Post-execution verification hook ensuring reported output artifacts exist."""
+        if not result.success:
+            return False
+        from pathlib import Path
+
+        for fpath in result.files:
+            if not fpath:
+                continue
+            p = Path(fpath)
+            if not p.is_file() or p.stat().st_size == 0:
+                return False
+        return True

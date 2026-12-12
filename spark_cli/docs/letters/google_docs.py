@@ -831,6 +831,38 @@ async def execute_google_docs_build(
             )
         return msg
 
+    async def _check_wait_editor(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+        page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+        return (await _find_title_input(page, state=state)) is not None or await _focus_docs_editor(page)
+
+    async def _check_format(_sess: BrowserSession, _state: dict[str, Any], res: Any) -> bool:
+        return bool(res)
+
+    async def _check_autosave(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+        page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+        saving_loc = page.get_by_text("Saving...", exact=False).first
+        if await saving_loc.count() > 0 and await saving_loc.is_visible():
+            return False
+        return bool(page.url) and not page.url.startswith("about:blank")
+
+    async def _check_capture_url(_sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+        return bool(str(state.get("doc_url") or "").strip())
+
+    async def _check_download(_sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+        files = state.get("downloaded_files") or []
+        if not files:
+            return False
+        return all(Path(f).is_file() and Path(f).stat().st_size > 0 for f in files)
+
+    async def _check_verify_docx(_sess: BrowserSession, state: dict[str, Any], res: Any) -> bool:
+        if "mismatch" in str(res or "").lower():
+            return False
+        docx_raw = state.get("docx_path")
+        if docx_raw:
+            p = Path(str(docx_raw))
+            return p.is_file() and p.stat().st_size > 0
+        return True
+
     if resume_from_download and resume_doc_url:
         steps = [
             Step(
@@ -843,18 +875,21 @@ async def execute_google_docs_build(
             Step(
                 name="Wait for editor ready",
                 action_fn=_step_wait_editor,
+                check_fn=_check_wait_editor,
                 max_retries=2,
                 allow_fallback=False,
             ),
             Step(
                 name="Download Word (.docx) & PDF",
                 action_fn=_step_download,
+                check_fn=_check_download,
                 max_retries=2,
                 fallback_goal="Open File > Download and download Microsoft Word (.docx) / PDF",
             ),
             Step(
                 name="Verify downloaded .docx",
                 action_fn=_step_verify_docx,
+                check_fn=_check_verify_docx,
                 max_retries=0,
             ),
         ]
@@ -870,6 +905,7 @@ async def execute_google_docs_build(
             Step(
                 name="Wait for editor ready",
                 action_fn=_step_wait_editor,
+                check_fn=_check_wait_editor,
                 max_retries=2,
                 fallback_goal="Wait until the Google Docs document editor and title box are visible",
             ),
@@ -893,6 +929,7 @@ async def execute_google_docs_build(
             Step(
                 name="Apply minimal formatting",
                 action_fn=_step_format,
+                check_fn=_check_format,
                 max_retries=1,
                 fallback_goal="Ensure left alignment and bold formatting on the Subject/Heading line",
                 optional=True,
@@ -900,24 +937,28 @@ async def execute_google_docs_build(
             Step(
                 name="Wait for autosave",
                 action_fn=_step_wait_autosave,
+                check_fn=_check_autosave,
                 max_retries=2,
                 fallback_goal="Wait until 'Saved to Drive' appears in the Docs header",
             ),
             Step(
                 name="Capture Google Docs URL",
                 action_fn=_step_capture_url,
+                check_fn=_check_capture_url,
                 max_retries=2,
                 fallback_goal="Read the active browser URL (do not open Share dialog)",
             ),
             Step(
                 name="Download Word (.docx) & PDF",
                 action_fn=_step_download,
+                check_fn=_check_download,
                 max_retries=2,
                 fallback_goal="Open File > Download and download Microsoft Word (.docx) / PDF",
             ),
             Step(
                 name="Verify downloaded .docx",
                 action_fn=_step_verify_docx,
+                check_fn=_check_verify_docx,
                 max_retries=0,
             ),
         ]

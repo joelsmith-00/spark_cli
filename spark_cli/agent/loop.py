@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+from pathlib import Path
+import re
 import sys
 import time
 from typing import Any, Optional
@@ -332,6 +334,7 @@ async def run_task(
     remembered_caution_kinds: set[str] = set()
     seen_hosts: set[str] = set()
     downloads_count = 0
+    extracted_results: list[str] = []
 
     steps_taken = 0
     final_success = False
@@ -380,6 +383,14 @@ async def run_task(
         if start_target:
             final_url = await active_session.goto(start_target)
             dashboard.set_url(final_url)
+            if (
+                len(plan.subgoals) > 1
+                and plan.current_index == 0
+                and re.match(r"^\s*(?:open|navigate|visit|go\s+to|load)\b", plan.subgoals[0], re.I)
+            ):
+                plan.mark_done(1)
+                dashboard.set_plan(plan)
+                guard.mark_action_done(f"Opened {final_url}")
         elif not owns_session:
             # Caller supplied an active BrowserSession (e.g. recipe step fallback):
             # keep its current page & DOM state rather than navigating or prompting.
@@ -481,6 +492,13 @@ async def run_task(
                     )
                     dashboard.finish_step(1, ff_res.message, "ok", ff_dur)
                     submit_btn = post_ff_snap.find_submit_button()
+                    has_submit_or_nav = bool(
+                        re.search(
+                            r"\b(submit|send|confirm|finish|complete|checkout|book|register|apply|next|continue|wizard|step\s*2)\b",
+                            task or "",
+                            re.I,
+                        )
+                    )
                     if submit_btn is not None and "submit" in (task or "").lower():
                         plan.subgoals = [
                             "Fill form fields",
@@ -489,6 +507,17 @@ async def run_task(
                         ]
                         plan.completed = {0}
                         plan.current_index = 1
+                        dashboard.set_plan(plan)
+                    elif ff_res.ok and not has_submit_or_nav:
+                        for _idx in range(1, len(plan.subgoals) + 1):
+                            plan.mark_done(_idx)
+                        plan.current_index = len(plan.subgoals)
+                        dashboard.set_plan(plan)
+                        final_success = True
+                        loop_completed = True
+                        final_url = post_ff_snap.url
+                        final_text = ff_res.message
+                        start_step = effective_max_steps + 1
                     else:
                         while (
                             len(plan.subgoals) > 1
@@ -504,7 +533,7 @@ async def run_task(
                                 plan.mark_done(plan.current_index + 1)
                             else:
                                 break
-                    dashboard.set_plan(plan)
+                        dashboard.set_plan(plan)
 
         for step_num in range(start_step, effective_max_steps + 1):
             # Kill switch & time-limit guards (Stage 6)
@@ -785,7 +814,7 @@ async def run_task(
                         dur_s,
                         screenshot_jpeg=fin_snap.screenshot_jpeg,
                     )
-                    for _idx in range(len(plan.subgoals)):
+                    for _idx in range(1, len(plan.subgoals) + 1):
                         plan.mark_done(_idx)
                     plan.current_index = len(plan.subgoals)
                     dashboard.set_plan(plan)
@@ -1012,7 +1041,7 @@ async def run_task(
                     out_console.print(f"[{CYAN}][{step_num}][/] {icon} {desc} [{GREEN}]✔[/]")
                 continue
 
-            # FinishAction + silent finish guard (skip LLM verify when clear page confirmation exists)
+            # FinishAction + artifact/subgoal/silent finish guard
             if isinstance(parsed_action, FinishAction):
                 snap_low = (snapshot.visible_text or "").lower()
                 url_low = (snapshot.url or "").lower()
@@ -1022,13 +1051,48 @@ async def run_task(
                     or "form submitted" in snap_low
                     or "submitted!" in snap_low
                 )
+                task_low = (task or "").lower()
+                requires_dl = bool(
+                    re.search(r"\bdownload\b", task_low)
+                    and not re.search(r"\bwithout\s+download", task_low)
+                )
+                has_verified_dl = any(
+                    Path(f).is_file() and Path(f).stat().st_size > 0
+                    for f in files_collected
+                )
+                if parsed_action.success and requires_dl and not has_verified_dl and guard.finish_rejections < 5:
+                    guard.finish_rejections += 1
+                    why_dl = "Required download artifact has not been saved to disk yet. Perform DownloadAction first."
+                    warning = f"Finish rejected: {why_dl}"
+                    reject_res = ActionResult(
+                        ok=False,
+                        message=f"Finish rejected: {why_dl}",
+                        new_url=snapshot.url,
+                        changed=False,
+                    )
+                    dur_s = time.monotonic() - step_start
+                    recent_actions.append(f"{step_num}. finish rejected -> missing download file")
+                    logger.log_step(
+                        step_num, snapshot, prompt_text, raw_output, parsed_action, reject_res, dur_s
+                    )
+                    dashboard.finish_step(step_num, "Finish deferred: missing download", "fail", dur_s)
+                    if not dashboard.use_live:
+                        out_console.print(f"[{CYAN}][{step_num}][/] {icon} Finish deferred: missing download")
+                    continue
+
                 if parsed_action.success and guard.finish_rejections < 2 and not clear_outcome:
+                    done_ctx = list(guard.done_so_far_items())
+                    if len(plan.subgoals) > 1 and plan.current_index < len(plan.subgoals) - 1:
+                        done_ctx.append(
+                            f"Pending sub-goal [{plan.current_index + 1}/{len(plan.subgoals)}]: "
+                            f"{plan.current_subgoal()}"
+                        )
                     is_done, why = await verify_finish(
                         task,
                         snapshot,
                         parsed_action.result,
                         helper_provider,
-                        done_so_far=guard.done_so_far_items(),
+                        done_so_far=done_ctx,
                     )
                     if not is_done:
                         guard.finish_rejections += 1
@@ -1127,23 +1191,78 @@ async def run_task(
                 warning = res.message
                 final_url = snapshot.url
             else:
-                # Execute standard browser action
-                if get_current_job_id():
-                    from spark_cli.jobs.safety import append_job_step_log, get_job_rate_limiter
+                # Enforce "without paying / without checkout" negative constraints before executing ClickAction
+                forbids_pay = bool(
+                    re.search(
+                        r"\b(?:without|do\s+not|don't|never)\s+(?:pay(?:ing)?|checkout|checking\s+out|buying|purchasing|placing\s+order)\b",
+                        task or "",
+                        re.I,
+                    )
+                )
+                blocked_pay_click = False
+                if forbids_pay and isinstance(parsed_action, ClickAction):
+                    clk_el = snapshot.get_element(parsed_action.id)
+                    if clk_el and re.search(
+                        r"\b(checkout|check\s*out|pay\s*now|place\s*order|buy\s*now|purchase|complete\s*payment)\b",
+                        clk_el.label or "",
+                        re.I,
+                    ):
+                        blocked_pay_click = True
+                        res = ActionResult(
+                            ok=False,
+                            changed=False,
+                            message=(
+                                "Refused: task explicitly forbids checkout or payment. "
+                                "Verify cart state and call finish."
+                            ),
+                            new_url=snapshot.url,
+                        )
+                        final_url = snapshot.url
+                        warning = res.message
 
-                    rl = get_job_rate_limiter()
-                    if rl is not None:
-                        await rl.wait_turn(extract_host(snapshot.url))
-                    append_job_step_log(get_current_job_id(), f"Step {step_num}: {desc}")
-                res = await execute(parsed_action, active_session, snapshot)
-                final_url = res.new_url or active_session.page.url
-                dashboard.set_url(final_url)
+                if not blocked_pay_click:
+                    # Execute standard browser action
+                    if get_current_job_id():
+                        from spark_cli.jobs.safety import append_job_step_log, get_job_rate_limiter
 
+                        rl = get_job_rate_limiter()
+                        if rl is not None:
+                            await rl.wait_turn(extract_host(snapshot.url))
+                        append_job_step_log(get_current_job_id(), f"Step {step_num}: {desc}")
+                    res = await execute(parsed_action, active_session, snapshot)
+                    final_url = res.new_url or active_session.page.url
+                    dashboard.set_url(final_url)
+
+                # Deterministic per-action post-conditions
                 if res.ok and isinstance(parsed_action, DownloadAction):
-                    downloads_count += 1
-                if res.ok and isinstance(parsed_action, (DownloadAction, UploadFileAction)):
+                    dl_path = Path(str(res.data)) if isinstance(res.data, str) and res.data else None
+                    if dl_path is None or not dl_path.is_file() or dl_path.stat().st_size == 0:
+                        res = ActionResult(
+                            ok=False,
+                            changed=False,
+                            message="Post-condition failed: downloaded file missing or empty on disk.",
+                            new_url=final_url,
+                        )
+                    else:
+                        downloads_count += 1
+                        if str(dl_path) not in files_collected:
+                            files_collected.append(str(dl_path))
+                        guard.mark_action_done(f"Downloaded {dl_path.name}")
+                elif res.ok and isinstance(parsed_action, UploadFileAction):
                     if isinstance(res.data, str) and res.data not in files_collected:
                         files_collected.append(res.data)
+                elif res.ok and isinstance(parsed_action, ExtractAction):
+                    ext_str = str(res.data or "").strip()
+                    if not ext_str:
+                        res = ActionResult(
+                            ok=False,
+                            changed=False,
+                            message="Post-condition failed: extracted content was empty.",
+                            new_url=final_url,
+                        )
+                    else:
+                        extracted_results.append(ext_str)
+                        guard.mark_action_done(f"Extracted {parsed_action.what}")
 
                 if res.ok and isinstance(parsed_action, TypeAction):
                     el = snapshot.get_element(parsed_action.id)
@@ -1248,7 +1367,7 @@ async def run_task(
                             dur_s,
                             screenshot_jpeg=after_snap.screenshot_jpeg,
                         )
-                        for _idx in range(len(plan.subgoals)):
+                        for _idx in range(1, len(plan.subgoals) + 1):
                             plan.mark_done(_idx)
                         plan.current_index = len(plan.subgoals)
                         dashboard.set_plan(plan)
@@ -1259,7 +1378,53 @@ async def run_task(
                             )
                         break
 
-            # Loop-owned sub-goal verification (skip extra LLM call on clear URL advance or unchanged step)
+            # Auto-finish extraction-only tasks or repeated identical non-empty extracts (prevent 40-step Extract loops)
+            if (
+                res.ok
+                and isinstance(parsed_action, ExtractAction)
+                and extracted_results
+            ):
+                is_extract_only = bool(
+                    re.search(r"\b(extract|scrape|read|list|summarize|table)\b", task or "", re.I)
+                    and not re.search(
+                        r"\b(fill|submit|click|download|buy|add\s+to\s+cart|wizard|step\s*2|form|search|open\s+the\s+second|enter|type|select|pick|tick)\b",
+                        task or "",
+                        re.I,
+                    )
+                )
+                if is_extract_only or (len(extracted_results) >= 2 and after_snap.content_hash == snapshot.content_hash and after_snap.url == snapshot.url):
+                    final_success = True
+                    loop_completed = True
+                    final_url = after_snap.url
+                    final_text = extracted_results[-1][:1500]
+                    dur_s = time.monotonic() - step_start
+                    logged_ext_res = ActionResult(
+                        ok=True,
+                        changed=False,
+                        message=f"loop-completed: {final_text}",
+                        new_url=final_url,
+                        data=extracted_results[-1],
+                    )
+                    logger.log_step(
+                        step_num,
+                        snapshot,
+                        prompt_text,
+                        raw_output,
+                        parsed_action,
+                        logged_ext_res,
+                        dur_s,
+                        screenshot_jpeg=after_snap.screenshot_jpeg,
+                    )
+                    for _idx in range(1, len(plan.subgoals) + 1):
+                        plan.mark_done(_idx)
+                    plan.current_index = len(plan.subgoals)
+                    dashboard.set_plan(plan)
+                    dashboard.finish_step(step_num, "Loop-completed (extract)", "ok", dur_s)
+                    if not dashboard.use_live:
+                        out_console.print(f"[{CYAN}][{step_num}][/] [{GREEN}]✔ Loop-completed (extract)[/]")
+                    break
+
+            # Loop-owned sub-goal verification & deterministic post-condition advance
             if (
                 len(plan.subgoals) > 1
                 and plan.current_index < len(plan.subgoals) - 1
@@ -1271,8 +1436,23 @@ async def run_task(
                 elif (
                     res.ok
                     and res.changed
+                    and after_snap.content_hash != snapshot.content_hash
+                    and isinstance(parsed_action, (ClickAction, TypeAction, SelectAction, DownloadAction))
+                ):
+                    plan.mark_done(plan.current_index + 1)
+                    dashboard.set_plan(plan)
+                elif (
+                    res.ok
+                    and res.changed
                     and isinstance(parsed_action, ClickAction)
                     and cur_sub_now.startswith(f"Click [{parsed_action.id}]")
+                ):
+                    plan.mark_done(plan.current_index + 1)
+                    dashboard.set_plan(plan)
+                elif (
+                    res.ok
+                    and isinstance(parsed_action, WaitAction)
+                    and re.match(r"^\s*wait\b", cur_sub_now, re.I)
                 ):
                     plan.mark_done(plan.current_index + 1)
                     dashboard.set_plan(plan)

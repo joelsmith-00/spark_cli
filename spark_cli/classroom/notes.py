@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Any, Callable, Optional, Sequence
 
 from pypdf import PdfReader
@@ -30,6 +31,14 @@ from spark_cli.index.extract import (
 from spark_cli.index.scanner import build_index
 from spark_cli.providers.base import BaseProvider
 from spark_cli.providers.factory import get_provider
+from spark_cli.rag.grounded import (
+    GroundedSource,
+    _call_with_timeout,
+    analyze_grounded_summary,
+    is_fake_provider,
+    resolve_fast_provider,
+    verify_and_prune_grounded,
+)
 from spark_cli.rag.store import RAGStore
 from spark_cli.safety.audit import log_audit_event
 from spark_cli.safety.injection import detect_and_strip_injection
@@ -336,7 +345,10 @@ def ask_class_notes(
     class_name: Optional[str] = None,
     k: int = 5,
     provider: Optional[BaseProvider] = None,
+    fast_provider: Optional[BaseProvider] = None,
+    chunk_timeout_s: float = 45.0,
     store: Optional[RAGStore] = None,
+    console: Optional[Console] = None,
 ) -> dict[str, Any]:
     """Answer a question strictly from ingested class notes with file+page/slide citations."""
     cfg = load_config()
@@ -360,12 +372,14 @@ def ask_class_notes(
     if not relevant:
         return {
             "found": False,
+            "grounded": False,
             "answer": "Not in your notes — no relevant passages were found in the ingested class notes.",
             "citations": [],
         }
 
     context_blocks = []
     citations: list[dict[str, Any]] = []
+    grounded_sources: list[GroundedSource] = []
     for idx, h in enumerate(relevant, 1):
         loc = h["location"] or f"page {h['page']}"
         context_blocks.append(f"[{idx}] {h['source']} ({loc}):\n{h['document']}")
@@ -379,33 +393,111 @@ def ask_class_notes(
                 "snippet": h["document"][:140].replace("\n", " "),
             }
         )
+        grounded_sources.append(
+            GroundedSource(
+                label=str(h["filename"] or h["source"]),
+                location=str(loc),
+                text=f"{h['source']} {h['filename']} {loc}\n{h['document']}",
+            )
+        )
 
-    reply = active_provider.chat(
-        [
-            {
-                "role": "system",
-                "content": (
-                    "Answer the question ONLY using the provided class notes excerpts. "
-                    "Cite the exact file path and page/slide for each claim. "
-                    "If the excerpts do not contain the answer, reply exactly: 'Not in your notes.'"
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"Question: {question}\n\nNotes Excerpts:\n" + "\n\n".join(context_blocks),
-            },
-        ]
+    fast = resolve_fast_provider(active_provider, fast_provider=fast_provider, config=cfg)
+    step_timings: list[dict[str, Any]] = []
+    partial = False
+
+    t0 = time.monotonic()
+    reply, timed_out, err = _call_with_timeout(
+        lambda: active_provider.chat(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "Answer the question ONLY using the provided class notes excerpts. "
+                        "Cite the exact file path and page/slide for each claim. "
+                        "Never guess or invent information. "
+                        "If the excerpts do not contain the answer, reply exactly: 'Not in your notes.'"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Question: {question}\n\nNotes Excerpts:\n" + "\n\n".join(context_blocks),
+                },
+            ]
+        ),
+        chunk_timeout_s,
     )
+    elapsed = time.monotonic() - t0
+    step_timings.append(
+        {
+            "step": "notes_ask",
+            "model": getattr(active_provider, "model", getattr(active_provider, "name", "main")),
+            "elapsed_s": round(elapsed, 3),
+            "status": "timeout" if timed_out else ("error" if err else "ok"),
+        }
+    )
+
+    if timed_out:
+        partial = True
+        ans = (
+            f"Partial excerpts (timed out) from {citations[0]['source']} ({citations[0]['location']}): "
+            f"{citations[0]['snippet']}"
+        )
+        return {
+            "found": True,
+            "grounded": True,
+            "partial": True,
+            "answer": ans,
+            "citations": citations,
+            "step_timings": step_timings,
+        }
+
     ans = (reply or "").strip()
-    if not ans or "not in your notes" in ans.lower():
-        if "not in your notes" in ans.lower():
-            return {"found": False, "answer": "Not in your notes.", "citations": []}
+    if not ans or "not in your notes" in ans.lower() or "not found in the source" in ans.lower():
+        if "not in your notes" in ans.lower() or "not found in the source" in ans.lower():
+            return {
+                "found": False,
+                "grounded": False,
+                "answer": "Not in your notes — not found in the source.",
+                "citations": [],
+                "step_timings": step_timings,
+            }
         ans = f"Based on your notes ({citations[0]['source']}, {citations[0]['location']}): {citations[0]['snippet']}"
+
+    do_llm = not is_fake_provider(fast) or fast is not active_provider
+    kept, removed = verify_and_prune_grounded(
+        [ans],
+        grounded_sources,
+        fast_provider=fast,
+        run_llm_check=do_llm,
+        chunk_timeout_s=min(chunk_timeout_s, 30.0),
+        console=console,
+        step_timings=step_timings,
+    )
+    if not kept:
+        return {
+            "found": False,
+            "grounded": False,
+            "answer": "Not in your notes — not found in the source.",
+            "citations": [],
+            "removed_claims": removed,
+            "step_timings": step_timings,
+        }
+
+    final_ans = kept[0]
+    cite_preview = ", ".join(f"[{c['filename']} ({c['location']})]" for c in citations[:3])
+    if citations and not any(
+        c["filename"] in final_ans or c["source"] in final_ans for c in citations
+    ):
+        final_ans = f"{final_ans}\nSources: {cite_preview}"
 
     return {
         "found": True,
-        "answer": ans,
+        "grounded": True,
+        "partial": partial,
+        "answer": final_ans,
         "citations": citations,
+        "removed_claims": removed,
+        "step_timings": step_timings,
     }
 
 
@@ -415,9 +507,12 @@ def summarize_notes(
     fmt: str = "md",
     out: Optional[str | Path] = None,
     provider: Optional[BaseProvider] = None,
+    fast_provider: Optional[BaseProvider] = None,
+    chunk_timeout_s: float = 45.0,
     store: Optional[RAGStore] = None,
+    console: Optional[Console] = None,
 ) -> dict[str, Any]:
-    """Generate a 1-page revision summary (.docx or .md) from a notes file or ingested topic."""
+    """Generate a grounded 1-page revision summary (.docx or .md) from a notes file or ingested topic."""
     cfg = load_config()
     active_provider = provider or get_provider(cfg, warn_on_fallback=False)
     rag_store = store or RAGStore()
@@ -426,6 +521,7 @@ def summarize_notes(
     source_text = ""
     title_hint = cleaned
     src_ref = cleaned
+    grounded_sources: list[GroundedSource] = []
 
     cand_path = Path(cleaned).expanduser()
     if cand_path.exists() and cand_path.is_file():
@@ -434,6 +530,7 @@ def summarize_notes(
         _, _, source_text = detect_and_strip_injection(res.text)
         title_hint = safe_file.stem
         src_ref = str(safe_file)
+        grounded_sources.append(GroundedSource(label=safe_file.name, location=str(safe_file), text=source_text))
     else:
         hits = _query_class_notes(
             cleaned,
@@ -446,33 +543,86 @@ def summarize_notes(
             raise ValueError(f"Not in your notes: no material found matching '{cleaned}'.")
         source_text = "\n\n".join(f"[{h['filename']} {h['location']}]\n{h['document']}" for h in relevant)
         src_ref = ", ".join(dict.fromkeys(h["source"] for h in relevant))
+        for h in relevant:
+            grounded_sources.append(
+                GroundedSource(
+                    label=str(h["filename"] or h["source"]),
+                    location=str(h["location"] or f"page {h['page']}"),
+                    text=str(h["document"]),
+                )
+            )
 
-    schema = {
-        "type": "object",
-        "properties": {
-            "title": {"type": "string"},
-            "overview": {"type": "string"},
-            "key_points": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-            "takeaways": {"type": "array", "items": {"type": "string"}},
-        },
-        "required": ["title", "overview", "key_points"],
-    }
-    raw = active_provider.chat_json(
-        [
-            {
-                "role": "system",
-                "content": "Create a concise 1-page revision summary JSON strictly from the provided class notes.",
+    fast = resolve_fast_provider(active_provider, fast_provider=fast_provider, config=cfg)
+    step_timings: list[dict[str, Any]] = []
+
+    if len(source_text) > 2000:
+        gres = analyze_grounded_summary(
+            grounded_sources,
+            title=f"Revision Summary: {title_hint}",
+            main_provider=active_provider,
+            fast_provider=fast,
+            config=cfg,
+            chunk_timeout_s=chunk_timeout_s,
+            console=console,
+        )
+        title = f"Revision Summary: {title_hint}"
+        overview = gres.overview
+        key_points = gres.bullets or ([overview] if overview else [])
+        takeaways = gres.takeaways
+        step_timings.extend(gres.step_timings)
+    else:
+        schema = {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "overview": {"type": "string"},
+                "key_points": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                "takeaways": {"type": "array", "items": {"type": "string"}},
             },
-            {"role": "user", "content": source_text[:18000]},
-        ],
-        schema,
-        0.1,
-    )
-    data = _parse_dict_tolerantly(raw) or {}
-    title = str(data.get("title") or f"Revision Summary: {title_hint}").strip()
-    overview = str(data.get("overview") or "").strip()
-    key_points = [str(x).strip() for x in (data.get("key_points") or []) if str(x).strip()]
-    takeaways = [str(x).strip() for x in (data.get("takeaways") or []) if str(x).strip()]
+            "required": ["title", "overview", "key_points"],
+        }
+        raw, timed_out, err = _call_with_timeout(
+            lambda: active_provider.chat_json(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Create a concise 1-page revision summary JSON strictly from the provided class notes. "
+                            "Include only facts grounded in the notes."
+                        ),
+                    },
+                    {"role": "user", "content": source_text[:18000]},
+                ],
+                schema,
+                0.1,
+            ),
+            chunk_timeout_s,
+        )
+        if timed_out or not raw:
+            title = f"Revision Summary: {title_hint}"
+            overview = f"Partial notes excerpt ({src_ref}): {source_text[:300]}"
+            key_points = [overview]
+            takeaways = []
+        else:
+            data = _parse_dict_tolerantly(raw) or {}
+            title = str(data.get("title") or f"Revision Summary: {title_hint}").strip()
+            overview = str(data.get("overview") or "").strip()
+            key_points = [str(x).strip() for x in (data.get("key_points") or []) if str(x).strip()]
+            takeaways = [str(x).strip() for x in (data.get("takeaways") or []) if str(x).strip()]
+
+            do_llm = not is_fake_provider(fast) or fast is not active_provider
+            kept_ov, _ = verify_and_prune_grounded(
+                [overview] if overview else [], grounded_sources, fast_provider=fast, run_llm_check=do_llm
+            )
+            kept_kp, _ = verify_and_prune_grounded(
+                key_points, grounded_sources, fast_provider=fast, run_llm_check=False
+            )
+            kept_tw, _ = verify_and_prune_grounded(
+                takeaways, grounded_sources, fast_provider=fast, run_llm_check=False
+            )
+            overview = kept_ov[0] if kept_ov else (kept_kp[0] if kept_kp else "Not in your notes.")
+            key_points = kept_kp or ([overview] if overview != "Not in your notes." else [])
+            takeaways = kept_tw
 
     fmt_clean = fmt.strip().lower()
     if fmt_clean not in ("docx", "md"):
@@ -526,9 +676,18 @@ def summarize_notes(
             lines.append("")
         out_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
+    if not out_path.is_file() or out_path.stat().st_size == 0:
+        raise RuntimeError(f"Summary artifact was not created at {out_path}")
+
     if out_path.parent.resolve() != (get_outputs_dir() / "notes").resolve():
         save_output_mirror(out_path, category="notes")
-    return {"title": title, "output": str(out_path), "format": fmt_clean, "sources": src_ref}
+    return {
+        "title": title,
+        "output": str(out_path),
+        "format": fmt_clean,
+        "sources": src_ref,
+        "step_timings": step_timings,
+    }
 
 
 async def quiz_from_class_notes(

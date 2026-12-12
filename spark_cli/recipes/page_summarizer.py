@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from rich.console import Console
@@ -16,6 +17,13 @@ from spark_cli.browser.session import BrowserSession
 from spark_cli.config import SparkConfig, get_outputs_dir, load_config
 from spark_cli.providers.base import BaseProvider
 from spark_cli.providers.factory import get_provider
+from spark_cli.rag.grounded import (
+    GroundedSource,
+    analyze_grounded_summary,
+    is_fake_provider,
+    resolve_fast_provider,
+    verify_and_prune_grounded,
+)
 from spark_cli.recipes.base import Recipe, RecipeInput, RecipeResult
 from spark_cli.recipes.steps import Step, execute_recipe_steps
 from spark_cli.safety.policy import extract_host
@@ -127,15 +135,47 @@ class PageSummarizerRecipe(Recipe):
         url: str,
         title: str,
         provider: BaseProvider,
+        *,
+        fast_provider: Optional[BaseProvider] = None,
+        config: Optional[SparkConfig] = None,
+        console: Optional[Console] = None,
     ) -> tuple[list[str], str]:
-        """Run one forced-JSON LLM call to produce 5 bullet points and a takeaway."""
-        trimmed = redact_secrets(page_text)[:3200]
+        """Run grounded summarization with map-reduce on long pages and self-check pruning."""
+        clean_text = redact_secrets(page_text or "").strip()
+        src = GroundedSource(label=title or url, location=url, text=clean_text)
+
+        if len(clean_text) > 1800:
+            res = await asyncio.to_thread(
+                analyze_grounded_summary,
+                [src],
+                title or url,
+                provider,
+                fast_provider=fast_provider,
+                config=config,
+                console=console,
+            )
+            if not res.grounded:
+                return ["Not found in the source."], "Not found in the source."
+            bullets = list(res.bullets) if res.bullets else ([res.overview] if res.overview else [])
+            while len(bullets) < 5 and res.takeaways:
+                for tw in res.takeaways:
+                    if tw not in bullets:
+                        bullets.append(tw)
+                        break
+                else:
+                    break
+            bullets = bullets[:5] or ["Not found in the source."]
+            takeaway = res.overview or bullets[0]
+            return bullets, takeaway
+
+        trimmed = clean_text[:1800]
         messages = [
             {
                 "role": "system",
                 "content": (
                     "Summarize the web page text strictly from facts inside <page>. "
-                    "Return JSON with exactly 5 short bullet strings in `bullets` and one concise sentence in `takeaway`."
+                    "Cite the page only using observed details; never invent facts or numbers. "
+                    "Return JSON with up to 5 short bullet strings in `bullets` and one concise sentence in `takeaway`."
                 ),
             },
             {
@@ -152,7 +192,33 @@ class PageSummarizerRecipe(Recipe):
             SUMMARY_JSON_SCHEMA,
             0.2,
         )
-        return _parse_summary_json(raw, trimmed)
+        bullets, takeaway = _parse_summary_json(raw, trimmed)
+        if clean_text:
+            fast = resolve_fast_provider(provider, fast_provider=fast_provider, config=config)
+            do_llm = not is_fake_provider(fast) or fast is not provider
+            kept_b, _ = await asyncio.to_thread(
+                verify_and_prune_grounded,
+                bullets,
+                [src],
+                fast,
+                do_llm,
+                30.0,
+                console,
+            )
+            kept_t, _ = await asyncio.to_thread(
+                verify_and_prune_grounded,
+                [takeaway],
+                [src],
+                fast,
+                False,
+            )
+            if kept_b or kept_t:
+                bullets = kept_b or [kept_t[0]]
+                takeaway = kept_t[0] if kept_t else bullets[0]
+            else:
+                bullets = ["Not found in the source."]
+                takeaway = "Not found in the source."
+        return bullets, takeaway
 
     async def execute(
         self,
@@ -176,6 +242,10 @@ class PageSummarizerRecipe(Recipe):
             state["final_url"] = final_url
             return final_url
 
+        async def _check_goto(sess: BrowserSession, state: dict[str, Any], data: Any) -> bool:
+            cur = str(data or state.get("final_url") or "")
+            return bool(cur) and not cur.startswith("about:blank")
+
         async def _step_extract(sess: BrowserSession, state: dict[str, Any]) -> str:
             extracted_txt, _ = await _extract_from_page(sess.page, "text")
             state["page_title"] = await sess.page.title()
@@ -188,28 +258,36 @@ class PageSummarizerRecipe(Recipe):
         async def _step_summarize_and_save(sess: BrowserSession, state: dict[str, Any]) -> str:
             page_text = str(state.get("page_text", "")).strip()
             page_title = str(state.get("page_title", "")).strip() or target_url
+            resolved_url = str(state.get("final_url", target_url))
             if spec.get("bullets") and spec.get("takeaway"):
                 bullets = list(spec["bullets"])[:5]
                 takeaway = str(spec["takeaway"])
             else:
                 bullets, takeaway = await self._summarize_text(
-                    page_text, state.get("final_url", target_url), page_title, active_provider
+                    page_text,
+                    resolved_url,
+                    page_title,
+                    active_provider,
+                    config=cfg,
+                    console=ui,
                 )
 
-            domain = (extract_host(state.get("final_url", target_url)) or "page").replace(":", "_")
+            domain = (extract_host(resolved_url) or "page").replace(":", "_")
             date_str = datetime.now().strftime("%Y-%m-%d")
             out_dir = get_outputs_dir() / "summaries"
             out_dir.mkdir(parents=True, exist_ok=True)
             out_file = out_dir / f"{domain}-{date_str}.md"
 
+            cite_tag = f"[{redact_secrets(page_title)} ({resolved_url})]"
             md_lines = [
                 f"# Summary: {redact_secrets(page_title)}",
                 "",
-                f"- **URL:** {state.get('final_url', target_url)}",
+                f"- **URL:** {resolved_url}",
+                f"- **Citation:** {cite_tag}",
                 f"- **Date:** {date_str}",
                 "",
                 "## Key Points",
-                *[f"- {redact_secrets(b)}" for b in bullets],
+                *[f"- {redact_secrets(b)} {cite_tag}" if cite_tag not in b else f"- {redact_secrets(b)}" for b in bullets],
                 "",
                 "## Takeaway",
                 redact_secrets(takeaway),
@@ -219,12 +297,21 @@ class PageSummarizerRecipe(Recipe):
             state["output_path"] = str(out_file)
             state["bullets"] = bullets
             state["takeaway"] = takeaway
+            state["citations"] = [cite_tag]
             return str(out_file)
+
+        async def _check_saved_md(sess: BrowserSession, state: dict[str, Any], data: Any) -> bool:
+            p = Path(str(data or state.get("output_path") or ""))
+            if not p.is_file() or p.stat().st_size == 0:
+                return False
+            content = p.read_text(encoding="utf-8", errors="ignore")
+            return "## Takeaway" in content and "## Key Points" in content
 
         steps = [
             Step(
                 name=f"Navigate to {target_url}",
                 action_fn=_step_goto,
+                check_fn=_check_goto,
                 max_retries=2,
                 fallback_goal=f"Open {target_url}",
             ),
@@ -238,6 +325,7 @@ class PageSummarizerRecipe(Recipe):
             Step(
                 name="Summarize & save markdown",
                 action_fn=_step_summarize_and_save,
+                check_fn=_check_saved_md,
                 max_retries=1,
             ),
         ]

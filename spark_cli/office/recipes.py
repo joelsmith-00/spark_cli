@@ -29,6 +29,13 @@ from spark_cli.office.excel import from_rows
 from spark_cli.office.pptx import build_deck
 from spark_cli.office.word import read_docx, replace_docx_text
 from spark_cli.providers.base import BaseProvider
+from spark_cli.rag.grounded import (
+    GroundedSource,
+    analyze_grounded_summary,
+    is_fake_provider,
+    resolve_fast_provider,
+    verify_and_prune_grounded,
+)
 from spark_cli.recipes.base import Recipe, RecipeInput, RecipeResult
 from spark_cli.safety.audit import log_audit_event
 from spark_cli.safety.paths import check_path
@@ -192,7 +199,29 @@ class SummarizeDocumentRecipe(Recipe):
             "required": ["title", "overview", "key_points"],
         }
 
+        src_grounded = GroundedSource(
+            label=src_path.name,
+            location=src_path.suffix.lstrip(".") or "document",
+            text=doc_text,
+        )
+
         async def _build(feedback: str = "") -> dict[str, Any]:
+            if not feedback and len(doc_text) > 2000:
+                res = await asyncio.to_thread(
+                    analyze_grounded_summary,
+                    [src_grounded],
+                    f"Summary: {src_path.stem}",
+                    provider,
+                    console=out_console,
+                )
+                return {
+                    "title": f"Summary: {src_path.stem}",
+                    "overview": res.overview,
+                    "key_points": res.bullets or ([res.overview] if res.overview else []),
+                    "takeaways": res.takeaways,
+                    "citations": res.citations or [src_grounded.citation_tag()],
+                }
+
             extra = f"\nRevision instruction: {feedback}" if feedback else ""
             raw = await asyncio.to_thread(
                 provider.chat_json,
@@ -201,7 +230,7 @@ class SummarizeDocumentRecipe(Recipe):
                         "role": "system",
                         "content": (
                             "Produce a concise 1-page structured JSON summary of the provided document. "
-                            "Include only facts grounded in the document text."
+                            "Include only facts grounded in the document text; cite the file name."
                         ),
                     },
                     {
@@ -217,17 +246,44 @@ class SummarizeDocumentRecipe(Recipe):
             overview = str(data.get("overview") or "").strip()
             key_points = [str(x).strip() for x in (data.get("key_points") or []) if str(x).strip()]
             takeaways = [str(x).strip() for x in (data.get("takeaways") or []) if str(x).strip()]
-            if not key_points and overview:
-                key_points = [overview]
+
+            fast = resolve_fast_provider(provider)
+            do_llm = not is_fake_provider(fast) or fast is not provider
+            kept_ov, _ = await asyncio.to_thread(
+                verify_and_prune_grounded,
+                [overview] if overview else [],
+                [src_grounded],
+                fast,
+                do_llm,
+                30.0,
+                out_console,
+            )
+            kept_kp, _ = await asyncio.to_thread(
+                verify_and_prune_grounded, key_points, [src_grounded], fast, False
+            )
+            kept_tw, _ = await asyncio.to_thread(
+                verify_and_prune_grounded, takeaways, [src_grounded], fast, False
+            )
+            overview = kept_ov[0] if kept_ov else (kept_kp[0] if kept_kp else "Not found in the source.")
+            key_points = kept_kp or ([overview] if overview != "Not found in the source." else [])
+            takeaways = kept_tw
+
             return {
                 "title": title,
                 "overview": overview,
                 "key_points": key_points,
                 "takeaways": takeaways,
+                "citations": [src_grounded.citation_tag()],
             }
 
         def _render_md(obj: dict[str, Any]) -> str:
-            lines = [f"# {obj['title']}", f"Source: {src_path}", ""]
+            cites = obj.get("citations") or [src_grounded.citation_tag()]
+            lines = [
+                f"# {obj['title']}",
+                f"Source: {src_path}",
+                f"Citations: {', '.join(cites)}",
+                "",
+            ]
             if obj["overview"]:
                 lines.extend(["## Overview", obj["overview"], ""])
             if obj["key_points"]:
@@ -311,6 +367,9 @@ class SummarizeDocumentRecipe(Recipe):
                 sections,
                 out_path,
             )
+
+        if not out_path.is_file() or out_path.stat().st_size == 0:
+            raise RuntimeError(f"Summary artifact was not created at {out_path}")
 
         save_output_mirror(out_path, category="documents")
         log_audit_event("office", f"summarize_document({src_path} -> {out_path})", "CAUTION", "allowed", fmt)

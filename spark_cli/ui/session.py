@@ -174,23 +174,39 @@ def get_registered_slash_commands(*, use_cache: bool = True) -> dict[str, str]:
 
     merged = dict(SLASH_COMMANDS)
     try:
-        import click
-        import typer
         from spark_cli.main import app
 
-        root_cmd = typer.main.get_command(app)
-        commands_map = getattr(root_cmd, "commands", None)
-        if isinstance(commands_map, dict):
-            for cname, sub in commands_map.items():
-                slash_name = f"/{cname}"
-                if slash_name not in merged:
-                    help_lines = (getattr(sub, "help", "") or "").splitlines()
-                    raw_help = (
-                        sub.get_short_help_str(limit=72)
-                        if hasattr(sub, "get_short_help_str")
-                        else ""
-                    ) or (help_lines[0].strip() if help_lines else "")
-                    merged[slash_name] = raw_help or f"Run `spark {cname}`"
+        for cmd in getattr(app, "registered_commands", ()) or ():
+            cname = cmd.name or (
+                cmd.callback.__name__.replace("_", "-") if getattr(cmd, "callback", None) else ""
+            )
+            if not cname:
+                continue
+            slash_name = f"/{cname}"
+            if slash_name not in merged:
+                raw_doc = (
+                    getattr(cmd, "help", None)
+                    or getattr(cmd, "short_help", None)
+                    or (getattr(cmd.callback, "__doc__", "") if getattr(cmd, "callback", None) else "")
+                    or ""
+                )
+                first_line = next((ln.strip() for ln in raw_doc.splitlines() if ln.strip()), "")
+                merged[slash_name] = first_line[:72] or f"Run `spark {cname}`"
+
+        for grp in getattr(app, "registered_groups", ()) or ():
+            gname = getattr(grp, "name", None)
+            if not gname:
+                continue
+            slash_name = f"/{gname}"
+            if slash_name not in merged:
+                raw_doc = (
+                    getattr(grp, "help", None)
+                    or getattr(grp, "short_help", None)
+                    or (getattr(grp.typer_instance.info, "help", "") if getattr(grp, "typer_instance", None) else "")
+                    or ""
+                )
+                first_line = next((ln.strip() for ln in raw_doc.splitlines() if ln.strip()), "")
+                merged[slash_name] = first_line[:72] or f"Run `spark {gname}`"
     except Exception:
         pass
     with _SLASH_CACHE_LOCK:

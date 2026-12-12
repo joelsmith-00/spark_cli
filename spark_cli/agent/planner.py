@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any, Optional, Sequence
 
 from pydantic import BaseModel, Field
@@ -115,6 +116,11 @@ def _parse_plan_payload(raw: str, fallback_task: str, given_url: Optional[str]) 
     if not subgoals:
         return Plan(subgoals=[fallback_task], start_url=given_url)
 
+    # Filter out passive "Wait ..." sub-goals when concrete action sub-goals exist
+    non_wait = [g for g in subgoals if not re.match(r"^\s*wait\b", g, re.I)]
+    if non_wait:
+        subgoals = non_wait
+
     # Keep between 1 and 4 concise sub-goals
     trimmed_goals = [g[:120] for g in subgoals[:4]]
     return Plan(subgoals=trimmed_goals, start_url=suggested_url)
@@ -141,9 +147,9 @@ async def create_plan(
             "role": "system",
             "content": (
                 "Break the browser task into 1 to 4 concrete UI outcome sub-goals "
-                "(e.g. 'Fields filled', 'Color is Blue', 'Form is submitted'). "
-                "If the task asks to submit/send at the end, group field entries so the LAST sub-goal is always submitting the form. "
-                "Target URL is ALREADY open before step 1 so never add a Navigate/Go-to step for it. "
+                "(e.g. 'Type Spark in search box and click Search', 'Click Result 2', 'Submit form'). "
+                "If the task asks to search, enter, or type text before clicking, put typing FIRST. "
+                "Never emit 'Wait for ...' or 'Navigate to URL' sub-goals (target URL is already open). "
                 "Return JSON only: {\"subgoals\": [\"...\"], \"start_url\": \"https://...\" or null}."
             ),
         },

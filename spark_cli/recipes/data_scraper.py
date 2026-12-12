@@ -291,20 +291,38 @@ class DataScraperRecipe(Recipe):
             state["files"] = [str(csv_path), str(json_path)]
             return state["files"]
 
+        async def _check_goto(sess: BrowserSession, state: dict[str, Any], data: Any) -> bool:
+            cur = str(data or state.get("final_url") or "")
+            return bool(cur) and not cur.startswith("about:blank")
+
+        async def _check_extract(sess: BrowserSession, state: dict[str, Any], data: Any) -> bool:
+            return int(data or 0) > 0 and bool(state.get("rows"))
+
+        async def _check_save(sess: BrowserSession, state: dict[str, Any], data: Any) -> bool:
+            files = state.get("files") or []
+            if not files:
+                return False
+            from pathlib import Path
+
+            return all(Path(f).is_file() and Path(f).stat().st_size > 0 for f in files)
+
         steps = [
             Step(
                 name=f"Navigate to {target_url}",
                 action_fn=_step_goto,
+                check_fn=_check_goto,
                 fallback_goal=f"Navigate to {target_url}",
             ),
             Step(
                 name="Detect and extract table or repeated list",
                 action_fn=_step_extract,
+                check_fn=_check_extract,
                 fallback_goal="Extract structured table or list items from the page",
             ),
             Step(
                 name="Save CSV & JSON outputs and preview table",
                 action_fn=_step_save,
+                check_fn=_check_save,
             ),
         ]
 

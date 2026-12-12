@@ -60,6 +60,8 @@ def build_step_prompt(
     """
     max_chars = max_total_tokens * 4
     current_goal = plan.current_subgoal() or task
+    total_goals = max(1, len(plan.subgoals))
+    cur_goal_num = min(plan.current_index + 1, total_goals)
 
     def _assemble(
         hist: Sequence[str],
@@ -70,6 +72,15 @@ def build_step_prompt(
         sections: list[str] = [
             f"CURRENT SUB-GOAL: {current_goal}",
         ]
+        if total_goals > 1:
+            sections.append(
+                f"SUB-GOAL PROGRESS: [{cur_goal_num}/{total_goals}]"
+                + (
+                    " (Work through the current sub-goal or next ready visible step; do NOT repeat wait or call finish early.)"
+                    if plan.current_index < total_goals - 1
+                    else ""
+                )
+            )
         if done_so_far:
             sections.append("DONE SO FAR:\n" + "\n".join(f"- {item}" for item in done_so_far))
         sections.append(f"TASK: {task}")
@@ -134,7 +145,8 @@ def build_step_prompt(
                 for i in range(len(lines_kept) - 1, -1, -1):
                     line_s = lines_kept[i]
                     if not (
-                        line_s.startswith("CURRENT SUB-GOAL:")
+                        line_s.startswith("CURRENT SUB-GOAL")
+                        or line_s.startswith("SUB-GOAL PROGRESS")
                         or line_s.startswith("DONE SO FAR:")
                         or line_s.startswith("FORM STATUS:")
                         or line_s.startswith("- Fields filled:")

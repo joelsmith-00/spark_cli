@@ -25,7 +25,7 @@ from spark_cli.providers.base import BaseProvider
 from spark_cli.ui.theme import CYAN, GREEN, RED, YELLOW
 
 _FORM_TASK_RE = re.compile(
-    r"\b(fill|enter|type|register|signup|sign\s+up|apply|pick|tick|select|subscribe)\b",
+    r"\b(fill|enter|type|register|signup|sign\s+up|apply|pick|tick|select|choose|check|subscribe)\b",
     re.IGNORECASE,
 )
 
@@ -180,7 +180,8 @@ async def run_form_fastpath(
             "content": (
                 "Extract values from the user task for each form field id. "
                 "Return JSON mapping every field id string to its exact value (string or boolean for checkboxes), "
-                "or null if the task does NOT specify a value for that field. Never invent data."
+                "or null for ANY field not explicitly given a value in the Task. "
+                "Do NOT invent emails, names, choices, or defaults not stated in the Task."
             ),
         },
         {

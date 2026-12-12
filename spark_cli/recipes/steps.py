@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+from pathlib import Path
 import sys
 import time
 from typing import Any, Awaitable, Callable, Literal, Optional, Sequence
@@ -65,6 +66,7 @@ class Step:
     risk_hint: Optional[Risk] = None
     allow_fallback: bool = True
     optional: bool = False
+    require_nonempty_result: bool = False
 
 
 async def run_step(
@@ -101,6 +103,8 @@ async def run_step(
             elif step.expect_snapshot_change:
                 after_snap = await take_snapshot(session.page)
                 passed = after_snap.content_hash != before_hash
+            elif step.require_nonempty_result:
+                passed = bool(result_data)
 
             if passed:
                 return StepResult(
@@ -580,7 +584,30 @@ async def execute_recipe_steps(
             break
 
     if all_ok:
-        progress.status = "completed"
-        save_progress(run_dir, progress)
+        # Final artifact integrity check: refuse completion if any recorded output file is missing/empty.
+        candidate_paths: list[str] = []
+        for k in ("output_path", "docx_path", "pdf_path"):
+            v = shared_state.get(k)
+            if isinstance(v, str) and v.strip():
+                candidate_paths.append(v.strip())
+        for lk in ("files", "downloaded_files"):
+            lv = shared_state.get(lk)
+            if isinstance(lv, list):
+                candidate_paths.extend(str(x).strip() for x in lv if str(x).strip())
+
+        missing_artifacts = [
+            cp for cp in candidate_paths if not (Path(cp).is_file() and Path(cp).stat().st_size > 0)
+        ]
+        if missing_artifacts:
+            all_ok = False
+            progress.status = "failed"
+            msg = f"Expected output artifact missing or empty: {', '.join(missing_artifacts)}"
+            if progress.steps:
+                progress.steps[-1].status = "failed"
+                progress.steps[-1].message = msg
+            save_progress(run_dir, progress)
+        else:
+            progress.status = "completed"
+            save_progress(run_dir, progress)
 
     return all_ok, progress, shared_state, results

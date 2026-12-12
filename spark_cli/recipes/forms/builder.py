@@ -1094,10 +1094,16 @@ async def build_google_form(
             await _record_created_form(state["edit_url"], state)
             return state["edit_url"]
 
+        async def _verify_resume_open(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+            if await _is_signed_out_forms(sess.page):
+                return False
+            return bool(str(state.get("edit_url") or sess.page.url or "").strip())
+
         steps.append(
             Step(
                 name="Open existing form draft for resume",
                 action_fn=_open_resume_url,
+                check_fn=_verify_resume_open,
                 allow_fallback=False,
                 risk_hint=Risk(
                     level=RiskLevel.CAUTION,
@@ -1135,10 +1141,25 @@ async def build_google_form(
                 await sess.page.keyboard.press("Tab")
                 return spec.title
 
+            async def _verify_resumed_title(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+                try:
+                    title_loc, _ = await _find_first_visible(
+                        sess.page,
+                        [
+                            ('role=textbox name="Form title"', lambda: sess.page.get_by_role("textbox", name=re.compile(r"Form title", re.I))),
+                            ('[aria-label="Form title" i]', lambda: sess.page.locator('[aria-label="Form title" i]')),
+                        ],
+                        timeout_ms=3000,
+                    )
+                    return spec.title.lower() in (await _read_textbox_val(title_loc)).lower()
+                except Exception:
+                    return False
+
             steps.append(
                 Step(
                     name="Set form title and description",
                     action_fn=_ensure_resumed_title,
+                    check_fn=_verify_resumed_title,
                     allow_fallback=False,
                 )
             )
@@ -1372,10 +1393,14 @@ async def build_google_form(
                     )
                     raise
 
+            async def _verify_quiz_email_settings(_sess: BrowserSession, _state: dict[str, Any], res: Any) -> bool:
+                return str(res or "") == "configured"
+
             steps.append(
                 Step(
                     name="Configure quiz and email settings",
                     action_fn=_apply_quiz_email_settings,
+                    check_fn=_verify_quiz_email_settings,
                     fallback_goal=(
                         "Open Settings tab, enable Make this a quiz if needed, "
                         "enable Collect email addresses under Responses if needed, then switch back to Questions tab"
@@ -1572,10 +1597,17 @@ async def build_google_form(
             )
             raise
 
+    async def _verify_autosave(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
+        saving = sess.page.get_by_text(re.compile(r"^Saving", re.I)).first
+        if await saving.count() > 0 and await saving.is_visible():
+            return False
+        return bool(str(state.get("edit_url") or sess.page.url or "").strip())
+
     steps.append(
         Step(
             name="Wait for autosave & read edit URL",
             action_fn=_wait_autosave,
+            check_fn=_verify_autosave,
             fallback_goal="Wait until Google Forms shows Saved and record the current edit URL",
         )
     )
@@ -1734,10 +1766,15 @@ async def build_google_form(
             )
             raise
 
+    async def _verify_share_link(_sess: BrowserSession, state: dict[str, Any], res: Any) -> bool:
+        val = str(res or state.get("share_url") or "").strip()
+        return val.startswith("http")
+
     steps.append(
         Step(
             name="Extract responder link via Send dialog",
             action_fn=_extract_share_link,
+            check_fn=_verify_share_link,
             fallback_goal="Open Send dialog, switch to Link tab, copy the responder URL, and close dialog",
         )
     )
@@ -1757,10 +1794,14 @@ async def build_google_form(
             raise NonRetryableStepError(f"Responder verification mismatch: {v_res['summary']}")
         return v_res
 
+    async def _verify_preview_check(_sess: BrowserSession, state: dict[str, Any], res: Any) -> bool:
+        return isinstance(res, dict) and bool(res.get("ok"))
+
     steps.append(
         Step(
             name="Verify responder preview in new tab",
             action_fn=_verify_preview_step,
+            check_fn=_verify_preview_check,
             max_retries=1,
         )
     )
