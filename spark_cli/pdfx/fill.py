@@ -72,6 +72,9 @@ class PdfFillResult(BaseModel):
     preview_images: list[str] = Field(default_factory=list)
     preview_dir: str = ""
     warnings: list[str] = Field(default_factory=list)
+    docx_path: str = ""
+    fidelity_score: Optional[float] = None
+    side_by_side_path: str = ""
 
 
 def _select_input_reader(input_fn: Optional[Callable[[str], str]]) -> Optional[Callable[[str], str]]:
@@ -751,19 +754,39 @@ async def run_pdf_fill_workflow(
         raise ValueError("Provide user content via --content <file> or --text \"...\".")
 
     slots, content_src_path, _raw_text = await extract_content_slots(raw_source, provider=provider)
+    if chosen_mode == "document":
+        from spark_cli.pdfx.layout import clone_pdf_document_layout
+
+        layout_res = await clone_pdf_document_layout(
+            ref=safe_ref,
+            content=raw_source,
+            out=out,
+            preview=preview,
+            yes=yes,
+            provider=provider,
+            console=out_con,
+            input_fn=input_fn,
+        )
+        return PdfFillResult(
+            output_path=layout_res.pdf_path or layout_res.docx_path,
+            docx_path=layout_res.docx_path,
+            mode="document",
+            page_count=analysis.page_count,
+            filled_count=len(slots),
+            empty_count=0,
+            preview_images=layout_res.preview_images,
+            preview_dir=layout_res.preview_dir,
+            warnings=layout_res.warnings,
+            fidelity_score=layout_res.fidelity_score,
+            side_by_side_path=layout_res.side_by_side_path,
+        )
+
     out_pdf_path = resolve_pdf_fill_output(
         safe_ref,
         content_src=content_src_path,
         out=out,
         input_fn=input_fn,
     )
-
-    if chosen_mode == "document":
-        # Part 15B will implement full document layout cloning & visual fidelity tuning here
-        raise ValueError(
-            "PDF classified as 'document'. Document layout cloning uses `doc-from-reference` (Stage 15B). "
-            "Pass --mode flat or --mode acroform to force form-region filling."
-        )
 
     targets = extract_fill_targets(analysis)
     if not targets:
@@ -803,7 +826,7 @@ async def run_pdf_fill_workflow(
 
     # Offer to open preview folder (or output folder) via allowlisted open_path
     reader = _select_input_reader(input_fn)
-    if preview and res.preview_dir and reader is not None:
+    if preview and res.preview_dir and reader is not None and not yes:
         try:
             ans = (reader(f"Open preview folder '{res.preview_dir}'? [y/n]: ") or "n").strip().lower()
             if ans in ("y", "yes"):

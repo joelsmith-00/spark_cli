@@ -170,6 +170,12 @@ class SparkConfig(BaseModel):
         ge=1,
         description="Global browser action rate limit per minute across background jobs.",
     )
+    pdf_fidelity_warn: float = Field(
+        default=0.80,
+        ge=0.0,
+        le=1.0,
+        description="Warn if cloned PDF layout fidelity score drops below this threshold.",
+    )
 
     REQUIRED_SUBDIRECTORIES: ClassVar[tuple[str, ...]] = (
         "runs",

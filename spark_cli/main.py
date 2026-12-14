@@ -1222,6 +1222,38 @@ def doctor_cmd() -> None:
         "Use: spark bg \"<task>\" or spark jobs",
     )
 
+    # PDF engine & OCR availability (Stage 15)
+    try:
+        import pymupdf  # type: ignore
+
+        pdf_eng_status = "[bold green]✔ PyMuPDF[/bold green]"
+        pdf_eng_det = f"pymupdf {getattr(pymupdf, '__version__', 'installed')}"
+        pdf_eng_hint = "—"
+    except ImportError:
+        pdf_eng_status = "[bold yellow]⚠ Fallback[/bold yellow]"
+        pdf_eng_det = "Using pypdf fallback (reduced layout cloning)"
+        pdf_eng_hint = "pip install spark_cli[pdf]"
+    lo_ok = bool(shutil.which("libreoffice") or shutil.which("soffice"))
+    if lo_ok:
+        pdf_eng_det += " + LibreOffice"
+    table.add_row("PDF Engine", pdf_eng_status, pdf_eng_det, pdf_eng_hint)
+
+    tess_bin = shutil.which("tesseract")
+    try:
+        import pytesseract  # noqa: F401
+        has_pytess = True
+    except ImportError:
+        has_pytess = False
+    if tess_bin and has_pytess:
+        table.add_row("PDF OCR", "[bold green]✔ Ready[/bold green]", "tesseract + pytesseract found", "—")
+    else:
+        table.add_row(
+            "PDF OCR",
+            "[bold yellow]• Optional[/bold yellow]",
+            f"tesseract={'yes' if tess_bin else 'no'}, pytesseract={'yes' if has_pytess else 'no'}",
+            "Install tesseract-ocr & pytesseract for scanned PDFs",
+        )
+
     console.print(table)
 
     if not all_core_passed:

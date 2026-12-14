@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import tomllib
 from typing import Any, Literal, Optional
@@ -575,7 +576,12 @@ def collect_offline_status(cfg: Optional[SparkConfig] = None) -> StatusReport:
     )
 
     office_deps_ok = all(_module_available(m) for m in ("docx", "pptx", "pypdf"))
-    has_reportlab = _module_available("reportlab")
+    has_pymupdf = _module_available("pymupdf")
+    has_tesseract = bool(shutil.which("tesseract")) and _module_available("pytesseract")
+    has_libreoffice = bool(shutil.which("libreoffice") or shutil.which("soffice"))
+    pdf_engine_txt = "PyMuPDF" if has_pymupdf else ("pdfplumber" if _module_available("pdfplumber") else "pypdf-fallback")
+    ocr_txt = "OCR: ready" if has_tesseract else "OCR: install tesseract"
+    lo_txt = "LO: yes" if has_libreoffice else "LO: missing"
     features.append(
         _apply_recent_verified_badge(
             FeatureStatus(
@@ -584,8 +590,7 @@ def collect_offline_status(cfg: Optional[SparkConfig] = None) -> StatusReport:
                 category="Files & Office",
                 state="ok" if office_deps_ok else "failing",
                 summary=(
-                    "DOCX, PPTX, PDF engines ready"
-                    + (" (reportlab optional)" if not has_reportlab else " (+reportlab)")
+                    f"DOCX, PPTX, PDF ({pdf_engine_txt}, {lo_txt}, {ocr_txt})"
                 )
                 if office_deps_ok
                 else "Missing docx/pptx/pypdf",

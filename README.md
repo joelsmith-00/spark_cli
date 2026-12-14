@@ -107,6 +107,31 @@ spark paper-from-template --template ./templates/paper.docx --content ./notes.md
 spark fill-template --template ./templates/deck.pptx --content ./outline.txt --out ./filled_deck.pptx
 ```
 
+---
+
+## Filling a sample PDF
+
+Fill user content into a sample PDF completely locally while leaving the original PDF untouched.
+
+```bash
+spark pdf-analyze ./samples/form.pdf
+spark fill-pdf --ref ./samples/form.pdf --content ./notes.txt --preview
+spark fill-pdf --ref ./samples/form.pdf --text "Name: Test Person\nCompany: Example Company" --flatten
+spark fill-pdf --ref ./samples/letter.pdf --content ./draft.md --mode document --preview
+```
+
+| Mode | When used | Output |
+| --- | --- | --- |
+| `acroform` | PDF has interactive widget fields | Filled NEW PDF copy (optional `--flatten`) + read-back verification |
+| `flat_form` | Labels with underscores, dotted leaders, blank boxes, or checkboxes | NEW PDF copy with auto-fit text, vector checkmarks & overlap avoidance |
+| `document` | Flowing text / letters / reports / tables / logos | Layout-approximated NEW `.docx` + rendered `.pdf`, fidelity score & side-by-side PNG |
+
+- **Honest limits (`document` mode):** A PDF can be approximated, not copied exactly; an original `.docx`/`.dotx` template gives an exact match (`spark paper-from-template`). Multi-column layouts, rotated text, or unextractable images trigger explicit approval warnings.
+- **Scanned PDFs:** PDFs with no selectable text use `tesseract` + `pytesseract` if installed; otherwise Spark reports `scanned PDF: install tesseract for OCR` and stops cleanly.
+- **Fonts:** System fonts are matched locally via `fc-match` and substitutions are shown on the approval screen. Optional full rendering/layout support uses `pip install "spark_cli[pdf]"`.
+
+---
+
 ### Fine-Tuning Workflow (`dataset` -> `train` -> `import` -> `eval` -> `switch`)
 ```bash
 spark dataset include <allowlisted_run_id>   # Strictly opt-in; private recipes always refused

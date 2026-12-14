@@ -437,6 +437,29 @@ def _analyze_with_pymupdf(path: Path) -> PdfAnalysis:
                     )
                 )
 
+            # Images / logos (capture before margin calculation so top/side logos anchor margins accurately)
+            p_images: list[ImageInfo] = []
+            try:
+                for img_meta in pg.get_images(full=True) or []:
+                    xref = int(img_meta[0])
+                    rects = pg.get_image_rects(xref) or []
+                    for ir in rects:
+                        min_x = min(min_x, float(ir.x0))
+                        max_x = max(max_x, float(ir.x1))
+                        min_y = min(min_y, float(ir.y0))
+                        max_y = max(max_y, float(ir.y1))
+                        p_images.append(
+                            ImageInfo(
+                                page=idx,
+                                bbox=(round(float(ir.x0), 2), round(float(ir.y0), 2), round(float(ir.x1), 2), round(float(ir.y1), 2)),
+                                width=int(img_meta[2] or 0),
+                                height=int(img_meta[3] or 0),
+                                xref=xref,
+                            )
+                        )
+            except Exception:
+                pass
+
             m_left = round(min_x, 1) if min_x < pw else 54.0
             m_right = round(pw - max_x, 1) if max_x > 0 else 54.0
             m_top = round(min_y, 1) if min_y < ph else 54.0
@@ -600,25 +623,6 @@ def _analyze_with_pymupdf(path: Path) -> PdfAnalysis:
                                     checked=any(ch in m_ucb.group(1).lower() for ch in ("x", "✓", "✔", "☑", "■")),
                                 )
                             )
-
-            # Images / logos
-            p_images: list[ImageInfo] = []
-            try:
-                for img_meta in pg.get_images(full=True) or []:
-                    xref = int(img_meta[0])
-                    rects = pg.get_image_rects(xref) or []
-                    for ir in rects:
-                        p_images.append(
-                            ImageInfo(
-                                page=idx,
-                                bbox=(round(float(ir.x0), 2), round(float(ir.y0), 2), round(float(ir.x1), 2), round(float(ir.y1), 2)),
-                                width=int(img_meta[2] or 0),
-                                height=int(img_meta[3] or 0),
-                                xref=xref,
-                            )
-                        )
-            except Exception:
-                pass
 
             raw_txt = (pg.get_text("text") or "").strip()
             pages_out.append(

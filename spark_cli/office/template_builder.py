@@ -865,6 +865,41 @@ class DocFromReferenceRecipe(Recipe):
         out_console = inputs.get("_console") or create_console()
         input_fn = inputs.get("_input_fn")
 
+        if Path(str(inputs["template"])).expanduser().suffix.lower() == ".pdf":
+            from spark_cli.pdfx.layout import (
+                HONEST_PDF_DOC_NOTICE,
+                approve_layout_clone,
+                extract_layout_template,
+                map_user_content_to_roles,
+            )
+
+            out_console.print(f"[bold {YELLOW}]⚠ Note:[/] {HONEST_PDF_DOC_NOTICE}")
+            pdf_tpl = extract_layout_template(str(inputs["template"]))
+            pdf_mapped, adj_warns, content_src = await map_user_content_to_roles(
+                pdf_tpl,
+                str(inputs["content"]),
+                provider=provider,
+            )
+            approve_layout_clone(
+                pdf_tpl,
+                pdf_mapped,
+                adj_warns,
+                yes=bool(inputs.get("yes")),
+                console=out_console,
+                input_fn=input_fn,
+            )
+            return {
+                "local": True,
+                "pdf_layout_mode": True,
+                "pdf_template": str(pdf_tpl.source_path),
+                "content_raw": str(inputs["content"]),
+                "content_source": str(content_src) if content_src else "",
+                "out": str(inputs.get("out") or ""),
+                "yes": True,
+                "_console": out_console,
+                "_input_fn": input_fn,
+            }
+
         structure = extract_template_structure(str(inputs["template"]))
         bundle = load_user_content(str(inputs["content"]))
         max_p = int(inputs.get("max_pages") or 0) or None
@@ -942,6 +977,39 @@ class DocFromReferenceRecipe(Recipe):
         config: Optional[SparkConfig] = None,
         context: Optional[dict[str, Any]] = None,
     ) -> RecipeResult:
+        if spec.get("pdf_layout_mode"):
+            from spark_cli.pdfx.layout import clone_pdf_document_layout
+
+            layout_res = await clone_pdf_document_layout(
+                ref=str(spec["pdf_template"]),
+                content=str(spec["content_raw"]),
+                out=str(spec.get("out") or "") or None,
+                yes=True,
+                provider=provider,
+                config=config,
+                console=spec.get("_console") or ui,
+                input_fn=spec.get("_input_fn"),
+            )
+            files_out = [layout_res.docx_path]
+            if layout_res.pdf_path:
+                files_out.append(layout_res.pdf_path)
+            return RecipeResult(
+                success=True,
+                recipe_name=self.name,
+                message=f"Built layout-cloned document from PDF reference: {layout_res.docx_path}",
+                files=files_out,
+                steps_run=len(files_out),
+                outputs={
+                    "docx_path": layout_res.docx_path,
+                    "pdf_path": layout_res.pdf_path,
+                    "files": files_out,
+                    "warnings": layout_res.warnings,
+                    "is_approximation": True,
+                    "fidelity_score": layout_res.fidelity_score,
+                    "side_by_side_path": layout_res.side_by_side_path,
+                },
+            )
+
         structure = TemplateStructure(**spec["structure"])
         mapped = dict(spec["mapped"])
         content_src = str(spec.get("content_source") or "").strip()
