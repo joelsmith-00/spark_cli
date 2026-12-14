@@ -140,3 +140,10 @@ def test_validate_action_rejects_bad_ids_urls_keys_and_paths(
         snap,
         allowed_upload_dirs=[allowed_dir],
     )
+
+
+def test_validate_action_rejects_typing_into_non_text_roles() -> None:
+    """Typing into a button/link/checkbox/radio element must raise ActionValidationError."""
+    snap = _sample_snapshot()
+    with pytest.raises(ActionValidationError, match="is not a text input"):
+        validate_action(TypeAction(id=1, text="hello"), snap)

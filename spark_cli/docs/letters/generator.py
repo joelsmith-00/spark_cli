@@ -579,11 +579,17 @@ async def _extract_request_fields(
             "content": f"Today is {today.isoformat()}.\nUser request: {request}",
         },
     ]
-    raw = await asyncio.to_thread(provider.chat_json, messages, EXTRACTION_JSON_SCHEMA, 0.0)
-    data = _parse_dict_tolerantly(raw)
-    if not isinstance(data, dict):
+    from spark_cli.rag.grounded import resolve_fast_provider
+
+    extract_prov = resolve_fast_provider(provider)
+    try:
+        raw = await asyncio.to_thread(extract_prov.chat_json, messages, EXTRACTION_JSON_SCHEMA, 0.0)
+        data = _parse_dict_tolerantly(raw)
+        if not isinstance(data, dict):
+            return {"letter_type": _infer_letter_type_from_text(request, "custom")}
+        return data
+    except Exception:
         return {"letter_type": _infer_letter_type_from_text(request, "custom")}
-    return data
 
 
 async def _generate_subject_and_paragraphs(
@@ -896,6 +902,46 @@ async def generate_letter_spec(
         )
         if m_why:
             fields["reason"] = m_why.group(1).strip()
+
+    if template.letter_type == "bonafide":
+        if not fields.get("certificate_type") and re.search(r"\bbonafide\b", request, re.I):
+            fields["certificate_type"] = "Bonafide Certificate"
+        if not fields.get("purpose"):
+            m_pur = re.search(
+                r"\b(?:for|purpose\s+of)\s+(?:a\s+|an\s+|the\s+)?([^.,;]+)",
+                request,
+                flags=re.IGNORECASE,
+            )
+            if m_pur:
+                cand_pur = re.sub(
+                    r"^(?:letter|request|certificate)\s+(?:to\s+\S+\s+)?",
+                    "",
+                    m_pur.group(1).strip(),
+                    flags=re.IGNORECASE,
+                ).strip()
+                if cand_pur:
+                    fields["purpose"] = cand_pur
+
+    if template.letter_type == "permission" and not fields.get("purpose"):
+        m_perm = re.findall(
+            r"\bfor\s+([^.,;]+)",
+            request,
+            flags=re.IGNORECASE,
+        )
+        for cand_p in reversed(m_perm):
+            cp = cand_p.strip()
+            if cp and not parse_natural_dates(cp, today=ref_date)[0]:
+                fields["purpose"] = cp
+                break
+
+    if template.letter_type == "event_permission" and not fields.get("event_name"):
+        m_ev = re.search(
+            r"\b(?:for|regarding)\s+(?:the\s+|a\s+|an\s+)?([^.,;]+?)(?:\s+on\b|\s+at\b|$)",
+            request,
+            flags=re.IGNORECASE,
+        )
+        if m_ev and m_ev.group(1).strip():
+            fields["event_name"] = m_ev.group(1).strip()
 
     # Required fields to verify: template required fields + sender_name if absent
     required_to_check = list(template.required_fields)

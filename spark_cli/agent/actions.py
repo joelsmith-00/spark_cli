@@ -504,6 +504,18 @@ def validate_action(
                 f"Element ID {action.id} does not exist in the current snapshot (valid IDs: {valid_hint})."
             )
 
+    if isinstance(action, TypeAction):
+        el = snapshot.get_element(action.id)
+        if (
+            el is not None
+            and el.role in ("button", "link", "checkbox", "radio", "option", "menuitem", "tab")
+            and el.tag not in ("input", "textarea")
+        ):
+            raise ActionValidationError(
+                f"Element [{action.id}] ({el.role} '{el.label}') is not a text input. "
+                "Use 'click' on buttons/links or pick a textbox ID."
+            )
+
     if isinstance(action, GotoAction):
         if not is_valid_http_url(action.url):
             raise ActionValidationError(

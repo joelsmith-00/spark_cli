@@ -321,6 +321,58 @@ async def download(
 
     safe_dir.mkdir(parents=True, exist_ok=True)
 
+    # Fast-path safe HTTP download for explicit <a href="..." download="..."> links
+    # avoids headless system Chrome closing the persistent context on UI downloads.
+    if not callable(selector_or_action):
+        try:
+            locator = _resolve_locator(page, selector_or_action)
+            meta = await locator.evaluate(
+                """el => el ? {
+                    tag: (el.tagName || '').toLowerCase(),
+                    href: el.getAttribute('href') || '',
+                    dl: el.getAttribute('download')
+                } : null"""
+            )
+            href = str((meta or {}).get("href") or "").strip()
+            dl_attr = (meta or {}).get("dl")
+            if (
+                meta
+                and meta.get("tag") == "a"
+                and href
+                and not href.lower().startswith(("javascript:", "mailto:", "tel:", "#"))
+                and (dl_attr is not None or "/download" in href.lower())
+            ):
+                from urllib.parse import urljoin, urlparse
+                import re as _re
+                from spark_cli.classroom.downloader import is_executable_bytes, is_executable_filename
+
+                abs_url = urljoin(page.url or "", href)
+                resp = await page.context.request.get(abs_url)
+                if resp.ok:
+                    body = await resp.body()
+                    cd_hdr = resp.headers.get("content-disposition") or ""
+                    m_cd = _re.search(r'filename="?([^";\n]+)"?', cd_hdr, _re.I)
+                    raw_name = (
+                        (m_cd.group(1).strip() if m_cd else "")
+                        or (str(dl_attr).strip() if dl_attr else "")
+                        or Path(urlparse(abs_url).path).name
+                        or "download.bin"
+                    )
+                    filename = Path(raw_name).name
+                    if is_executable_filename(filename) or is_executable_bytes(body):
+                        raise SparkBrowserError(f"Blocked executable download: {filename}")
+                    dest_path = check_path(
+                        safe_dir / filename,
+                        mode="write",
+                        extra_allowed_roots=extra_roots,
+                    )
+                    dest_path.write_bytes(body)
+                    return dest_path
+        except SparkBrowserError:
+            raise
+        except Exception:
+            pass
+
     try:
         async with page.expect_download(timeout=timeout) as dl_info:
             if callable(selector_or_action):

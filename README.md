@@ -189,6 +189,8 @@ Inside interactive `spark`, use `/bg <task>` or append ` &` to any prompt (`summ
 | Path denied (`outside allowed roots`) | Allowlist the folder explicitly: `spark access add <folder>`. |
 | Ollama offline or slow on CPU | Start `ollama serve`, pull `qwen2.5:3b-instruct`, or run `spark doctor` / `spark selftest`. |
 | Kill switch triggered / queue paused | Clear `~/.spark/STOP` with `spark stop --clear` and resume via `spark queue resume <id>`. |
+| Recipe step fails mid-run | Run `spark diagnose [run_id]` (defaults to the latest failed run) to inspect the failing step, tried locators, visible ARIA controls, overlays, and screenshot path (`~/.spark/debug/`); then resume from that step with `spark resume <run_id>` (or choose `[r] retry`, `[s] skip`, `[c] continue manually`, `[a] abort`). |
+| Checking end-to-end flows with natural-language prompts | Run `spark accept --mock-only` for local/mock checks (`file-index`, `office`, `youtube-preview`, `chat`, `bg-jobs`, `agent-mock`) or `SPARK_LIVE_TEST=1 spark accept --feature <name> --repeat 3` (requires typing `YES`) to verify live flows; pass `--list` to inspect all planned prompts first. |
 | CI / non-color logs needed | Pass `--no-dashboard` or set `NO_COLOR=1` and `SPARK_NON_INTERACTIVE=1`. |
 
 ---

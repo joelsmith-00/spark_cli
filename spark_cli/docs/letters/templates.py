@@ -94,8 +94,8 @@ LETTER_TEMPLATES: dict[str, LetterTemplate] = {
     "event_permission": LetterTemplate(
         letter_type="event_permission",
         label="Event Permission Letter",
-        required_fields=("recipient_title", "event_name", "event_date", "venue"),
-        optional_fields=("recipient_name", "recipient_org", "participants", "purpose"),
+        required_fields=("recipient_title", "event_name", "event_date"),
+        optional_fields=("recipient_name", "recipient_org", "venue", "participants", "purpose"),
         default_closing="Yours respectfully,",
         field_prompts={
             "sender_name": "Your full name (sender)",

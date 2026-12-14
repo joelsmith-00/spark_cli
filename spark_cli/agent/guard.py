@@ -227,6 +227,8 @@ class AgentGuard:
         self.visited_urls: list[str] = []
         self.completed_state_actions: dict[tuple[str, str, str], dict[str, Any]] = {}
         self.latest_completion_snippet: str = ""
+        self._last_click_changed_id: Optional[int] = None
+        self._last_click_changed_sig: Optional[str] = None
 
     @staticmethod
     def _state_action_key(action: SparkAction, snapshot: Snapshot) -> Optional[tuple[str, str, str]]:
@@ -335,6 +337,17 @@ class AgentGuard:
         - The same action is chosen 3 times in a row, OR
         - The page signature has not changed for 4 steps.
         """
+        self._last_click_changed_id = (
+            action.id
+            if isinstance(action, ClickAction) and after_page_sig != before_page_sig
+            else None
+        )
+        self._last_click_changed_sig = (
+            after_page_sig
+            if isinstance(action, ClickAction) and after_page_sig != before_page_sig
+            else None
+        )
+
         act_sig = action_signature(action)
         if act_sig == self._last_action_sig:
             self._repeat_action_count += 1

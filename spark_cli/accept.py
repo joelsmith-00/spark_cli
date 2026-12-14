@@ -74,6 +74,7 @@ class AcceptWorkspace:
     files: dict[str, Path] = field(default_factory=dict)
     dirs: dict[str, Path] = field(default_factory=dict)
     live_mode: bool = False
+    started_at: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -530,7 +531,9 @@ def build_prompt_matrix(ws: AcceptWorkspace) -> list[AcceptCase]:
             candidates: list[Path] = []
             for d in search_dirs:
                 if d.exists():
-                    candidates.extend(d.glob("*.docx"))
+                    candidates.extend(
+                        p for p in d.glob("*.docx") if p.stat().st_mtime >= (w.started_at - 1.0)
+                    )
             candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
             for p in candidates[:3]:
                 txt = "\n".join(par.text for par in Document(str(p)).paragraphs if par.text.strip()).lower()
@@ -755,7 +758,11 @@ def build_prompt_matrix(ws: AcceptWorkspace) -> list[AcceptCase]:
         ]
 
     def _chat_form_verify(w: AcceptWorkspace, out: str, rc: int) -> tuple[bool, str, str]:
-        submitted = getattr(w.mock_server._server, "_mock_form_submitted", False) if w.mock_server else False
+        srv_inst = w.mock_server._server if w.mock_server else None
+        submitted = bool(
+            getattr(srv_inst, "_mock_form_submitted", False)
+            or getattr(srv_inst, "_mock_simple_form_submissions", [])
+        ) if srv_inst is not None else False
         chats_dir = get_spark_home() / "chats"
         chat_files = sorted(chats_dir.glob("*/chat.json"), key=lambda p: p.stat().st_mtime, reverse=True) if chats_dir.exists() else []
         turns_n = 0
@@ -1051,17 +1058,20 @@ def run_acceptance_suite(
         if extra_env:
             base_env.update(extra_env)
 
-        for case in all_cases:
+        total_cases = len(all_cases)
+        for case_idx, case in enumerate(all_cases, start=1):
             passes = 0
             last_fail_step = ""
             last_reason = ""
             turns = case.build_turns(ws)
             prompt_preview = turns[0][:68] if turns else case.id
+            t_case = time.monotonic()
 
             for r_idx in range(max(1, repeat)):
                 # Reset per-attempt mock server flags so each iteration verifies fresh work
                 if srv._server is not None:
                     setattr(srv._server, "_mock_form_submitted", False)
+                    setattr(srv._server, "_mock_simple_form_submissions", [])
                     setattr(srv._server, "_mock_accept_state", {})
                     setattr(srv._server, "_mock_uploads", [])
 
@@ -1078,6 +1088,14 @@ def run_acceptance_suite(
                 else:
                     last_fail_step = f_step or "unknown"
                     last_reason = rsn or f"Failed on run {r_idx + 1}"
+
+            dt_case = time.monotonic() - t_case
+            badge = f"[{GREEN}]PASS[/]" if passes == max(1, repeat) else f"[{RED}]FAIL[/]"
+            out.print(
+                f"[{CYAN}][{case_idx}/{total_cases}][/] {case.feature} ({case.id}) -> {badge} "
+                f"{passes}/{max(1, repeat)} ({dt_case:.1f}s)",
+                highlight=False,
+            )
 
             results.append(
                 AcceptCaseResult(

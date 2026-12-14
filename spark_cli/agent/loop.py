@@ -834,6 +834,36 @@ async def run_task(
                 warning = rep_msg
                 continue
 
+            # Intercept immediate duplicate click on a non-next button that just changed the page
+            if (
+                isinstance(parsed_action, ClickAction)
+                and guard._last_click_changed_id == parsed_action.id
+                and guard._last_click_changed_sig == before_sig
+            ):
+                el_dup = snapshot.get_element(parsed_action.id)
+                lbl_dup = (el_dup.label if el_dup else "") or ""
+                if not re.search(r"\b(next|continue|step)\b", lbl_dup, re.I):
+                    dup_msg = (
+                        f"You already clicked [{parsed_action.id}] ('{lbl_dup}') and updated the page. "
+                        "Do NOT click it again — pick a visible link or a different element now."
+                    )
+                    dup_res = ActionResult(
+                        ok=True,
+                        changed=False,
+                        message=dup_msg,
+                        new_url=snapshot.url,
+                    )
+                    dur_s = time.monotonic() - step_start
+                    recent_actions.append(f"{step_num}. {desc} -> already clicked")
+                    logger.log_step(
+                        step_num, snapshot, prompt_text, raw_output, parsed_action, dup_res, dur_s
+                    )
+                    dashboard.finish_step(step_num, desc, "noop", dur_s)
+                    if not dashboard.use_live:
+                        out_console.print(f"[{CYAN}][{step_num}][/] {icon} {desc} [{YELLOW}]↷ already clicked[/]")
+                    warning = dup_msg
+                    continue
+
             # Stage 6 pipeline: classify -> domain consistency -> policy -> confirm -> audit
             risk = classify(parsed_action, snapshot=snapshot, task=task, url=snapshot.url)
             if risk.level == RiskLevel.SAFE:
@@ -1161,9 +1191,37 @@ async def run_task(
                 task=task,
                 completed_ids=set(guard.completed_fields.keys()),
             )
+            # Guard against overwriting an already-filled field with unrelated text when next step is needed
+            is_overwrite_noop = False
+            if (
+                noop_res is None
+                and isinstance(parsed_action, TypeAction)
+                and parsed_action.id in guard.completed_fields
+                and not (warning and "failed" in warning.lower())
+            ):
+                el_cf = snapshot.get_element(parsed_action.id)
+                if el_cf is not None and snapshot.is_element_filled(el_cf):
+                    is_overwrite_noop = True
+                    btn_hints = [
+                        f"[{b.id}] '{b.label}'"
+                        for b in snapshot.elements
+                        if b.role == "button" and not b.disabled
+                    ][:3]
+                    btn_str = ", ".join(btn_hints) or "a button"
+                    noop_res = ActionResult(
+                        ok=True,
+                        changed=False,
+                        message=(
+                            f"Field [{parsed_action.id}] ('{el_cf.label}') is ALREADY filled "
+                            f"({guard.completed_fields[parsed_action.id]}). STOP calling type! "
+                            f"Click {btn_str} now."
+                        ),
+                        new_url=snapshot.url,
+                    )
+
             if noop_res is not None:
                 res = noop_res
-                if isinstance(parsed_action, TypeAction):
+                if isinstance(parsed_action, TypeAction) and not is_overwrite_noop:
                     el = snapshot.get_element(parsed_action.id)
                     lbl = el.label if el else ""
                     shown = (
@@ -1188,7 +1246,29 @@ async def run_task(
                     out_console.print(
                         f"[{CYAN}][{step_num}][/] {icon} {desc} [{YELLOW}]↷ no-op[/]"
                     )
-                warning = res.message
+                if isinstance(parsed_action, TypeAction):
+                    all_filled = all(
+                        snapshot.is_element_filled(f)
+                        for f in snapshot.get_form_fields()
+                        if f.role in ("textbox", "combobox")
+                    )
+                    if all_filled:
+                        btn_hints = [
+                            f"[{b.id}] '{b.label}'"
+                            for b in snapshot.elements
+                            if b.role == "button" and not b.disabled
+                        ][:3]
+                        if btn_hints:
+                            warning = (
+                                f"All text fields are ALREADY filled. STOP calling type! "
+                                f"Choose click on {', '.join(btn_hints)}."
+                            )
+                        else:
+                            warning = res.message
+                    else:
+                        warning = res.message
+                else:
+                    warning = res.message
                 final_url = snapshot.url
             else:
                 # Enforce "without paying / without checkout" negative constraints before executing ClickAction
@@ -1230,11 +1310,20 @@ async def run_task(
                             await rl.wait_turn(extract_host(snapshot.url))
                         append_job_step_log(get_current_job_id(), f"Step {step_num}: {desc}")
                     res = await execute(parsed_action, active_session, snapshot)
-                    final_url = res.new_url or active_session.page.url
+                    cur_p = await active_session.current_page(fallback_url=res.new_url or snapshot.url)
+                    final_url = res.new_url or cur_p.url
                     dashboard.set_url(final_url)
 
                 # Deterministic per-action post-conditions
-                if res.ok and isinstance(parsed_action, DownloadAction):
+                if res.ok and (
+                    isinstance(parsed_action, DownloadAction)
+                    or (
+                        isinstance(parsed_action, ClickAction)
+                        and isinstance(res.data, str)
+                        and res.data
+                        and "downloaded " in res.message.lower()
+                    )
+                ):
                     dl_path = Path(str(res.data)) if isinstance(res.data, str) and res.data else None
                     if dl_path is None or not dl_path.is_file() or dl_path.stat().st_size == 0:
                         res = ActionResult(
@@ -1248,6 +1337,32 @@ async def run_task(
                         if str(dl_path) not in files_collected:
                             files_collected.append(str(dl_path))
                         guard.mark_action_done(f"Downloaded {dl_path.name}")
+                        if len(plan.subgoals) == 1 and re.search(
+                            r"\bdownload\b", task or "", re.I
+                        ):
+                            final_success = True
+                            loop_completed = True
+                            final_text = f"Downloaded {dl_path.name} to {dl_path}"
+                            cur_snap_page = await active_session.current_page(fallback_url=final_url)
+                            fin_dl_snap = await take_snapshot(cur_snap_page, include_screenshot=True)
+                            dur_s = time.monotonic() - step_start
+                            logger.log_step(
+                                step_num,
+                                snapshot,
+                                prompt_text,
+                                raw_output,
+                                parsed_action,
+                                res,
+                                dur_s,
+                                screenshot_jpeg=fin_dl_snap.screenshot_jpeg,
+                            )
+                            plan.mark_done(1)
+                            plan.current_index = 1
+                            dashboard.set_plan(plan)
+                            dashboard.finish_step(step_num, desc, "ok", dur_s)
+                            if not dashboard.use_live:
+                                out_console.print(f"[{CYAN}][{step_num}][/] {icon} {desc} [{GREEN}]✔[/]")
+                            break
                 elif res.ok and isinstance(parsed_action, UploadFileAction):
                     if isinstance(res.data, str) and res.data not in files_collected:
                         files_collected.append(res.data)
@@ -1314,9 +1429,17 @@ async def run_task(
                 action_summaries.append(desc)
 
             # Post-action snapshot (includes JPEG for step log)
+            cur_snap_page = await active_session.current_page(fallback_url=final_url or snapshot.url)
             after_snap = await take_snapshot(
-                active_session.page, include_screenshot=True
+                cur_snap_page, include_screenshot=True
             )
+            # Prune stale completed_fields entries if multi-step wizard reused an ID for a new label
+            for _fid in list(guard.completed_fields.keys()):
+                _new_el = after_snap.get_element(_fid)
+                if _new_el is not None:
+                    _rec_lbl = guard.completed_fields[_fid].split("=", 1)[0].strip()
+                    if _new_el.label and _rec_lbl and _new_el.label.strip().lower() != _rec_lbl.lower():
+                        del guard.completed_fields[_fid]
 
             # Loop-owned completion detection (Stage 13F-1) after state-changing goal actions
             if (
@@ -1431,6 +1554,14 @@ async def run_task(
             ):
                 cur_sub_now = plan.current_subgoal() or ""
                 if res.ok and res.changed and after_snap.url != snapshot.url:
+                    plan.mark_done(plan.current_index + 1)
+                    dashboard.set_plan(plan)
+                elif (
+                    res.ok
+                    and res.changed
+                    and isinstance(parsed_action, (TypeAction, SelectAction))
+                    and re.search(r"\b(type|enter|fill|select|choose)\b", cur_sub_now, re.I)
+                ):
                     plan.mark_done(plan.current_index + 1)
                     dashboard.set_plan(plan)
                 elif (

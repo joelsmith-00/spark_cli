@@ -524,3 +524,64 @@ def test_letter_dates_recipients_salutation_strip_and_profile_casing(
     )
     assert "recipient_title" in gen_norec.missing_fields
     assert gen_norec.spec.recipient_title == "[MISSING: recipient_title]"
+
+
+def test_bonafide_event_deterministic_extraction_and_timeout_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bonafide/event slots extract deterministically and extraction timeout falls back cleanly."""
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path))
+    save_user_profile(UserProfile(full_name="Test Person"))
+
+    class TimeoutExtractProvider(BaseProvider):
+        @property
+        def name(self) -> str:
+            return "timeout-extract"
+
+        @property
+        def supports_vision(self) -> bool:
+            return False
+
+        def chat(self, messages, json_schema=None) -> str:
+            return "{}"
+
+        def chat_json(self, messages, schema, temperature: float = 0.1) -> str:
+            if "letter_type" in str(schema):
+                raise TimeoutError("simulated Ollama timeout")
+            return json.dumps(
+                {
+                    "subject": "Request for Event Permission",
+                    "paragraphs": ["We request permission to host our annual tech workshop."],
+                }
+            )
+
+        def embed(self, text: str) -> list[float]:
+            return [0.1] * 8
+
+    ref = date(2026, 12, 14)
+    gen_event = asyncio.run(
+        generate_letter_spec(
+            "write an event permission letter to my principal for Tech Workshop on 20 December 2026",
+            provider=TimeoutExtractProvider(),
+            ask_missing=False,
+            console=Console(file=StringIO(), no_color=True),
+            today=ref,
+        )
+    )
+    assert gen_event.spec.letter_type == "event_permission"
+    assert gen_event.spec.recipient_title == "Principal"
+    assert gen_event.had_missing_fields is False
+    assert "20 December 2026" in gen_event.spec.fields.get("event_date", "")
+
+    gen_bon = asyncio.run(
+        generate_letter_spec(
+            "write a bonafide certificate request to my HOD for bank loan",
+            provider=FakeLetterProvider(responses=[]),
+            ask_missing=False,
+            console=Console(file=StringIO(), no_color=True),
+            today=ref,
+        )
+    )
+    assert gen_bon.spec.letter_type == "bonafide"
+    assert gen_bon.spec.recipient_title == "Head of the Department"
+    assert gen_bon.had_missing_fields is False

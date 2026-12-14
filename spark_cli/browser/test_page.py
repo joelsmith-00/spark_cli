@@ -2516,6 +2516,7 @@ if (ri) {
             subs = getattr(self.server, "_mock_simple_form_submissions", [])
             subs.append("POST:" + self.path)
             self.server._mock_simple_form_submissions = subs  # type: ignore[attr-defined]
+            self.server._mock_form_submitted = True  # type: ignore[attr-defined]
             resp = b'{"ok":true}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -2635,6 +2636,7 @@ class LocalTestServer:
         self._server._mock_canva_forbidden = []  # type: ignore[attr-defined]
         self._server._mock_canva_requests = []  # type: ignore[attr-defined]
         self._server._mock_simple_form_submissions = []  # type: ignore[attr-defined]
+        self._server._mock_form_submitted = False  # type: ignore[attr-defined]
         self._server._request_paths = []  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -2656,6 +2658,7 @@ class LocalTestServer:
             self._server._mock_canva_forbidden = []  # type: ignore[attr-defined]
             self._server._mock_canva_requests = []  # type: ignore[attr-defined]
             self._server._mock_simple_form_submissions = []  # type: ignore[attr-defined]
+            self._server._mock_form_submitted = False  # type: ignore[attr-defined]
             self._server._request_paths = []  # type: ignore[attr-defined]
 
     def stop(self) -> None:

@@ -285,7 +285,27 @@ async def execute(
 
         elif isinstance(action, ClickAction):
             locator = await _locate_by_spark_id(page, action.id)
-            msg = await _click_with_overlay_fallback(locator, action.id)
+            clk_el = snapshot.get_element(action.id)
+            looks_like_dl = bool(
+                clk_el is not None
+                and clk_el.tag == "a"
+                and clk_el.href
+                and (
+                    "/download" in clk_el.href.lower()
+                    or "download" in (clk_el.label or "").lower()
+                )
+            )
+            if looks_like_dl:
+                try:
+                    saved_path = await helpers.download(
+                        session, locator, dest_dir=session.downloads_dir, timeout=5000
+                    )
+                    data = str(saved_path)
+                    msg = f"Clicked [{action.id}] and downloaded {saved_path}."
+                except Exception:
+                    msg = await _click_with_overlay_fallback(locator, action.id)
+            else:
+                msg = await _click_with_overlay_fallback(locator, action.id)
 
         elif isinstance(action, TypeAction):
             locator = await _locate_by_spark_id(page, action.id)
