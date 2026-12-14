@@ -42,7 +42,27 @@ _KNOWN_EXTS = (
 
 _FOLDER_RE = re.compile(r"(?:in|from|inside|under|folder|dir|at)\s+(@?[~./][^\s'\"]+|@?/[^\s'\"]+)", re.I)
 _TRAILING_PATH_RE = re.compile(r"(@?[~./][^\s'\"]+|@?/[^\s'\"]+|[A-Za-z0-9._-]+\.(?:pdf|docx|doc|txt|md))")
-_PDF_FILL_VOCAB = ("fill", "format", "sample", "template", "content", "analyze", "analyse", "pdf", "form", "using", "put", "research", "paper", "type")
+_PDF_FILL_VOCAB = (
+    "fill",
+    "format",
+    "sample",
+    "template",
+    "content",
+    "analyze",
+    "analyse",
+    "pdf",
+    "form",
+    "using",
+    "put",
+    "research",
+    "paper",
+    "type",
+    "conference",
+    "write",
+    "guided",
+    "reference",
+    "following",
+)
 
 
 def _strip_at(tok: str) -> str:
@@ -113,6 +133,48 @@ def classify_local_route(task: str) -> Optional[dict[str, Any]]:
     all_doc_paths = [_strip_at(p.rstrip(".,;)?!")) for p in re.findall(r"(@?(?:[~./][^\s'\"]+|/[^\s'\"]+|[A-Za-z0-9._-]+\.(?:pdf|docx|txt|md)))", raw_no_flags, re.I)]
     pdf_paths = [p for p in all_doc_paths if p.lower().endswith(".pdf")]
     non_pdf_docs = [p for p in all_doc_paths if Path(p).suffix.lower() in (".txt", ".md", ".docx")]
+
+    # -1a. Guided conference/reference paper flow (Stage 16A): user gives only reference PDF/DOCX + write intent
+    ref_doc_paths = [
+        p for p in all_doc_paths if Path(p).suffix.lower() in (".pdf", ".docx", ".dotx")
+    ]
+    non_ref_content_docs = [
+        p for p in all_doc_paths if Path(p).suffix.lower() in (".txt", ".md")
+    ]
+    has_guided_paper_cue = (
+        "--content" not in low
+        and not non_ref_content_docs
+        and not re.search(r"\b(?:fill|put\s+my\s+content|type\s+my\s+research\s+paper)\b", fuzzy_low)
+        and (
+            "conference paper" in fuzzy_low
+            or "guided paper" in fuzzy_low
+            or re.search(r"\bwrite\s+(?:a|my)(?:\s+research)?\s+paper\b", fuzzy_low) is not None
+            or (
+                "paper" in fuzzy_low
+                and "write" in fuzzy_low
+                and any(k in fuzzy_low for k in ("format", "reference", "following", "using"))
+            )
+        )
+    )
+    if has_guided_paper_cue:
+        m_resume = re.search(r"--resume\s+([^\s'\"]+)", raw)
+        m_ref = re.search(
+            r"(?:paper\s+at|format\s+of|reference(?:\s+paper)?(?:\s+at)?|using|following|--ref|-r)\s+(@?[^\s'\"]+\.(?:pdf|docx|dotx))\b",
+            raw,
+            re.I,
+        )
+        ref_target = (
+            _strip_at(m_ref.group(1).rstrip(".,;)?!"))
+            if m_ref
+            else (ref_doc_paths[0] if ref_doc_paths else path_tok)
+        )
+        return {
+            "route": "paper_guided",
+            "ref": ref_target,
+            "path": ref_target or "",
+            "resume": m_resume.group(1) if m_resume else None,
+            "yes": "--yes" in low,
+        }
 
     if pdf_paths and re.search(r"\b(?:analyze|analyse|inspect|classify)\b", fuzzy_low) and not re.search(r"\b(?:fill|put|format)\b", fuzzy_low):
         return {"route": "pdf_analyze", "path": pdf_paths[0]}
@@ -673,6 +735,27 @@ async def execute_local_route(
         if an.notes:
             rows.append(f"[{YELLOW}]Notes:[/] {'; '.join(an.notes)}")
         out.print(Panel("\n".join(rows), title=f"[bold {YELLOW}]⚡ PDF Analysis[/]", border_style=PURPLE, padding=(0, 2)))
+        return True
+
+    if rtype == "paper_guided":
+        from spark_cli.paper.collector import collect_paper_content
+
+        active_provider = provider
+        if active_provider is None:
+            try:
+                from spark_cli.providers.factory import get_provider
+
+                active_provider = get_provider(warn_on_fallback=False)
+            except Exception:
+                active_provider = None
+        await collect_paper_content(
+            ref_path=route_spec.get("ref"),
+            resume_id=route_spec.get("resume"),
+            provider=active_provider,
+            console=out,
+            input_fn=input_fn,
+            yes=bool(route_spec.get("yes")),
+        )
         return True
 
     if rtype == "pdf_fill":

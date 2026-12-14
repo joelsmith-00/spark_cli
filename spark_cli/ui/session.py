@@ -86,6 +86,7 @@ SLASH_COMMANDS: dict[str, str] = {
     "/form": "Create a Google Form from a topic (/form <topic> --questions N)",
     "/letter": "Write a formal letter (/letter <request> [--local] [--format both|docx|pdf] [--yes])",
     "/fill-pdf": "Fill content into a sample PDF (/fill-pdf --ref <sample.pdf> --content <file>)",
+    "/paper": "Guided section-by-section paper writer from a reference PDF/DOCX (/paper [--ref <file>] [--resume <id>])",
     "/pdf-analyze": "Classify and inspect fields/regions in a PDF (/pdf-analyze <file.pdf>)",
     "/files": "Inspect and manage allowlisted files (ls | find | info | trash | restore | trash-list)",
     "/index": "Manage local SQLite FTS5 file index (build | status | clear | exclude)",
@@ -869,7 +870,7 @@ class InteractiveSession:
             ),
             (
                 "Recipes & Documents",
-                ("/recipes", "/form", "/letter", "/fill-pdf", "/pdf-analyze", "/outputs"),
+                ("/recipes", "/form", "/letter", "/paper", "/fill-pdf", "/pdf-analyze", "/outputs"),
             ),
             (
                 "Files & Local Index",
@@ -1879,6 +1880,32 @@ class InteractiveSession:
                     self.console.print("[yellow]Usage:[/yellow] /pdf-analyze <file.pdf>")
                 else:
                     pdf_analyze_cmd(file=args[0].lstrip("@"))
+                return True
+
+            if cmd == "/paper":
+                from spark_cli.main import paper_cmd
+
+                p_ref: Optional[str] = None
+                p_resume: Optional[str] = None
+                p_yes = False
+                pi = 0
+                while pi < len(args):
+                    tok = args[pi]
+                    if tok in ("--ref", "-r") and pi + 1 < len(args):
+                        p_ref = args[pi + 1].lstrip("@")
+                        pi += 2
+                    elif tok == "--resume" and pi + 1 < len(args):
+                        p_resume = args[pi + 1]
+                        pi += 2
+                    elif tok in ("--yes", "-y"):
+                        p_yes = True
+                        pi += 1
+                    elif not tok.startswith("-") and p_ref is None:
+                        p_ref = tok.lstrip("@")
+                        pi += 1
+                    else:
+                        pi += 1
+                paper_cmd(ref_arg=None, ref=p_ref, resume=p_resume, yes=p_yes)
                 return True
 
             if cmd == "/fill-pdf":

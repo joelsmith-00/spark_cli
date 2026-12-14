@@ -6232,6 +6232,47 @@ def fill_pdf_cmd(
         raise typer.Exit(code=1)
 
 
+@app.command(name="paper")
+def paper_cmd(
+    ref_arg: Optional[str] = typer.Argument(None, help="Optional reference paper path (.pdf/.docx/.dotx)."),
+    ref: Optional[str] = typer.Option(None, "--ref", "-r", help="Reference paper path (.pdf/.docx/.dotx)."),
+    resume: Optional[str] = typer.Option(None, "--resume", help="Resume a saved session ID from ~/.spark/papers/."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Approve collected plan automatically."),
+) -> None:
+    """Guided section-by-section paper writer from a PDF/DOCX reference paper."""
+    from spark_cli.paper.collector import collect_paper_content
+    from spark_cli.pdfx.analyze import ScannedPdfError
+    from spark_cli.providers.factory import get_provider
+
+    print_banner()
+    cfg = load_config()
+    try:
+        provider = get_provider(cfg, warn_on_fallback=False)
+    except Exception:
+        provider = None
+
+    target_ref = ref or ref_arg
+    try:
+        _run_async(
+            collect_paper_content(
+                ref_path=target_ref,
+                resume_id=resume,
+                provider=provider,
+                console=console,
+                yes=yes,
+            )
+        )
+    except PermissionError as err:
+        _handle_files_permission_error(err, target_ref or "")
+        raise typer.Exit(code=1)
+    except ScannedPdfError as err:
+        console.print(f"[bold red]✘ {err}[/bold red]")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ paper error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
 # ============================================================================
 # Stage 8F-1 Commands: Read-Only Google Classroom Downloader
 # ============================================================================
