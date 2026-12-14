@@ -340,7 +340,7 @@ def _build_long_list_html(count: int = 200) -> str:
 
 
 def _render_mock_docs_editor_html(server: ThreadingHTTPServer) -> str:
-    """Render an interactive Google Docs Editor mock for local testing."""
+    """Render an interactive Google Docs Editor mock for local testing (supports letter & Stage 16B paper menus)."""
     import json as _json
 
     state = getattr(
@@ -348,7 +348,10 @@ def _render_mock_docs_editor_html(server: ThreadingHTTPServer) -> str:
         "_mock_doc_state",
         {"title": "Untitled document", "text": "", "bold_lines": [], "aligned": "left", "share_opened": False},
     )
+    fail_menu = str(getattr(server, "_mock_docs_fail_menu", "") or "")
     initial_json = _json.dumps(state)
+    cols_hidden_attr = " hidden" if fail_menu == "columns" else ""
+    page_setup_hidden_attr = " hidden" if fail_menu == "page_setup" else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -358,13 +361,17 @@ def _render_mock_docs_editor_html(server: ThreadingHTTPServer) -> str:
     body {{ font-family: Arial, sans-serif; margin: 0; background: #f8f9fa; color: #202124; }}
     .docs-topbar {{ display: flex; align-items: center; gap: 12px; padding: 10px 18px; background: #fff; border-bottom: 1px solid #dadce0; }}
     .docs-menubar {{ display: flex; gap: 10px; position: relative; }}
-    .menu-popup {{ position: absolute; top: 30px; left: 0; background: #fff; border: 1px solid #ccc; box-shadow: 0 2px 8px rgba(0,0,0,0.15); padding: 4px 0; min-width: 190px; z-index: 20; }}
+    .menu-popup {{ position: absolute; top: 30px; left: 0; background: #fff; border: 1px solid #ccc; box-shadow: 0 2px 8px rgba(0,0,0,0.15); padding: 4px 0; min-width: 210px; z-index: 20; }}
     .submenu-popup {{ position: relative; margin-left: 14px; border-left: 2px solid #8a5cff; padding-left: 6px; }}
     .menu-item {{ display: block; width: 100%; text-align: left; background: transparent; border: none; padding: 7px 14px; cursor: pointer; font-size: 13px; }}
     .menu-item:hover {{ background: #f1f3f4; }}
+    [hidden] {{ display: none !important; }}
+    .modal-box {{ position: fixed; top: 100px; left: 120px; background: #fff; border: 1px solid #aaa; box-shadow: 0 4px 16px rgba(0,0,0,0.2); padding: 16px; z-index: 60; min-width: 260px; }}
     .editor-wrap {{ max-width: 760px; margin: 28px auto; background: #fff; min-height: 540px; padding: 56px 64px; box-shadow: 0 1px 4px rgba(0,0,0,0.15); }}
     #mock-doc-editor {{ min-height: 460px; outline: none; font-size: 14px; line-height: 1.5; white-space: pre-wrap; }}
     .status-pill {{ font-size: 12px; color: #5f6368; margin-left: 8px; }}
+    .mock-fig-table {{ border: 1px solid #bbb; border-collapse: collapse; margin: 6px 0; width: 220px; }}
+    .mock-fig-table td {{ border: 1px solid #bbb; padding: 8px; color: #666; text-align: center; min-height: 40px; }}
   </style>
 </head>
 <body>
@@ -377,22 +384,106 @@ def _render_mock_docs_editor_html(server: ThreadingHTTPServer) -> str:
   </div>
   <div class="docs-topbar docs-menubar" role="menubar">
     <div style="position:relative;">
-      <button type="button" role="menuitem" id="menu-file" onclick="toggleFileMenu()">File</button>
+      <button type="button" role="menuitem" id="menu-file" onclick="toggleMenu('file-menu')">File</button>
       <div id="file-menu" class="menu-popup" hidden>
-        <button type="button" role="menuitem" id="menu-download" class="menu-item" onclick="toggleDownloadSubmenu()">Download ▸</button>
+        <button type="button" role="menuitem" id="menu-page-setup" class="menu-item" onclick="openDialog('page-setup-dialog')"{page_setup_hidden_attr}>Page setup</button>
+        <button type="button" role="menuitem" id="menu-download" class="menu-item" onclick="toggleSubmenu('download-submenu')">Download ▸</button>
         <div id="download-submenu" class="submenu-popup" hidden>
           <a id="dl-docx" role="menuitem" class="menu-item" href="/docs/download/docx" download="document.docx">Microsoft Word (.docx)</a>
           <a id="dl-pdf" role="menuitem" class="menu-item" href="/docs/download/pdf" download="document.pdf">PDF Document (.pdf)</a>
         </div>
       </div>
     </div>
+    <div style="position:relative;">
+      <button type="button" role="menuitem" id="menu-insert" onclick="toggleMenu('insert-menu')">Insert</button>
+      <div id="insert-menu" class="menu-popup" hidden>
+        <button type="button" role="menuitem" id="menu-break" class="menu-item" onclick="toggleSubmenu('break-submenu')">Break ▸</button>
+        <div id="break-submenu" class="submenu-popup" hidden>
+          <button type="button" role="menuitem" id="menu-section-break-cont" class="menu-item" onclick="insertSectionBreakCont()">Section break (continuous)</button>
+        </div>
+        <button type="button" role="menuitem" id="menu-table" class="menu-item" onclick="toggleSubmenu('table-submenu')">Table ▸</button>
+        <div id="table-submenu" class="submenu-popup" hidden>
+          <button type="button" role="menuitem" id="menu-table-1x1" class="menu-item" onclick="insertOneByOneTable()">1x1</button>
+        </div>
+      </div>
+    </div>
+    <div style="position:relative;">
+      <button type="button" role="menuitem" id="menu-format" onclick="toggleMenu('format-menu')">Format</button>
+      <div id="format-menu" class="menu-popup" hidden>
+        <button type="button" role="menuitem" id="menu-columns" class="menu-item" onclick="toggleSubmenu('columns-submenu')"{cols_hidden_attr}>Columns ▸</button>
+        <div id="columns-submenu" class="submenu-popup" hidden>
+          <button type="button" role="menuitem" id="menu-cols-more" class="menu-item" onclick="openDialog('columns-dialog')">More options</button>
+        </div>
+        <button type="button" role="menuitem" id="menu-styles" class="menu-item" onclick="toggleSubmenu('styles-submenu')">Paragraph styles ▸</button>
+        <div id="styles-submenu" class="submenu-popup" hidden>
+          <button type="button" role="menuitem" id="menu-h1-apply" class="menu-item" onclick="applyStyle('Heading 1')">Apply 'Heading 1'</button>
+          <button type="button" role="menuitem" id="menu-h1-update" class="menu-item" onclick="updateStyle('Heading 1')">Update 'Heading 1' to match</button>
+          <button type="button" role="menuitem" id="menu-h2-apply" class="menu-item" onclick="applyStyle('Heading 2')">Apply 'Heading 2'</button>
+          <button type="button" role="menuitem" id="menu-normal-apply" class="menu-item" onclick="applyStyle('Normal text')">Apply 'Normal text'</button>
+        </div>
+        <button type="button" role="menuitem" id="menu-align-indent" class="menu-item" onclick="toggleSubmenu('align-submenu')">Align &amp; indent ▸</button>
+        <div id="align-submenu" class="submenu-popup" hidden>
+          <button type="button" role="menuitem" id="menu-align-center" class="menu-item" onclick="setAlign('center')">Center</button>
+          <button type="button" role="menuitem" id="menu-align-justify" class="menu-item" onclick="setAlign('justify')">Justified</button>
+          <button type="button" role="menuitem" id="menu-align-left" class="menu-item" onclick="setAlign('left')">Left</button>
+          <button type="button" role="menuitem" id="menu-indent-opts" class="menu-item" onclick="openDialog('indent-dialog')">Indentation options</button>
+        </div>
+        <button type="button" role="menuitem" id="menu-line-spacing" class="menu-item" onclick="toggleSubmenu('spacing-submenu')">Line &amp; paragraph spacing ▸</button>
+        <div id="spacing-submenu" class="submenu-popup" hidden>
+          <button type="button" role="menuitem" id="menu-custom-spacing" class="menu-item" onclick="openDialog('spacing-dialog')">Custom spacing</button>
+        </div>
+        <button type="button" role="menuitem" id="menu-text" class="menu-item" onclick="toggleSubmenu('text-submenu')">Text ▸</button>
+        <div id="text-submenu" class="submenu-popup" hidden>
+          <button type="button" role="menuitem" id="menu-highlight" class="menu-item" onclick="applyHighlight('yellow')">Highlight color yellow</button>
+          <button type="button" role="menuitem" id="menu-bold" class="menu-item" onclick="toggleBoldCmd()">Bold</button>
+          <button type="button" role="menuitem" id="menu-italic" class="menu-item" onclick="toggleItalicCmd()">Italic</button>
+        </div>
+      </div>
+    </div>
   </div>
+
+  <div id="page-setup-dialog" class="modal-box" role="dialog" aria-label="Page setup" hidden>
+    <h3>Page setup</h3>
+    <label>Paper size <select id="ps-paper-size" aria-label="Paper size"><option value="Letter">Letter</option><option value="A4">A4</option></select></label><br/>
+    <label>Top <input id="ps-top" aria-label="Top margin" type="text" value="0.75" /></label><br/>
+    <label>Bottom <input id="ps-bottom" aria-label="Bottom margin" type="text" value="1.0" /></label><br/>
+    <label>Left <input id="ps-left" aria-label="Left margin" type="text" value="0.625" /></label><br/>
+    <label>Right <input id="ps-right" aria-label="Right margin" type="text" value="0.625" /></label><br/>
+    <button type="button" onclick="applyPageSetup()">OK</button>
+  </div>
+  <div id="columns-dialog" class="modal-box" role="dialog" aria-label="Column options" hidden>
+    <h3>Column options</h3>
+    <label>Number of columns <input id="col-num" aria-label="Number of columns" type="text" value="2" /></label><br/>
+    <label>Spacing (inches) <input id="col-gap" aria-label="Column spacing" type="text" value="0.25" /></label><br/>
+    <button type="button" onclick="applyColumnsDialog()">Apply</button>
+  </div>
+  <div id="indent-dialog" class="modal-box" role="dialog" aria-label="Indentation options" hidden>
+    <h3>Indentation options</h3>
+    <label>Special indent <select id="ind-special" aria-label="Special indent"><option value="None">None</option><option value="Hanging">Hanging</option><option value="First line">First line</option></select></label><br/>
+    <label>Indent amount <input id="ind-amt" aria-label="Indent amount" type="text" value="0.25" /></label><br/>
+    <button type="button" onclick="applyIndentDialog()">Apply</button>
+  </div>
+  <div id="spacing-dialog" class="modal-box" role="dialog" aria-label="Custom spacing" hidden>
+    <h3>Custom spacing</h3>
+    <label>Line spacing <input id="sp-line" aria-label="Line spacing" type="text" value="1.15" /></label><br/>
+    <button type="button" onclick="applySpacingDialog()">Apply</button>
+  </div>
+
   <div class="editor-wrap">
     <div id="mock-doc-editor" role="textbox" aria-label="Document content" contenteditable="true" tabindex="0"></div>
+    <div id="mock-tables-container"></div>
   </div>
 
 <script>
 const docState = {initial_json};
+docState.page_setup = docState.page_setup || {{}};
+docState.columns = docState.columns || {{num: 1, spacing_in: 0.25}};
+docState.styles_applied = docState.styles_applied || [];
+docState.styles_updated = docState.styles_updated || [];
+docState.tables = docState.tables || [];
+docState.highlighted = docState.highlighted || [];
+docState.alignments = docState.alignments || [];
+
 const editor = document.getElementById('mock-doc-editor');
 const titleInput = document.getElementById('doc-title');
 const statusEl = document.getElementById('save-status');
@@ -445,16 +536,140 @@ editor.addEventListener('keydown', (e) => {{
   }}
 }});
 
-function toggleFileMenu() {{
-  const m = document.getElementById('file-menu');
-  m.hidden = !m.hidden;
+function closeAllMenus() {{
+  ['file-menu', 'insert-menu', 'format-menu'].forEach((id) => {{
+    const el = document.getElementById(id);
+    if (el) el.hidden = true;
+  }});
+  document.querySelectorAll('.submenu-popup').forEach((sub) => {{
+    sub.hidden = true;
+  }});
 }}
-
-function toggleDownloadSubmenu() {{
-  const s = document.getElementById('download-submenu');
+function toggleMenu(id) {{
+  const target = document.getElementById(id);
+  const wasHidden = target.hidden;
+  closeAllMenus();
+  target.hidden = !wasHidden;
+}}
+function toggleFileMenu() {{ toggleMenu('file-menu'); }}
+function toggleSubmenu(id) {{
+  const s = document.getElementById(id);
   s.hidden = !s.hidden;
 }}
-
+function toggleDownloadSubmenu() {{ toggleSubmenu('download-submenu'); }}
+function openDialog(id) {{
+  closeAllMenus();
+  document.getElementById(id).hidden = false;
+}}
+function placeCaretAtEnd(el) {{
+  el.focus();
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  range.collapse(false);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+}}
+function applyPageSetup() {{
+  docState.page_setup = {{
+    paper_size: document.getElementById('ps-paper-size').value,
+    top: parseFloat(document.getElementById('ps-top').value || '1'),
+    bottom: parseFloat(document.getElementById('ps-bottom').value || '1'),
+    left: parseFloat(document.getElementById('ps-left').value || '1'),
+    right: parseFloat(document.getElementById('ps-right').value || '1')
+  }};
+  document.getElementById('page-setup-dialog').hidden = true;
+  placeCaretAtEnd(editor);
+  pushDocState();
+}}
+function insertSectionBreakCont() {{
+  closeAllMenus();
+  docState.section_break = true;
+  placeCaretAtEnd(editor);
+  pushDocState();
+}}
+function applyColumnsDialog() {{
+  docState.columns = {{
+    num: parseInt(document.getElementById('col-num').value || '1', 10),
+    spacing_in: parseFloat(document.getElementById('col-gap').value || '0.25')
+  }};
+  document.getElementById('columns-dialog').hidden = true;
+  placeCaretAtEnd(editor);
+  pushDocState();
+}}
+function applyStyle(name) {{
+  closeAllMenus();
+  docState.styles_applied.push(name);
+  placeCaretAtEnd(editor);
+  pushDocState();
+}}
+function updateStyle(name) {{
+  closeAllMenus();
+  docState.styles_updated.push(name);
+  placeCaretAtEnd(editor);
+  pushDocState();
+}}
+function setAlign(al) {{
+  closeAllMenus();
+  docState.aligned = al;
+  docState.alignments.push(al);
+  placeCaretAtEnd(editor);
+  pushDocState();
+}}
+function applyIndentDialog() {{
+  docState.indentation = {{
+    special: document.getElementById('ind-special').value,
+    amount_in: parseFloat(document.getElementById('ind-amt').value || '0.25')
+  }};
+  document.getElementById('indent-dialog').hidden = true;
+  placeCaretAtEnd(editor);
+  pushDocState();
+}}
+function applySpacingDialog() {{
+  docState.line_spacing = parseFloat(document.getElementById('sp-line').value || '1.15');
+  document.getElementById('spacing-dialog').hidden = true;
+  placeCaretAtEnd(editor);
+  pushDocState();
+}}
+function applyHighlight(clr) {{
+  closeAllMenus();
+  docState.highlighted.push(clr);
+  placeCaretAtEnd(editor);
+  pushDocState();
+}}
+function toggleBoldCmd() {{
+  closeAllMenus();
+  docState.bold_lines = docState.bold_lines || [];
+  docState.bold_lines.push('menu');
+  placeCaretAtEnd(editor);
+  pushDocState();
+}}
+function toggleItalicCmd() {{
+  closeAllMenus();
+  docState.italic_lines = docState.italic_lines || [];
+  docState.italic_lines.push('menu');
+  placeCaretAtEnd(editor);
+  pushDocState();
+}}
+function insertOneByOneTable() {{
+  closeAllMenus();
+  const idx = docState.tables.length + 1;
+  docState.tables.push({{num: idx, rows: 1, cols: 1}});
+  const tbl = document.createElement('table');
+  tbl.className = 'mock-fig-table';
+  tbl.setAttribute('role', 'table');
+  const tr = document.createElement('tr');
+  const td = document.createElement('td');
+  td.setAttribute('contenteditable', 'true');
+  td.textContent = '';
+  tr.appendChild(td);
+  tbl.appendChild(tr);
+  document.getElementById('mock-tables-container').appendChild(tbl);
+  const prefix = editor.innerText && !editor.innerText.endsWith('\\n') ? '\\n' : '';
+  editor.appendChild(document.createTextNode(`${{prefix}}[TABLE_1x1_${{idx}}]\\n`));
+  placeCaretAtEnd(editor);
+  pushDocState();
+}}
 function markShareOpened() {{
   docState.share_opened = true;
   pushDocState();
@@ -465,10 +680,49 @@ function markShareOpened() {{
 """
 
 
+def _render_mock_drive_html(server: ThreadingHTTPServer) -> str:
+    """Render mock Google Drive page supporting New -> File upload (set_input_files) & opening in Docs."""
+    return """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>My Drive - Google Drive (Mock)</title></head>
+<body>
+  <h1>My Drive</h1>
+  <button type="button" id="drive-new-btn" aria-label="New" onclick="document.getElementById('drive-new-menu').hidden=false">New</button>
+  <div id="drive-new-menu" hidden>
+    <button type="button" role="menuitem" id="drive-file-upload-btn" onclick="document.getElementById('drive-upload-input').click()">File upload</button>
+  </div>
+  <input id="drive-upload-input" type="file" style="display:none;" onchange="handleDriveUpload(this)" />
+  <div id="drive-files-list"></div>
+<script>
+function handleDriveUpload(inp) {
+  const f = inp.files && inp.files[0];
+  if (!f) return;
+  fetch('/drive/api/upload', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({filename: f.name, size: f.size})
+  }).then(() => {
+    const row = document.createElement('div');
+    const a = document.createElement('a');
+    a.href = '/docs/document/d/mock-doc-imported/edit?hl=en';
+    a.textContent = f.name;
+    row.appendChild(a);
+    row.ondblclick = () => { window.location.href = '/docs/document/d/mock-doc-imported/edit?hl=en'; };
+    document.getElementById('drive-files-list').appendChild(row);
+  });
+}
+</script>
+</body></html>
+"""
+
+
 def _build_mock_docx_bytes(server: ThreadingHTTPServer) -> bytes:
     """Build real .docx bytes from current _mock_doc_state on LocalTestServer."""
     from io import BytesIO
     from docx import Document
+    from docx.enum.section import WD_SECTION
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
 
     state = getattr(server, "_mock_doc_state", {})
     mismatch = bool(getattr(server, "_mock_doc_mismatch", False))
@@ -477,8 +731,49 @@ def _build_mock_docx_bytes(server: ThreadingHTTPServer) -> bytes:
         doc.add_paragraph("COMPLETELY DIFFERENT MISMATCHED TEXT")
     else:
         raw_text = str(state.get("text") or "")
-        for line in raw_text.splitlines():
-            doc.add_paragraph(line)
+        cols_meta = state.get("columns") if isinstance(state.get("columns"), dict) else {}
+        col_num = int(cols_meta.get("num") or 1)
+        lines = raw_text.splitlines()
+        if col_num >= 2 or state.get("section_break"):
+            body_start = 0
+            for idx, ln in enumerate(lines):
+                if re.match(r"^(?:[IVXLC]+\.\s+\S+|1\.\s+\S+)", ln.strip()):
+                    body_start = idx
+                    break
+            for ln in lines[:body_start]:
+                doc.add_paragraph(ln)
+            sec2 = doc.add_section(WD_SECTION.CONTINUOUS)
+            sectPr = sec2._sectPr
+            cols_el = sectPr.find(qn("w:cols"))
+            if cols_el is None:
+                cols_el = OxmlElement("w:cols")
+                sectPr.append(cols_el)
+            cols_el.set(qn("w:num"), str(max(2, col_num)))
+            spacing_in = float(cols_meta.get("spacing_in") or 0.25)
+            cols_el.set(qn("w:space"), str(int(spacing_in * 1440)))
+            li = body_start
+            while li < len(lines):
+                ln = lines[li]
+                s = ln.strip()
+                if s.startswith("[TABLE_1x1_"):
+                    tbl = doc.add_table(rows=1, cols=1)
+                    num_part = s.rsplit("_", 1)[-1].rstrip("]")
+                    cell_txt = f"Insert Figure {num_part} here"
+                    if li + 1 < len(lines) and (
+                        "insert figure" in lines[li + 1].lower()
+                        or "table " in lines[li + 1].lower()
+                    ):
+                        cell_txt = lines[li + 1].strip()
+                        li += 1
+                    tbl.cell(0, 0).text = cell_txt
+                elif re.match(r"^(?:[IVXLC]+\.\s+\S+|REFERENCES?)$", s, re.I):
+                    doc.add_paragraph(ln, style="Heading 1")
+                else:
+                    doc.add_paragraph(ln)
+                li += 1
+        else:
+            for line in lines:
+                doc.add_paragraph(line)
     buf = BytesIO()
     doc.save(buf)
     return buf.getvalue()
@@ -2205,6 +2500,7 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
         elif self.path.startswith("/docs/signin"):
             self._send_html(LOGIN_HTML)
         elif self.path.startswith("/docs/new"):
+            self.server._mock_docs_new_count = int(getattr(self.server, "_mock_docs_new_count", 0)) + 1  # type: ignore[attr-defined]
             self.send_response(302)
             self.send_header("Location", "/docs/document/d/mock-doc-123/edit?hl=en")
             self.end_headers()
@@ -2297,8 +2593,10 @@ if (ri) {
             mod = mod.replace("titleInput.value", "(docState.title || 'Untitled')")
             mod = mod.replace("titleInput.addEventListener", "if (titleInput) titleInput.addEventListener")
             self._send_html(mod)
-        elif self.path.startswith("/docs/document/d/mock-doc-123/edit"):
+        elif self.path.startswith("/docs/document/d/mock-doc-123/edit") or self.path.startswith("/docs/document/d/mock-doc-imported/edit"):
             self._send_html(_render_mock_docs_editor_html(self.server))  # type: ignore[arg-type]
+        elif self.path.startswith("/drive"):
+            self._send_html(_render_mock_drive_html(self.server))  # type: ignore[arg-type]
         elif self.path.startswith("/docs/download/docx"):
             payload = _build_mock_docx_bytes(self.server)  # type: ignore[arg-type]
             title = str(getattr(self.server, "_mock_doc_state", {}).get("title") or "document")
@@ -2493,6 +2791,25 @@ if (ri) {
             self.send_header("Content-Length", str(len(resp)))
             self.end_headers()
             self.wfile.write(resp)
+        elif self.path == "/drive/api/upload":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length).decode("utf-8", errors="ignore")
+            try:
+                import json as _json
+
+                payload = _json.loads(body)
+                if isinstance(payload, dict):
+                    arr = getattr(self.server, "_mock_drive_uploads", [])
+                    arr.append(payload)
+                    self.server._mock_drive_uploads = arr  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            resp = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
         elif self.path == "/api/accept-state":
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = self.rfile.read(length).decode("utf-8", errors="ignore")
@@ -2625,6 +2942,9 @@ class LocalTestServer:
         self._server = ThreadingHTTPServer((self.host, self.port), _TestRequestHandler)
         self._server._mock_form_state = {"title": "Untitled form", "description": "", "questions": []}  # type: ignore[attr-defined]
         self._server._mock_doc_state = {"title": "Untitled document", "text": "", "bold_lines": [], "aligned": "left", "share_opened": False}  # type: ignore[attr-defined]
+        self._server._mock_docs_new_count = 0  # type: ignore[attr-defined]
+        self._server._mock_docs_fail_menu = ""  # type: ignore[attr-defined]
+        self._server._mock_drive_uploads = []  # type: ignore[attr-defined]
         self._server._mock_doc_mismatch = False  # type: ignore[attr-defined]
         self._server._mock_studio_videos = []  # type: ignore[attr-defined]
         self._server._mock_classroom_mutations = []  # type: ignore[attr-defined]
@@ -2647,6 +2967,9 @@ class LocalTestServer:
         if self._server is not None:
             self._server._mock_form_state = {"title": "Untitled form", "description": "", "questions": []}  # type: ignore[attr-defined]
             self._server._mock_doc_state = {"title": "Untitled document", "text": "", "bold_lines": [], "aligned": "left", "share_opened": False}  # type: ignore[attr-defined]
+            self._server._mock_docs_new_count = 0  # type: ignore[attr-defined]
+            self._server._mock_docs_fail_menu = ""  # type: ignore[attr-defined]
+            self._server._mock_drive_uploads = []  # type: ignore[attr-defined]
             self._server._mock_doc_mismatch = False  # type: ignore[attr-defined]
             self._server._mock_studio_videos = []  # type: ignore[attr-defined]
             self._server._mock_classroom_mutations = []  # type: ignore[attr-defined]

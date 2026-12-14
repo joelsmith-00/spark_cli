@@ -43,6 +43,7 @@ def get_builtin_recipes() -> list[Recipe]:
     from spark_cli.mail.sender import GmailSendFilesRecipe
     from spark_cli.office.fill_template import FillTemplateRecipe
     from spark_cli.office.template_builder import DocFromReferenceRecipe
+    from spark_cli.paper.docs_writer import GoogleDocPaperRecipe
     from spark_cli.pdfx.fill import PdfFillRecipe
 
     return [
@@ -53,6 +54,7 @@ def get_builtin_recipes() -> list[Recipe]:
         DataScraperRecipe(),
         YouTubeUploadRecipe(),
         GoogleDocLetterRecipe(),
+        GoogleDocPaperRecipe(),
         MeetingMinutesRecipe(),
         NoticeRecipe(),
         ReportOutlineRecipe(),

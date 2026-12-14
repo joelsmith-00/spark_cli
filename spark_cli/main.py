@@ -6237,10 +6237,15 @@ def paper_cmd(
     ref_arg: Optional[str] = typer.Argument(None, help="Optional reference paper path (.pdf/.docx/.dotx)."),
     ref: Optional[str] = typer.Option(None, "--ref", "-r", help="Reference paper path (.pdf/.docx/.dotx)."),
     resume: Optional[str] = typer.Option(None, "--resume", help="Resume a saved session ID from ~/.spark/papers/."),
+    docs: Optional[bool] = typer.Option(None, "--docs/--no-docs", help="Write the approved paper in Google Docs after collection."),
+    out: Optional[str] = typer.Option(None, "--out", "-o", help="Allowlisted folder for downloaded .docx and .pdf."),
+    show: bool = typer.Option(False, "--show", help="Show the browser window while writing in Google Docs."),
+    headless: bool = typer.Option(False, "--headless", help="Run browser headless while writing in Google Docs."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Approve collected plan automatically."),
 ) -> None:
     """Guided section-by-section paper writer from a PDF/DOCX reference paper."""
-    from spark_cli.paper.collector import collect_paper_content
+    from spark_cli.paper.collector import collect_paper_content, load_paper_project
+    from spark_cli.paper.docs_writer import execute_google_docs_paper
     from spark_cli.pdfx.analyze import ScannedPdfError
     from spark_cli.providers.factory import get_provider
 
@@ -6253,15 +6258,30 @@ def paper_cmd(
 
     target_ref = ref or ref_arg
     try:
-        _run_async(
-            collect_paper_content(
-                ref_path=target_ref,
-                resume_id=resume,
-                provider=provider,
-                console=console,
-                yes=yes,
+        if resume and docs is True:
+            cand_proj = load_paper_project(resume)
+            if cand_proj.status in ("approved", "completed"):
+                project = cand_proj
+            else:
+                project = _run_async(
+                    collect_paper_content(
+                        ref_path=target_ref,
+                        resume_id=resume,
+                        provider=provider,
+                        console=console,
+                        yes=yes,
+                    )
+                )
+        else:
+            project = _run_async(
+                collect_paper_content(
+                    ref_path=target_ref,
+                    resume_id=resume,
+                    provider=provider,
+                    console=console,
+                    yes=yes,
+                )
             )
-        )
     except PermissionError as err:
         _handle_files_permission_error(err, target_ref or "")
         raise typer.Exit(code=1)
@@ -6270,6 +6290,67 @@ def paper_cmd(
         raise typer.Exit(code=1)
     except Exception as err:
         console.print(f"[bold red]✘ paper error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    if project.status not in ("approved", "completed"):
+        return
+
+    should_write_docs = bool(docs)
+    if docs is None:
+        if yes:
+            should_write_docs = False
+        else:
+            try:
+                ans_docs = input("Write approved paper in Google Docs now? [y/n] ").strip().lower()
+                should_write_docs = ans_docs in ("y", "yes")
+            except (EOFError, KeyboardInterrupt):
+                should_write_docs = False
+
+    if not should_write_docs:
+        return
+
+    eff_headless = False if show else (True if headless else cfg.headless)
+    try:
+        from spark_cli.browser import BrowserSession
+
+        async def _run_docs_flow() -> Any:
+            async with BrowserSession(
+                profile=cfg.profile,
+                headless=eff_headless,
+                downloads_dir=out or cfg.downloads_dir,
+                config=cfg,
+            ) as sess:
+                return await execute_google_docs_paper(
+                    project,
+                    sess,
+                    dl_dir=out,
+                    provider=provider,
+                    config=cfg,
+                    ui=console,
+                    yes=yes,
+                )
+
+        res = _run_async(_run_docs_flow())
+        if not res.success:
+            raise typer.Exit(code=1)
+        console.print(
+            Panel(
+                f"Title: {res.outputs.get('title')}\n"
+                f"Google Docs URL: {res.outputs.get('doc_url') or '-'}\n"
+                f"Word (.docx): {res.outputs.get('docx_path') or '-'}\n"
+                f"PDF (.pdf): {res.outputs.get('pdf_path') or '-'}\n"
+                f"Verification: {res.outputs.get('verification') or '-'}",
+                title=f"[bold {YELLOW}]⚡ Google Docs Paper Complete[/]",
+                border_style=GREEN,
+            )
+        )
+    except PermissionError as err:
+        _handle_files_permission_error(err, out or "")
+        raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
+    except Exception as err:
+        console.print(f"[bold red]✘ Google Docs paper error:[/bold red] {err}")
         raise typer.Exit(code=1)
 
 

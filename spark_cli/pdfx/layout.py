@@ -1613,8 +1613,8 @@ def _render_block_into_container(
     frame_height_scale: float = 1.0,
 ) -> None:
     sl = mb.slot
-    if sl.image_asset is not None:
-        if mb.action == "blank_frame":
+    if sl.role == "figure_frame" or sl.image_asset is not None:
+        if mb.action == "blank_frame" or sl.image_asset is None:
             _render_blank_figure_frame(
                 container,
                 mb,

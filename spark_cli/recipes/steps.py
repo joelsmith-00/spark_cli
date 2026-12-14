@@ -169,6 +169,10 @@ def _sync_progress_outputs(progress: RecipeProgress, shared_state: dict[str, Any
     """Copy resumable primitive/dict keys from shared_state into progress.outputs."""
     for key in (
         "completed_questions",
+        "completed_elements",
+        "last_completed_element",
+        "page_setup_done",
+        "columns_done",
         "form_id",
         "doc_id",
         "doc_url",

@@ -15,6 +15,12 @@ from spark_cli.paper.collector import (
     render_approval_plan,
     save_paper_project,
 )
+from spark_cli.paper.docs_writer import (
+    GoogleDocPaperRecipe,
+    build_local_paper_from_project,
+    execute_google_docs_paper,
+    verify_paper_docx,
+)
 from spark_cli.paper.models import (
     CaptionStyleSpec,
     CollectedSectionEntry,
@@ -30,6 +36,7 @@ __all__ = [
     "CaptionStyleSpec",
     "CollectedSectionEntry",
     "DetectedPaperSection",
+    "GoogleDocPaperRecipe",
     "HeadingStyleSpec",
     "PaperProject",
     "PaperReferenceSpec",
@@ -37,9 +44,11 @@ __all__ = [
     "TitleBlockSpec",
     "analyze_paper_reference",
     "assert_no_reference_leakage",
+    "build_local_paper_from_project",
     "collect_paper_content",
     "draft_section_from_notes",
     "estimate_page_count",
+    "execute_google_docs_paper",
     "get_paper_content_path",
     "get_papers_dir",
     "list_paper_projects",
@@ -49,4 +58,5 @@ __all__ = [
     "render_approval_plan",
     "render_format_summary",
     "save_paper_project",
+    "verify_paper_docx",
 ]

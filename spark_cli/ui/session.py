@@ -1887,6 +1887,10 @@ class InteractiveSession:
 
                 p_ref: Optional[str] = None
                 p_resume: Optional[str] = None
+                p_out: Optional[str] = None
+                p_docs: Optional[bool] = None
+                p_show = False
+                p_headless = False
                 p_yes = False
                 pi = 0
                 while pi < len(args):
@@ -1897,6 +1901,21 @@ class InteractiveSession:
                     elif tok == "--resume" and pi + 1 < len(args):
                         p_resume = args[pi + 1]
                         pi += 2
+                    elif tok in ("--out", "-o") and pi + 1 < len(args):
+                        p_out = args[pi + 1].lstrip("@")
+                        pi += 2
+                    elif tok == "--docs":
+                        p_docs = True
+                        pi += 1
+                    elif tok == "--no-docs":
+                        p_docs = False
+                        pi += 1
+                    elif tok == "--show":
+                        p_show = True
+                        pi += 1
+                    elif tok == "--headless":
+                        p_headless = True
+                        pi += 1
                     elif tok in ("--yes", "-y"):
                         p_yes = True
                         pi += 1
@@ -1905,7 +1924,16 @@ class InteractiveSession:
                         pi += 1
                     else:
                         pi += 1
-                paper_cmd(ref_arg=None, ref=p_ref, resume=p_resume, yes=p_yes)
+                paper_cmd(
+                    ref_arg=None,
+                    ref=p_ref,
+                    resume=p_resume,
+                    docs=p_docs,
+                    out=p_out,
+                    show=p_show,
+                    headless=p_headless,
+                    yes=p_yes,
+                )
                 return True
 
             if cmd == "/fill-pdf":
