@@ -1817,6 +1817,8 @@ class InteractiveSession:
                 p_flatten = False
                 p_preview = False
                 p_yes = False
+                p_blank: Optional[bool] = None
+                p_gdocs = False
                 pi = 0
                 while pi < len(args):
                     tok = args[pi]
@@ -1841,6 +1843,15 @@ class InteractiveSession:
                     elif tok == "--preview":
                         p_preview = True
                         pi += 1
+                    elif tok == "--blank-images":
+                        p_blank = True
+                        pi += 1
+                    elif tok == "--keep-images":
+                        p_blank = False
+                        pi += 1
+                    elif tok == "--to-google-docs":
+                        p_gdocs = True
+                        pi += 1
                     elif tok in ("--yes", "-y"):
                         p_yes = True
                         pi += 1
@@ -1850,7 +1861,7 @@ class InteractiveSession:
                     else:
                         pi += 1
                 if not p_ref:
-                    self.console.print('[yellow]Usage:[/yellow] /fill-pdf --ref <sample.pdf> [--content <file> | --text "..."] [--out file] [--flatten] [--preview] [--yes]')
+                    self.console.print('[yellow]Usage:[/yellow] /fill-pdf --ref <sample.pdf> [--content <file> | --text "..."] [--out file] [--flatten] [--preview] [--blank-images|--keep-images] [--to-google-docs] [--yes]')
                 else:
                     fill_pdf_cmd(
                         ref=p_ref,
@@ -1860,6 +1871,8 @@ class InteractiveSession:
                         mode=p_mode,
                         flatten=p_flatten,
                         preview=p_preview,
+                        blank_images=p_blank,
+                        to_google_docs=p_gdocs,
                         yes=p_yes,
                     )
                 return True

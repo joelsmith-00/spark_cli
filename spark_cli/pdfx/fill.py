@@ -74,7 +74,10 @@ class PdfFillResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     docx_path: str = ""
     fidelity_score: Optional[float] = None
+    aspect_scores: dict[str, float] = Field(default_factory=dict)
+    weak_aspects: list[str] = Field(default_factory=list)
     side_by_side_path: str = ""
+    google_doc_url: str = ""
 
 
 def _select_input_reader(input_fn: Optional[Callable[[str], str]]) -> Optional[Callable[[str], str]]:
@@ -719,7 +722,7 @@ def render_pdf_previews(
 
 async def run_pdf_fill_workflow(
     *,
-    ref: str | Path,
+    ref: Optional[str | Path] = None,
     content: Optional[str | Path] = None,
     text: Optional[str] = None,
     out: Optional[str | Path] = None,
@@ -727,13 +730,26 @@ async def run_pdf_fill_workflow(
     flatten: bool = False,
     preview: bool = False,
     yes: bool = False,
+    blank_images: Optional[bool] = None,
+    to_google_docs: bool = False,
     provider: Optional[BaseProvider] = None,
     console: Optional[Console] = None,
     input_fn: Optional[Callable[[str], str]] = None,
 ) -> PdfFillResult:
     """Analyze a sample PDF, map user content, confirm, fill into a NEW file, and verify."""
     out_con = console or create_console()
-    safe_ref = resolve_office_input(ref, action="pdf_fill_ref")
+    reader = _select_input_reader(input_fn)
+
+    ref_str = str(ref or "").strip().lstrip("@")
+    if not ref_str and reader is not None:
+        try:
+            ref_str = (reader("Path to sample PDF (.pdf): ") or "").strip().lstrip("@")
+        except (EOFError, KeyboardInterrupt):
+            ref_str = ""
+    if not ref_str:
+        raise ValueError("Provide a sample PDF via --ref <sample.pdf>.")
+
+    safe_ref = resolve_office_input(ref_str, action="pdf_fill_ref")
     analysis = analyze_pdf(safe_ref)
 
     for note in analysis.notes:
@@ -750,6 +766,13 @@ async def run_pdf_fill_workflow(
         chosen_mode = "flat_form"
 
     raw_source: str | Path = text if (text is not None and text.strip()) else (content or "")
+    if not str(raw_source).strip() and reader is not None:
+        try:
+            ans_c = (reader("Path to your content file (.txt/.md/.docx/.pdf) or paste text: ") or "").strip()
+            if ans_c:
+                raw_source = ans_c.lstrip("@")
+        except (EOFError, KeyboardInterrupt):
+            pass
     if not str(raw_source).strip():
         raise ValueError("Provide user content via --content <file> or --text \"...\".")
 
@@ -763,6 +786,8 @@ async def run_pdf_fill_workflow(
             out=out,
             preview=preview,
             yes=yes,
+            blank_images=blank_images,
+            to_google_docs=to_google_docs,
             provider=provider,
             console=out_con,
             input_fn=input_fn,
@@ -778,7 +803,10 @@ async def run_pdf_fill_workflow(
             preview_dir=layout_res.preview_dir,
             warnings=layout_res.warnings,
             fidelity_score=layout_res.fidelity_score,
+            aspect_scores=layout_res.aspect_scores,
+            weak_aspects=layout_res.weak_aspects,
             side_by_side_path=layout_res.side_by_side_path,
+            google_doc_url=layout_res.google_doc_url,
         )
 
     out_pdf_path = resolve_pdf_fill_output(
@@ -857,6 +885,9 @@ class PdfFillRecipe(Recipe):
         "format of sample pdf",
         "pdf form fill",
         "put content in pdf",
+        "research paper format",
+        "paper template",
+        "type my research paper",
     ]
     inputs = [
         RecipeInput(name="ref", type="str", description="Sample PDF path", required=True),
@@ -867,6 +898,8 @@ class PdfFillRecipe(Recipe):
         RecipeInput(name="flatten", type="bool", description="Flatten AcroForm fields", default=False, required=False),
         RecipeInput(name="preview", type="bool", description="Render page PNG previews", default=False, required=False),
         RecipeInput(name="yes", type="bool", description="Skip confirmation when no slots missing", default=False, required=False),
+        RecipeInput(name="blank_images", type="bool", description="Replace sample images with blank figure frames", default=True, required=False),
+        RecipeInput(name="to_google_docs", type="bool", description="Upload generated .docx to Google Drive/Docs", default=False, required=False),
     ]
 
     def resolve_inputs(self, raw_inputs: dict[str, Any]) -> dict[str, Any]:

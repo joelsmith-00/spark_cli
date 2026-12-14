@@ -6104,6 +6104,16 @@ def fill_pdf_cmd(
     mode: str = typer.Option("auto", "--mode", help="Mode: auto|acroform|flat|document."),
     flatten: bool = typer.Option(False, "--flatten", help="Flatten AcroForm fields after filling."),
     preview: bool = typer.Option(False, "--preview", help="Render PNG previews to ~/.spark/outputs/pdf-fill/."),
+    blank_images: Optional[bool] = typer.Option(
+        None,
+        "--blank-images/--keep-images",
+        help="Replace sample figures with empty frames (default ON for two-column papers) or keep sample images.",
+    ),
+    to_google_docs: bool = typer.Option(
+        False,
+        "--to-google-docs",
+        help="EXPERIMENTAL: upload generated .docx to Google Drive and open in Google Docs (typed confirmation required).",
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Approve automatically when no slots are missing."),
 ) -> None:
     """Analyze a sample PDF and fill user content into its AcroForm fields, blank regions, or layout."""
@@ -6129,6 +6139,8 @@ def fill_pdf_cmd(
                 flatten=flatten,
                 preview=preview,
                 yes=yes,
+                blank_images=blank_images,
+                to_google_docs=to_google_docs,
                 provider=provider,
                 console=console,
             )

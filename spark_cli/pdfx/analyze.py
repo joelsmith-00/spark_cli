@@ -413,7 +413,7 @@ def _analyze_with_pymupdf(path: Path) -> PdfAnalysis:
                     dom = max(spans_out, key=lambda s: len(s.text.strip()))
                     b_font, b_size, b_bold, b_italic, b_color = dom.font, dom.size, dom.bold, dom.italic, dom.color
 
-                if b_y1 <= ph * 0.12:
+                if b_y1 <= ph * 0.08 and b_size <= 12.0:
                     top_texts[full_txt] = top_texts.get(full_txt, 0) + 1
                 if b_y0 >= ph * 0.88:
                     bottom_texts[full_txt] = bottom_texts.get(full_txt, 0) + 1
@@ -429,7 +429,7 @@ def _analyze_with_pymupdf(path: Path) -> PdfAnalysis:
                         bold=b_bold,
                         italic=b_italic,
                         color=b_color,
-                        is_header=(b_y1 <= ph * 0.10),
+                        is_header=(b_y1 <= ph * 0.06 and b_size <= 12.0),
                         is_footer=(b_y0 >= ph * 0.90),
                         is_bullet=is_bul,
                         rotated=has_rot,
@@ -560,10 +560,12 @@ def _analyze_with_pymupdf(path: Path) -> PdfAnalysis:
                         if not any(_rects_overlap(cbox, f.bbox, pad=4.0) for f in p_fields):
                             lbl, lbox = _nearest_label_for_bbox(cbox, line_items, prefer_right_for_checkbox=True)
                             p_boxes.append(CheckboxInfo(page=idx, bbox=cbox, label=lbl or f"checkbox_{len(p_boxes)+1}", label_bbox=lbox))
-                    elif w_pt >= 24.0 and 10.0 <= h_pt <= 80.0:
+                    elif w_pt >= 35.0 and h_pt <= 3.0:
+                        table_lines.append((round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)))
+                    elif w_pt >= 24.0 and 10.0 <= h_pt <= ph * 0.85:
                         rbox: BBox = (round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2))
                         has_inside = any(_rects_overlap(rbox, tb, pad=-2.0) for tb, _ in line_items)
-                        if not has_inside and not any(_rects_overlap(rbox, f.bbox, pad=4.0) for f in p_fields):
+                        if h_pt <= 80.0 and not has_inside and not any(_rects_overlap(rbox, f.bbox, pad=4.0) for f in p_fields):
                             lbl, lbox = _nearest_label_for_bbox(rbox, line_items)
                             if lbl:
                                 p_regions.append(

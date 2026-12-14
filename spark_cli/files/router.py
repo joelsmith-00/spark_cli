@@ -42,7 +42,7 @@ _KNOWN_EXTS = (
 
 _FOLDER_RE = re.compile(r"(?:in|from|inside|under|folder|dir|at)\s+(@?[~./][^\s'\"]+|@?/[^\s'\"]+)", re.I)
 _TRAILING_PATH_RE = re.compile(r"(@?[~./][^\s'\"]+|@?/[^\s'\"]+|[A-Za-z0-9._-]+\.(?:pdf|docx|doc|txt|md))")
-_PDF_FILL_VOCAB = ("fill", "format", "sample", "template", "content", "analyze", "analyse", "pdf", "form", "using", "put")
+_PDF_FILL_VOCAB = ("fill", "format", "sample", "template", "content", "analyze", "analyse", "pdf", "form", "using", "put", "research", "paper", "type")
 
 
 def _strip_at(tok: str) -> str:
@@ -117,30 +117,42 @@ def classify_local_route(task: str) -> Optional[dict[str, Any]]:
     if pdf_paths and re.search(r"\b(?:analyze|analyse|inspect|classify)\b", fuzzy_low) and not re.search(r"\b(?:fill|put|format)\b", fuzzy_low):
         return {"route": "pdf_analyze", "path": pdf_paths[0]}
 
-    has_fill_pdf_cue = bool(pdf_paths) and (
-        (re.search(r"\bfill\b", fuzzy_low) and ("pdf" in fuzzy_low or "form" in fuzzy_low or "format" in fuzzy_low or "sample" in fuzzy_low or "content" in fuzzy_low))
-        or (re.search(r"\b(?:format\s+of|sample\s+pdf|use\s+the\s+sample)\b", fuzzy_low) and re.search(r"\b(?:content|fill|put|in\s+it|using)\b", fuzzy_low))
+    has_fill_pdf_cue = (
+        bool(pdf_paths)
+        and (
+            (re.search(r"\bfill\b", fuzzy_low) and ("pdf" in fuzzy_low or "form" in fuzzy_low or "format" in fuzzy_low or "sample" in fuzzy_low or "content" in fuzzy_low or "paper" in fuzzy_low))
+            or (re.search(r"\b(?:format\s+of|sample\s+pdf|use\s+the\s+sample|same\s+format|in\s+this\s+format)\b", fuzzy_low) and re.search(r"\b(?:content|fill|put|in\s+it|using|paper|type)\b", fuzzy_low))
+            or ("research paper" in fuzzy_low and ("format" in fuzzy_low or "template" in fuzzy_low))
+        )
+    ) or (
+        re.search(r"\b(?:type\s+my\s+(?:research\s+)?paper|fill\s+this\s+paper\s+template)\b", fuzzy_low) is not None
+        and ("format" in fuzzy_low or "template" in fuzzy_low or "content" in fuzzy_low)
     )
     if has_fill_pdf_cue:
         m_out = re.search(r"--out\s+(['\"]?)([^\s'\"]+)\1", raw)
         m_mode = re.search(r"--mode\s+([a-zA-Z_-]+)", raw)
-        m_ref = re.search(r"(?:format\s+of|sample\s+pdf(?:\s+at)?|ref|template)\s+(@?[^\s'\"]+\.pdf)\b", raw, re.I)
-        ref_pdf = _strip_at(m_ref.group(1).rstrip(".,;)?!")) if m_ref else pdf_paths[0]
+        m_ref = re.search(r"(?:format\s+of|sample\s+pdf(?:\s+at)?|ref|template|using)\s+(@?[^\s'\"]+\.pdf)\b", raw, re.I)
+        ref_pdf = _strip_at(m_ref.group(1).rstrip(".,;)?!")) if m_ref else (pdf_paths[0] if pdf_paths else None)
         content_file = non_pdf_docs[0] if non_pdf_docs else None
         inline_text: Optional[str] = None
         if content_file is None:
             m_with = re.search(r"\b(?:with|content[:\s]+)\s*(.+)$", raw, re.I)
-            if m_with and ref_pdf not in m_with.group(1):
-                inline_text = m_with.group(1).strip()
+            if m_with and (not ref_pdf or ref_pdf not in m_with.group(1)):
+                cand_inline = m_with.group(1).strip()
+                if cand_inline.lower() not in ("my content", "the content", "content", "same format"):
+                    inline_text = cand_inline
+        mode_val = m_mode.group(1).lower() if m_mode else ("document" if ("paper" in fuzzy_low or "research" in fuzzy_low) else "auto")
         return {
             "route": "pdf_fill",
             "ref": ref_pdf,
             "content": content_file,
             "text": inline_text,
             "out": m_out.group(2).rstrip(".,;)?!") if m_out else None,
-            "mode": m_mode.group(1).lower() if m_mode else "auto",
+            "mode": mode_val,
             "flatten": "--flatten" in low,
             "preview": "--preview" in low,
+            "blank_images": False if "--keep-images" in low else (True if "--blank-images" in low else None),
+            "to_google_docs": "--to-google-docs" in low,
             "yes": "--yes" in low,
         }
 
@@ -675,7 +687,7 @@ async def execute_local_route(
             except Exception:
                 active_provider = None
         await run_pdf_fill_workflow(
-            ref=str(route_spec["ref"]),
+            ref=route_spec.get("ref"),
             content=route_spec.get("content"),
             text=route_spec.get("text"),
             out=out_path or route_spec.get("out"),
@@ -683,6 +695,8 @@ async def execute_local_route(
             flatten=bool(route_spec.get("flatten")),
             preview=bool(route_spec.get("preview")),
             yes=bool(route_spec.get("yes")),
+            blank_images=route_spec.get("blank_images"),
+            to_google_docs=bool(route_spec.get("to_google_docs")),
             provider=active_provider,
             console=out,
             input_fn=input_fn,
