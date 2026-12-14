@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from difflib import get_close_matches
 import re
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -39,18 +40,36 @@ _KNOWN_EXTS = (
     "py",
 )
 
-_FOLDER_RE = re.compile(r"(?:in|from|inside|under|folder|dir|at)\s+([~./][^\s'\"]+|/[^\s'\"]+)", re.I)
-_TRAILING_PATH_RE = re.compile(r"([~./][^\s'\"]+|/[^\s'\"]+)")
+_FOLDER_RE = re.compile(r"(?:in|from|inside|under|folder|dir|at)\s+(@?[~./][^\s'\"]+|@?/[^\s'\"]+)", re.I)
+_TRAILING_PATH_RE = re.compile(r"(@?[~./][^\s'\"]+|@?/[^\s'\"]+|[A-Za-z0-9._-]+\.(?:pdf|docx|doc|txt|md))")
+_PDF_FILL_VOCAB = ("fill", "format", "sample", "template", "content", "analyze", "analyse", "pdf", "form", "using", "put")
+
+
+def _strip_at(tok: str) -> str:
+    return tok[1:] if tok.startswith("@") else tok
+
+
+def _normalize_fuzzy_intent(raw: str) -> str:
+    """Normalize common single-word typos (e.g. 'sampl', 'frmat', 'fll') for routing only."""
+    def _rep(m: re.Match[str]) -> str:
+        w = m.group(0)
+        wl = w.lower()
+        if wl in _PDF_FILL_VOCAB or len(wl) < 3 or len(wl) > 10:
+            return w
+        hit = get_close_matches(wl, _PDF_FILL_VOCAB, n=1, cutoff=0.76)
+        return hit[0] if hit else w
+
+    return re.sub(r"\b[a-zA-Z]{3,10}\b", _rep, raw or "").lower()
 
 
 def _extract_path_token(task: str) -> Optional[str]:
     """Extract a filesystem path token cleanly from a natural-language task."""
     m = _FOLDER_RE.search(task or "")
     if m:
-        return m.group(1).rstrip(".,;)?!")
+        return _strip_at(m.group(1).rstrip(".,;)?!"))
     m2 = _TRAILING_PATH_RE.search(task or "")
     if m2:
-        return m2.group(1).rstrip(".,;)?!")
+        return _strip_at(m2.group(1).rstrip(".,;)?!"))
     return None
 
 
@@ -87,6 +106,43 @@ def classify_local_route(task: str) -> Optional[dict[str, Any]]:
         return None
 
     path_tok = _extract_path_token(raw)
+    fuzzy_low = _normalize_fuzzy_intent(raw)
+
+    # -1. PDF analysis & PDF form filling natural-language routes (supports @paths & minor typos)
+    raw_no_flags = re.sub(r"--(?:out|ref|content|mode|text)\s+(['\"]?)[^\s'\"]+\1", "", raw)
+    all_doc_paths = [_strip_at(p.rstrip(".,;)?!")) for p in re.findall(r"(@?(?:[~./][^\s'\"]+|/[^\s'\"]+|[A-Za-z0-9._-]+\.(?:pdf|docx|txt|md)))", raw_no_flags, re.I)]
+    pdf_paths = [p for p in all_doc_paths if p.lower().endswith(".pdf")]
+    non_pdf_docs = [p for p in all_doc_paths if Path(p).suffix.lower() in (".txt", ".md", ".docx")]
+
+    if pdf_paths and re.search(r"\b(?:analyze|analyse|inspect|classify)\b", fuzzy_low) and not re.search(r"\b(?:fill|put|format)\b", fuzzy_low):
+        return {"route": "pdf_analyze", "path": pdf_paths[0]}
+
+    has_fill_pdf_cue = bool(pdf_paths) and (
+        (re.search(r"\bfill\b", fuzzy_low) and ("pdf" in fuzzy_low or "form" in fuzzy_low or "format" in fuzzy_low or "sample" in fuzzy_low or "content" in fuzzy_low))
+        or (re.search(r"\b(?:format\s+of|sample\s+pdf|use\s+the\s+sample)\b", fuzzy_low) and re.search(r"\b(?:content|fill|put|in\s+it|using)\b", fuzzy_low))
+    )
+    if has_fill_pdf_cue:
+        m_out = re.search(r"--out\s+(['\"]?)([^\s'\"]+)\1", raw)
+        m_mode = re.search(r"--mode\s+([a-zA-Z_-]+)", raw)
+        m_ref = re.search(r"(?:format\s+of|sample\s+pdf(?:\s+at)?|ref|template)\s+(@?[^\s'\"]+\.pdf)\b", raw, re.I)
+        ref_pdf = _strip_at(m_ref.group(1).rstrip(".,;)?!")) if m_ref else pdf_paths[0]
+        content_file = non_pdf_docs[0] if non_pdf_docs else None
+        inline_text: Optional[str] = None
+        if content_file is None:
+            m_with = re.search(r"\b(?:with|content[:\s]+)\s*(.+)$", raw, re.I)
+            if m_with and ref_pdf not in m_with.group(1):
+                inline_text = m_with.group(1).strip()
+        return {
+            "route": "pdf_fill",
+            "ref": ref_pdf,
+            "content": content_file,
+            "text": inline_text,
+            "out": m_out.group(2).rstrip(".,;)?!") if m_out else None,
+            "mode": m_mode.group(1).lower() if m_mode else "auto",
+            "flatten": "--flatten" in low,
+            "preview": "--preview" in low,
+            "yes": "--yes" in low,
+        }
 
     # 0. Office convert & PDF merge deterministic routes
     m_conv = re.search(r"\bconvert\s+(.+?)\s+to\s+(pdf|docx|xlsx|csv|txt)\b", raw, flags=re.I)
@@ -589,6 +645,47 @@ async def execute_local_route(
                 border_style=PURPLE,
                 padding=(0, 2),
             )
+        )
+        return True
+
+    if rtype == "pdf_analyze":
+        from spark_cli.pdfx.analyze import analyze_pdf
+
+        an = analyze_pdf(str(route_spec["path"]))
+        rows = [
+            f"[bold {CYAN}]File:[/] {an.path}",
+            f"[bold {CYAN}]Classification:[/] [bold {YELLOW}]{an.classification}[/]  ([dim]engine: {an.engine}, pages: {an.page_count}[/])",
+            f"[bold {CYAN}]Body Font:[/] {an.body_font} {an.body_font_size}pt",
+            f"[bold {CYAN}]Counts:[/] fields={len(an.fields)}, blank_regions={len(an.regions)}, checkboxes={len(an.checkboxes)}, images={len(an.images)}",
+        ]
+        if an.notes:
+            rows.append(f"[{YELLOW}]Notes:[/] {'; '.join(an.notes)}")
+        out.print(Panel("\n".join(rows), title=f"[bold {YELLOW}]⚡ PDF Analysis[/]", border_style=PURPLE, padding=(0, 2)))
+        return True
+
+    if rtype == "pdf_fill":
+        from spark_cli.pdfx.fill import run_pdf_fill_workflow
+
+        active_provider = provider
+        if active_provider is None:
+            try:
+                from spark_cli.providers.factory import get_provider
+
+                active_provider = get_provider(warn_on_fallback=False)
+            except Exception:
+                active_provider = None
+        await run_pdf_fill_workflow(
+            ref=str(route_spec["ref"]),
+            content=route_spec.get("content"),
+            text=route_spec.get("text"),
+            out=out_path or route_spec.get("out"),
+            mode=str(route_spec.get("mode") or "auto"),
+            flatten=bool(route_spec.get("flatten")),
+            preview=bool(route_spec.get("preview")),
+            yes=bool(route_spec.get("yes")),
+            provider=active_provider,
+            console=out,
+            input_fn=input_fn,
         )
         return True
 

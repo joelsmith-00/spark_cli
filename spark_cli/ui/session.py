@@ -84,6 +84,8 @@ SLASH_COMMANDS: dict[str, str] = {
     "/recipes": "List built-in and user recipes",
     "/form": "Create a Google Form from a topic (/form <topic> --questions N)",
     "/letter": "Write a formal letter (/letter <request> [--local] [--format both|docx|pdf] [--yes])",
+    "/fill-pdf": "Fill content into a sample PDF (/fill-pdf --ref <sample.pdf> --content <file>)",
+    "/pdf-analyze": "Classify and inspect fields/regions in a PDF (/pdf-analyze <file.pdf>)",
     "/files": "Inspect and manage allowlisted files (ls | find | info | trash | restore | trash-list)",
     "/index": "Manage local SQLite FTS5 file index (build | status | clear | exclude)",
     "/where": "Locate files in local index (/where <description>)",
@@ -792,7 +794,7 @@ class InteractiveSession:
             ),
             (
                 "Recipes & Documents",
-                ("/recipes", "/form", "/letter", "/outputs"),
+                ("/recipes", "/form", "/letter", "/fill-pdf", "/pdf-analyze", "/outputs"),
             ),
             (
                 "Files & Local Index",
@@ -1793,6 +1795,73 @@ class InteractiveSession:
                     self.console.print("[yellow]Usage:[/yellow] /folder-summary <path>")
                 else:
                     folder_summary_cmd(path=args[0])
+                return True
+
+            if cmd == "/pdf-analyze":
+                from spark_cli.main import pdf_analyze_cmd
+
+                if not args:
+                    self.console.print("[yellow]Usage:[/yellow] /pdf-analyze <file.pdf>")
+                else:
+                    pdf_analyze_cmd(file=args[0].lstrip("@"))
+                return True
+
+            if cmd == "/fill-pdf":
+                from spark_cli.main import fill_pdf_cmd
+
+                p_ref: Optional[str] = None
+                p_content: Optional[str] = None
+                p_text: Optional[str] = None
+                p_out: Optional[str] = None
+                p_mode = "auto"
+                p_flatten = False
+                p_preview = False
+                p_yes = False
+                pi = 0
+                while pi < len(args):
+                    tok = args[pi]
+                    if tok in ("--ref", "-r") and pi + 1 < len(args):
+                        p_ref = args[pi + 1].lstrip("@")
+                        pi += 2
+                    elif tok in ("--content", "-c") and pi + 1 < len(args):
+                        p_content = args[pi + 1].lstrip("@")
+                        pi += 2
+                    elif tok == "--text" and pi + 1 < len(args):
+                        p_text = args[pi + 1]
+                        pi += 2
+                    elif tok in ("--out", "-o") and pi + 1 < len(args):
+                        p_out = args[pi + 1].lstrip("@")
+                        pi += 2
+                    elif tok == "--mode" and pi + 1 < len(args):
+                        p_mode = args[pi + 1]
+                        pi += 2
+                    elif tok == "--flatten":
+                        p_flatten = True
+                        pi += 1
+                    elif tok == "--preview":
+                        p_preview = True
+                        pi += 1
+                    elif tok in ("--yes", "-y"):
+                        p_yes = True
+                        pi += 1
+                    elif not tok.startswith("-") and p_ref is None:
+                        p_ref = tok.lstrip("@")
+                        pi += 1
+                    else:
+                        pi += 1
+                if not p_ref:
+                    self.console.print('[yellow]Usage:[/yellow] /fill-pdf --ref <sample.pdf> [--content <file> | --text "..."] [--out file] [--flatten] [--preview] [--yes]')
+                else:
+                    fill_pdf_cmd(
+                        ref=p_ref,
+                        content=p_content,
+                        text=p_text,
+                        out=p_out,
+                        mode=p_mode,
+                        flatten=p_flatten,
+                        preview=p_preview,
+                        yes=p_yes,
+                    )
                 return True
 
             self.console.print(

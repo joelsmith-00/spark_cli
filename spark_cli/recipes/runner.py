@@ -336,6 +336,7 @@ async def try_route_and_run_recipe(
         "fix-document",
         "doc-from-reference",
         "fill-template",
+        "fill-pdf",
     ):
         extracted["yes"] = yes
         if out_dir and recipe.name in (
@@ -345,6 +346,7 @@ async def try_route_and_run_recipe(
             "fix-document",
             "doc-from-reference",
             "fill-template",
+            "fill-pdf",
         ):
             extracted["out"] = out_dir
         if input_fn is not None and recipe.name in (
@@ -354,6 +356,7 @@ async def try_route_and_run_recipe(
             "fix-document",
             "doc-from-reference",
             "fill-template",
+            "fill-pdf",
         ):
             extracted["_input_fn"] = input_fn
             extracted["_console"] = console

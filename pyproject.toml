@@ -49,6 +49,12 @@ Repository = "https://example.invalid/spark-cli"
 Issues = "https://example.invalid/spark-cli/issues"
 
 [project.optional-dependencies]
+pdf = [
+    "pymupdf>=1.24.0",
+    "pdfplumber>=0.11.0",
+    "reportlab>=4.0.0",
+    "pytesseract>=0.3.10",
+]
 docs = [
     "pypdf>=3.0.0",
     "python-docx>=1.0.0",

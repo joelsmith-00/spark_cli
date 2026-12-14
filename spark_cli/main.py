@@ -6000,6 +6000,118 @@ def fill_template_cmd(
         raise typer.Exit(code=1)
 
 
+@app.command(name="pdf-analyze")
+def pdf_analyze_cmd(
+    file: str = typer.Argument(..., help="Allowlisted sample PDF file to inspect and classify."),
+) -> None:
+    """Inspect a PDF's structure, classification (acroform/flat_form/document/scanned), and fields/regions."""
+    from spark_cli.pdfx.analyze import analyze_pdf
+
+    print_banner()
+    try:
+        an = analyze_pdf(file)
+    except PermissionError as err:
+        _handle_files_permission_error(err, file)
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ PDF analyze error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+    p0 = an.pages[0] if an.pages else None
+    size_txt = f"{p0.width_pt:.0f}x{p0.height_pt:.0f}pt ({p0.orientation})" if p0 else "-"
+    margins_txt = ", ".join(f"{k}={v:.0f}pt" for k, v in p0.margins_pt.items()) if p0 else "-"
+    cols_txt = str(p0.columns) if p0 else "1"
+
+    summary_lines = [
+        f"[bold {CYAN}]File:[/] {an.path}",
+        f"[bold {CYAN}]Classification:[/] [bold {YELLOW}]{an.classification}[/]  ([dim]engine={an.engine}, pages={an.page_count}, ocr={an.ocr_used}[/])",
+        f"[bold {CYAN}]Page 1 Layout:[/] size={size_txt} · columns={cols_txt} · margins=({margins_txt})",
+        f"[bold {CYAN}]Typography:[/] {an.body_font} {an.body_font_size}pt",
+        f"[bold {CYAN}]Detected Elements:[/] fields={len(an.fields)}, blank_regions={len(an.regions)}, checkboxes={len(an.checkboxes)}, images={len(an.images)}",
+    ]
+    if an.headers:
+        summary_lines.append(f"[bold {CYAN}]Headers:[/] {' | '.join(an.headers[:3])}")
+    if an.footers:
+        summary_lines.append(f"[bold {CYAN}]Footers:[/] {' | '.join(an.footers[:3])}")
+    if an.notes:
+        summary_lines.append(f"[{YELLOW}]Notes:[/] {'; '.join(an.notes)}")
+    if an.warnings:
+        summary_lines.append(f"[{YELLOW}]Warnings:[/] {'; '.join(an.warnings)}")
+    console.print(Panel("\n".join(summary_lines), title=f"[bold {YELLOW}]⚡ PDF Analysis[/]", border_style=PURPLE, padding=(0, 2)))
+
+    if an.fields:
+        ft = Table(title="AcroForm Fields", box=box.ROUNDED, border_style=PURPLE, header_style=f"bold {YELLOW}")
+        ft.add_column("Page", justify="right", width=5)
+        ft.add_column("Name", style=f"bold {CYAN}")
+        ft.add_column("Type", style="dim")
+        ft.add_column("Label / Tooltip")
+        ft.add_column("Current Value", style="dim")
+        for fld in an.fields:
+            ft.add_row(str(fld.page), fld.name, fld.field_type, fld.label or fld.tooltip or "-", fld.value or "-")
+        console.print(ft)
+
+    if an.regions or an.checkboxes:
+        rt = Table(title="Detected Blank Regions & Checkboxes", box=box.ROUNDED, border_style=PURPLE, header_style=f"bold {YELLOW}")
+        rt.add_column("Page", justify="right", width=5)
+        rt.add_column("Kind", style="dim")
+        rt.add_column("Label", style=f"bold {CYAN}")
+        rt.add_column("BBox (pt)", style="dim")
+        for reg in an.regions:
+            rt.add_row(str(reg.page), reg.kind, reg.label, f"({reg.bbox[0]:.0f},{reg.bbox[1]:.0f},{reg.bbox[2]:.0f},{reg.bbox[3]:.0f})")
+        for cb in an.checkboxes:
+            rt.add_row(str(cb.page), "checkbox", cb.label, f"({cb.bbox[0]:.0f},{cb.bbox[1]:.0f},{cb.bbox[2]:.0f},{cb.bbox[3]:.0f})")
+        console.print(rt)
+
+
+@app.command(name="fill-pdf")
+def fill_pdf_cmd(
+    ref: str = typer.Option(..., "--ref", "-r", help="Sample PDF path (.pdf)."),
+    content: Optional[str] = typer.Option(None, "--content", "-c", help="Content file (.txt/.md/.docx/.pdf)."),
+    text: Optional[str] = typer.Option(None, "--text", help="Inline user content string."),
+    out: Optional[str] = typer.Option(None, "--out", "-o", help="Allowlisted NEW output path."),
+    mode: str = typer.Option("auto", "--mode", help="Mode: auto|acroform|flat|document."),
+    flatten: bool = typer.Option(False, "--flatten", help="Flatten AcroForm fields after filling."),
+    preview: bool = typer.Option(False, "--preview", help="Render PNG previews to ~/.spark/outputs/pdf-fill/."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Approve automatically when no slots are missing."),
+) -> None:
+    """Analyze a sample PDF and fill user content into its AcroForm fields, blank regions, or layout."""
+    from spark_cli.pdfx.analyze import ScannedPdfError
+    from spark_cli.pdfx.fill import run_pdf_fill_workflow
+    from spark_cli.providers.factory import get_provider
+
+    print_banner()
+    cfg = load_config()
+    try:
+        provider = get_provider(cfg, warn_on_fallback=False)
+    except Exception:
+        provider = None
+
+    try:
+        _run_async(
+            run_pdf_fill_workflow(
+                ref=ref,
+                content=content,
+                text=text,
+                out=out,
+                mode=mode,
+                flatten=flatten,
+                preview=preview,
+                yes=yes,
+                provider=provider,
+                console=console,
+            )
+        )
+    except PermissionError as err:
+        _handle_files_permission_error(err, out or ref)
+        raise typer.Exit(code=1)
+    except ScannedPdfError as err:
+        console.print(f"[bold red]✘ {err}[/bold red]")
+        raise typer.Exit(code=1)
+    except Exception as err:
+        console.print(f"[bold red]✘ fill-pdf error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
 # ============================================================================
 # Stage 8F-1 Commands: Read-Only Google Classroom Downloader
 # ============================================================================

@@ -43,6 +43,7 @@ def get_builtin_recipes() -> list[Recipe]:
     from spark_cli.mail.sender import GmailSendFilesRecipe
     from spark_cli.office.fill_template import FillTemplateRecipe
     from spark_cli.office.template_builder import DocFromReferenceRecipe
+    from spark_cli.pdfx.fill import PdfFillRecipe
 
     return [
         PageSummarizerRecipe(),
@@ -61,6 +62,7 @@ def get_builtin_recipes() -> list[Recipe]:
         FixDocumentRecipe(),
         DocFromReferenceRecipe(),
         FillTemplateRecipe(),
+        PdfFillRecipe(),
         ClassroomDownloadRecipe(),
         GmailSearchRecipe(),
         GmailSendFilesRecipe(),
@@ -336,6 +338,34 @@ async def extract_recipe_inputs(
             m_with = re.search(r"\bwith\s+(.+)$", cleaned_task, re.I)
             ft_inputs["text"] = m_with.group(1).strip() if m_with else cleaned_task
         return recipe.resolve_inputs(ft_inputs)
+
+    if recipe.name == "fill-pdf":
+        cleaned_task = (task or "").strip()
+        pf_inputs: dict[str, Any] = {}
+        pdfs = [p.lstrip("@").rstrip(".,;)?!") for p in re.findall(r"(@?(?:[~./][^\s'\"]+|/[^\s'\"]+)\.pdf)\b", cleaned_task, re.I)]
+        others = [p.lstrip("@").rstrip(".,;)?!") for p in re.findall(r"(@?(?:[~./][^\s'\"]+|/[^\s'\"]+)\.(?:txt|md|docx))\b", cleaned_task, re.I)]
+        if pdfs:
+            pf_inputs["ref"] = pdfs[0]
+        if others:
+            pf_inputs["content"] = others[0]
+        else:
+            m_w = re.search(r"\bwith\s+(.+)$", cleaned_task, re.I)
+            if m_w:
+                pf_inputs["text"] = m_w.group(1).strip()
+        m_out = re.search(r"--out\s+([^\s'\"]+)", cleaned_task, re.I)
+        if m_out:
+            pf_inputs["out"] = m_out.group(1)
+        m_mode = re.search(r"--mode\s+([a-zA-Z_-]+)", cleaned_task, re.I)
+        if m_mode:
+            pf_inputs["mode"] = m_mode.group(1).lower()
+        if "--flatten" in cleaned_task.lower():
+            pf_inputs["flatten"] = True
+        if "--preview" in cleaned_task.lower():
+            pf_inputs["preview"] = True
+        if "--yes" in cleaned_task.lower():
+            pf_inputs["yes"] = True
+        if "ref" in pf_inputs:
+            return recipe.resolve_inputs(pf_inputs)
 
     if recipe.name == "doc-from-reference":
         cleaned_task = (task or "").strip()
