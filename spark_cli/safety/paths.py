@@ -6,9 +6,12 @@ support MUST move files into ~/.spark/trash instead of unlinking directly.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import contextvars
 import os
 from pathlib import Path
-from typing import Literal, Optional, Sequence
+import tempfile
+from typing import Iterator, Literal, Optional, Sequence
 import tomllib
 
 from pydantic import BaseModel, Field
@@ -21,6 +24,58 @@ class AccessPolicy(BaseModel):
     """Allowed filesystem root directories persisted in ~/.spark/access.toml."""
 
     allowed_roots: list[str] = Field(default_factory=list)
+
+
+class OutsideAllowedRootsError(PermissionError):
+    """Raised when a path passes protected-dir checks but lies outside allowed_roots."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        target_path: Path,
+        suggested_folder: Path,
+        mode: str = "read",
+    ) -> None:
+        super().__init__(message)
+        self.target_path = target_path
+        self.suggested_folder = suggested_folder
+        self.mode = mode
+
+
+_INTERACTIVE_ALLOWLIST_PROMPT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "spark_interactive_allowlist_prompt",
+    default=False,
+)
+
+
+def is_interactive_allowlist_prompt_active() -> bool:
+    """Return True while running inside an interactive prompt capable of [y/n] allowlist recovery."""
+    return _INTERACTIVE_ALLOWLIST_PROMPT.get()
+
+
+@contextmanager
+def interactive_allowlist_prompt_scope(enabled: bool = True) -> Iterator[None]:
+    """Enable interactive [y/n] allowlist recovery within the dynamic scope."""
+    token = _INTERACTIVE_ALLOWLIST_PROMPT.set(enabled)
+    try:
+        yield
+    finally:
+        _INTERACTIVE_ALLOWLIST_PROMPT.reset(token)
+
+
+def format_allowed_roots_preview(
+    roots: Sequence[str | Path],
+    *,
+    max_items: int = 5,
+) -> str:
+    """Format at most ``max_items`` allowed roots cleanly with '+N more' overflow."""
+    items = [str(r) for r in roots if str(r).strip()]
+    if not items:
+        return "(none)"
+    if len(items) <= max_items:
+        return ", ".join(items)
+    return ", ".join(items[:max_items]) + f", +{len(items) - max_items} more"
 
 
 def get_access_toml_path() -> Path:
@@ -135,6 +190,60 @@ def remove_allowed_root(folder: str) -> AccessPolicy:
     return load_access_policy()
 
 
+def find_prunable_allowed_roots() -> list[tuple[str, str]]:
+    """Return ``[(root_str, reason), ...]`` for missing roots or temporary directories under /tmp."""
+    path = get_access_toml_path()
+    if not path.exists():
+        return []
+    raw_roots = list_allowed_roots()
+    tmp_real = Path(os.path.realpath(tempfile.gettempdir()))
+    tmp_slash = Path("/tmp")
+    prunable: list[tuple[str, str]] = []
+    for raw in raw_roots:
+        p = Path(raw).expanduser()
+        resolved = Path(os.path.realpath(str(p)))
+        is_tmp = (
+            _is_under(p, tmp_slash)
+            or _is_under(resolved, tmp_slash)
+            or _is_under(resolved, tmp_real)
+        )
+        is_missing = not p.exists()
+        if is_missing and is_tmp:
+            prunable.append((raw, "missing, /tmp"))
+        elif is_tmp:
+            prunable.append((raw, "under /tmp"))
+        elif is_missing:
+            prunable.append((raw, "does not exist"))
+    return prunable
+
+
+def prune_allowed_roots(
+    roots_to_remove: Optional[Sequence[str]] = None,
+) -> tuple[list[str], AccessPolicy]:
+    """Remove missing and /tmp allowed roots (or an explicit subset) from access.toml."""
+    if roots_to_remove is None:
+        targets = [r for r, _reason in find_prunable_allowed_roots()]
+    else:
+        targets = list(roots_to_remove)
+    if not targets:
+        return [], load_access_policy()
+
+    target_set = {str(Path(t).expanduser().resolve()) for t in targets}
+    raw_targets = set(targets)
+    policy = load_access_policy()
+    removed: list[str] = []
+    kept: list[str] = []
+    for root in policy.allowed_roots:
+        norm = str(Path(root).expanduser().resolve())
+        if root in raw_targets or norm in target_set:
+            removed.append(root)
+        else:
+            kept.append(root)
+    policy.allowed_roots = kept
+    save_access_policy(policy)
+    return removed, load_access_policy()
+
+
 def check_path(
     path: str | Path,
     mode: Literal["read", "write"] = "read",
@@ -185,8 +294,16 @@ def check_path(
     if any(_is_under(resolved, root) for root in allowed_candidates):
         return resolved
 
-    allowed_str = ", ".join(str(r) for r in allowed_candidates) or "(none)"
-    raise PermissionError(
+    suggested_folder = (
+        (resolved if resolved.is_dir() else resolved.parent)
+        if resolved.exists()
+        else (resolved.parent if resolved.suffix else resolved)
+    )
+    allowed_str = format_allowed_roots_preview(allowed_candidates, max_items=5)
+    raise OutsideAllowedRootsError(
         f"Access denied ({mode}): '{resolved}' is outside allowed roots ({allowed_str}). "
-        "Add a root via: spark access add <folder>"
+        f"Run 'spark access list' or allow this folder via: spark access add {suggested_folder}",
+        target_path=resolved,
+        suggested_folder=suggested_folder,
+        mode=mode,
     )

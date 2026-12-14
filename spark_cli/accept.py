@@ -31,7 +31,12 @@ from rich.table import Table
 from spark_cli.browser.test_page import LocalTestServer
 from spark_cli.cleanup import list_created_items
 from spark_cli.config import ensure_spark_home, get_spark_home
-from spark_cli.safety.paths import add_allowed_root
+from spark_cli.safety.paths import (
+    add_allowed_root,
+    get_access_toml_path,
+    list_allowed_roots,
+    remove_allowed_root,
+)
 from spark_cli.safety.secrets import redact_secrets
 from spark_cli.ui.theme import CYAN, GREEN, ORANGE, PURPLE, RED, YELLOW, create_console
 
@@ -75,6 +80,16 @@ class AcceptWorkspace:
     dirs: dict[str, Path] = field(default_factory=dict)
     live_mode: bool = False
     started_at: float = field(default_factory=time.time)
+    added_roots: list[str] = field(default_factory=list)
+
+    def cleanup_allowed_roots(self) -> None:
+        """Remove any temporary roots added for this acceptance sandbox."""
+        for root in reversed(list(self.added_roots)):
+            try:
+                remove_allowed_root(root)
+            except Exception:
+                pass
+        self.added_roots.clear()
 
 
 @dataclass
@@ -115,10 +130,14 @@ def build_accept_sandbox(root: Path, mock_url: str, *, live_mode: bool = False, 
     office_dir = root / "office_work"
     vid_dir = root / "videos"
     letters_dir = root / "letters"
-    for d in (idx_dir, dl_dir, office_dir, vid_dir, letters_dir):
+    existing_roots = {str(Path(r).expanduser().resolve()) for r in list_allowed_roots()}
+    for d in (idx_dir, dl_dir, office_dir, vid_dir, letters_dir, root):
         d.mkdir(parents=True, exist_ok=True)
-        add_allowed_root(str(d))
-    add_allowed_root(str(root))
+        resolved_d = str(d.expanduser().resolve())
+        if resolved_d not in existing_roots:
+            add_allowed_root(resolved_d)
+            existing_roots.add(resolved_d)
+            ws.added_roots.append(resolved_d)
 
     # 1. Indexed docs + duplicate pair + recent download
     plan_f = idx_dir / "quarterly_plan_14b.txt"
@@ -1021,93 +1040,110 @@ def run_acceptance_suite(
                 )
             selected_feats.add(norm)
 
-    with LocalTestServer() as srv, tempfile.TemporaryDirectory(prefix="spark_accept_") as td:
-        ws = build_accept_sandbox(Path(td), srv.base_url, live_mode=live_mode, mock_server=srv)
-        all_cases = build_prompt_matrix(ws)
-        if selected_feats is not None:
-            all_cases = [c for c in all_cases if c.feature in selected_feats]
+    access_path = get_access_toml_path()
+    access_existed = access_path.exists()
+    access_orig_bytes = access_path.read_bytes() if access_existed else None
+    ws: Optional[AcceptWorkspace] = None
 
-        if list_only:
-            render_accept_plan(all_cases, repeat=repeat, console=out, mock_only=mock_only)
-            p_tbl = Table(title="Acceptance Prompts", box=box.SIMPLE)
-            p_tbl.add_column("Feature", style=CYAN, width=16)
-            p_tbl.add_column("ID", width=16)
-            p_tbl.add_column("Prompt / Action", overflow="fold")
-            for c in all_cases:
-                p_tbl.add_row(c.feature, c.id, c.description)
-            out.print(p_tbl)
-            return True, [], Path(td)
+    try:
+        with LocalTestServer() as srv, tempfile.TemporaryDirectory(prefix="spark_accept_") as td:
+            ws = build_accept_sandbox(Path(td), srv.base_url, live_mode=live_mode, mock_server=srv)
+            all_cases = build_prompt_matrix(ws)
+            if selected_feats is not None:
+                all_cases = [c for c in all_cases if c.feature in selected_feats]
 
-        has_live = render_accept_plan(all_cases, repeat=repeat, console=out, mock_only=mock_only)
-        if has_live:
-            prompt_fn = yes_gate_fn or input
-            try:
-                ans = prompt_fn(
-                    "\nThis will open live Google services and create 'Spark Test - ...' items. "
-                    "Type YES to proceed: "
-                ).strip()
-            except (EOFError, KeyboardInterrupt):
-                ans = ""
-            if ans != "YES":
-                out.print(f"[{YELLOW}]Aborted: live acceptance checks require exact 'YES'.[/]")
-                return False, [], get_spark_home() / "accept" / f"{datetime.now().strftime('%Y-%m-%d')}.json"
+            if list_only:
+                render_accept_plan(all_cases, repeat=repeat, console=out, mock_only=mock_only)
+                p_tbl = Table(title="Acceptance Prompts", box=box.SIMPLE)
+                p_tbl.add_column("Feature", style=CYAN, width=16)
+                p_tbl.add_column("ID", width=16)
+                p_tbl.add_column("Prompt / Action", overflow="fold")
+                for c in all_cases:
+                    p_tbl.add_row(c.feature, c.id, c.description)
+                out.print(p_tbl)
+                return True, [], Path(td)
 
-        runner = pty_runner or run_pty_interaction
-        results: list[AcceptCaseResult] = []
-        base_env = {"SPARK_LIVE_TEST": "1" if live_mode else "0"}
-        if extra_env:
-            base_env.update(extra_env)
+            has_live = render_accept_plan(all_cases, repeat=repeat, console=out, mock_only=mock_only)
+            if has_live:
+                prompt_fn = yes_gate_fn or input
+                try:
+                    ans = prompt_fn(
+                        "\nThis will open live Google services and create 'Spark Test - ...' items. "
+                        "Type YES to proceed: "
+                    ).strip()
+                except (EOFError, KeyboardInterrupt):
+                    ans = ""
+                if ans != "YES":
+                    out.print(f"[{YELLOW}]Aborted: live acceptance checks require exact 'YES'.[/]")
+                    return False, [], get_spark_home() / "accept" / f"{datetime.now().strftime('%Y-%m-%d')}.json"
 
-        total_cases = len(all_cases)
-        for case_idx, case in enumerate(all_cases, start=1):
-            passes = 0
-            last_fail_step = ""
-            last_reason = ""
-            turns = case.build_turns(ws)
-            prompt_preview = turns[0][:68] if turns else case.id
-            t_case = time.monotonic()
+            runner = pty_runner or run_pty_interaction
+            results: list[AcceptCaseResult] = []
+            base_env = {"SPARK_LIVE_TEST": "1" if live_mode else "0"}
+            if extra_env:
+                base_env.update(extra_env)
 
-            for r_idx in range(max(1, repeat)):
-                # Reset per-attempt mock server flags so each iteration verifies fresh work
-                if srv._server is not None:
-                    setattr(srv._server, "_mock_form_submitted", False)
-                    setattr(srv._server, "_mock_simple_form_submissions", [])
-                    setattr(srv._server, "_mock_accept_state", {})
-                    setattr(srv._server, "_mock_uploads", [])
+            total_cases = len(all_cases)
+            for case_idx, case in enumerate(all_cases, start=1):
+                passes = 0
+                last_fail_step = ""
+                last_reason = ""
+                turns = case.build_turns(ws)
+                prompt_preview = turns[0][:68] if turns else case.id
+                t_case = time.monotonic()
 
-                rc, output_txt = runner(
-                    turns,
-                    env_overrides=base_env,
-                    scripted_answers=case.scripted_answers,
-                    timeout_s=case.timeout_s,
-                    wait_until=case.wait_until,
+                for r_idx in range(max(1, repeat)):
+                    # Reset per-attempt mock server flags so each iteration verifies fresh work
+                    if srv._server is not None:
+                        setattr(srv._server, "_mock_form_submitted", False)
+                        setattr(srv._server, "_mock_simple_form_submissions", [])
+                        setattr(srv._server, "_mock_accept_state", {})
+                        setattr(srv._server, "_mock_uploads", [])
+
+                    rc, output_txt = runner(
+                        turns,
+                        env_overrides=base_env,
+                        scripted_answers=case.scripted_answers,
+                        timeout_s=case.timeout_s,
+                        wait_until=case.wait_until,
+                    )
+                    ok, f_step, rsn = case.verify(ws, output_txt, rc)
+                    if ok:
+                        passes += 1
+                    else:
+                        last_fail_step = f_step or "unknown"
+                        last_reason = rsn or f"Failed on run {r_idx + 1}"
+
+                dt_case = time.monotonic() - t_case
+                badge = f"[{GREEN}]PASS[/]" if passes == max(1, repeat) else f"[{RED}]FAIL[/]"
+                out.print(
+                    f"[{CYAN}][{case_idx}/{total_cases}][/] {case.feature} ({case.id}) -> {badge} "
+                    f"{passes}/{max(1, repeat)} ({dt_case:.1f}s)",
+                    highlight=False,
                 )
-                ok, f_step, rsn = case.verify(ws, output_txt, rc)
-                if ok:
-                    passes += 1
-                else:
-                    last_fail_step = f_step or "unknown"
-                    last_reason = rsn or f"Failed on run {r_idx + 1}"
 
-            dt_case = time.monotonic() - t_case
-            badge = f"[{GREEN}]PASS[/]" if passes == max(1, repeat) else f"[{RED}]FAIL[/]"
-            out.print(
-                f"[{CYAN}][{case_idx}/{total_cases}][/] {case.feature} ({case.id}) -> {badge} "
-                f"{passes}/{max(1, repeat)} ({dt_case:.1f}s)",
-                highlight=False,
-            )
-
-            results.append(
-                AcceptCaseResult(
-                    feature=case.feature,
-                    prompt_preview=prompt_preview,
-                    passes=passes,
-                    total=max(1, repeat),
-                    failing_step=last_fail_step,
-                    reason=last_reason,
-                    is_live=case.is_live,
+                results.append(
+                    AcceptCaseResult(
+                        feature=case.feature,
+                        prompt_preview=prompt_preview,
+                        passes=passes,
+                        total=max(1, repeat),
+                        failing_step=last_fail_step,
+                        reason=last_reason,
+                        is_live=case.is_live,
+                    )
                 )
-            )
+    finally:
+        if ws is not None:
+            ws.cleanup_allowed_roots()
+        try:
+            if access_existed and access_orig_bytes is not None:
+                access_path.parent.mkdir(parents=True, exist_ok=True)
+                access_path.write_bytes(access_orig_bytes)
+            elif not access_existed and access_path.exists():
+                access_path.unlink()
+        except OSError:
+            pass
 
     # Render final result table
     res_tbl = Table(

@@ -7,6 +7,7 @@ Ctrl+D / /exit termination, and reuse of existing CLI command handlers.
 
 from __future__ import annotations
 
+import builtins
 import os
 import re
 import shlex
@@ -525,9 +526,58 @@ class SparkCompleter:
         yield from self._at.get_completions(document, complete_event)
 
 
-def resolve_at_file_mentions(line: str, console: Console) -> tuple[str, bool]:
-    """Expand ``@path`` mentions to allowlisted absolute paths; refuse disallowed paths safely."""
-    from spark_cli.safety.paths import check_path
+def prompt_and_add_allowed_root(
+    err: PermissionError,
+    console: Console,
+    *,
+    input_fn: Optional[Callable[[str], str]] = None,
+) -> bool:
+    """Ask the user `[y/n]` to allowlist the folder behind an OutsideAllowedRootsError."""
+    from spark_cli.safety.audit import log_audit_event
+    from spark_cli.safety.paths import OutsideAllowedRootsError, add_allowed_root
+
+    if not isinstance(err, OutsideAllowedRootsError):
+        return False
+
+    folder = err.suggested_folder
+    reader = input_fn or builtins.input
+    try:
+        ans = (reader(f"{folder} is not allowed yet. Add it now? [y/n] ") or "").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+    if ans not in ("y", "yes"):
+        console.print(
+            f"[dim]Skipped. Add later via: spark access add {folder}[/dim]"
+        )
+        return False
+
+    try:
+        add_allowed_root(str(folder))
+    except PermissionError as deny_err:
+        console.print(f"[bold red]✘ Denied:[/bold red] {deny_err}")
+        return False
+
+    log_audit_event(
+        "interactive",
+        f"access_add({folder})",
+        "CAUTION",
+        "allowed",
+        "Confirmed interactively via [y/n] allowlist prompt",
+    )
+    _GLOBAL_FILE_CACHE.schedule_refresh()
+    console.print(f"[green]✔ Added allowed root:[/green] {folder}")
+    return True
+
+
+def resolve_at_file_mentions(
+    line: str,
+    console: Console,
+    *,
+    input_fn: Optional[Callable[[str], str]] = None,
+) -> tuple[str, bool]:
+    """Expand ``@path`` mentions to allowlisted absolute paths; optionally prompt `[y/n]` to add."""
+    from spark_cli.safety.paths import OutsideAllowedRootsError, check_path
 
     pattern = re.compile(r'(?:(?<=^)|(?<=\s))@("[^"]+"|\S+)')
     matches = list(pattern.finditer(line))
@@ -540,6 +590,21 @@ def resolve_at_file_mentions(line: str, console: Console) -> tuple[str, bool]:
         raw_tok = m.group(1).strip('"')
         try:
             resolved = check_path(raw_tok, mode="read")
+        except OutsideAllowedRootsError as err:
+            if input_fn is not None and prompt_and_add_allowed_root(
+                err, console=console, input_fn=input_fn
+            ):
+                try:
+                    resolved = check_path(raw_tok, mode="read")
+                except PermissionError as err2:
+                    console.print(f"[bold red]✘ Attachment '@{raw_tok}' refused:[/bold red] {err2}")
+                    return line, False
+            else:
+                console.print(
+                    f"[bold red]✘ Attachment '@{raw_tok}' refused:[/bold red] {err}\n"
+                    f"Allowlist its parent folder first with: [cyan]spark access add {err.suggested_folder}[/cyan]"
+                )
+                return line, False
         except PermissionError as err:
             console.print(
                 f"[bold red]✘ Attachment '@{raw_tok}' refused:[/bold red] {err}\n"
@@ -685,19 +750,29 @@ def _split_tokens(text: str) -> list[str]:
 class InteractiveSession:
     """Stateful controller for Spark's interactive CLI prompt."""
 
-    def __init__(self, console: Optional[Console] = None, *, config: Optional["SparkConfig"] = None) -> None:
+    def __init__(
+        self,
+        console: Optional[Console] = None,
+        *,
+        config: Optional["SparkConfig"] = None,
+        input_fn: Optional[Callable[[str], str]] = None,
+    ) -> None:
         """Initialize session helpers and non-blocking toolbar status cache."""
         home = get_spark_home_fast()
         home.mkdir(parents=True, exist_ok=True)
         self.console = console or _get_console()
         self.history_path: Path = home / "history.txt"
         self._explicit_config: Optional[Any] = config
+        self._input_fn: Optional[Callable[[str], str]] = input_fn
         self._compact_mode: bool = False
         self._bg_runner: Optional[Any] = None
         cfg = config or load_config_fast()
         self._toolbar_cache = ToolbarStatusCache(host=cfg.ollama_host, interval_s=15.0)
         anim_on = bool(getattr(cfg, "animation", True)) and sys.stdin.isatty() and sys.stdout.isatty()
         self._animator = RunningAnimator(enabled=anim_on, fps=6.0)
+
+    def _get_confirm_input_fn(self) -> Callable[[str], str]:
+        return self._input_fn if self._input_fn is not None else builtins.input
 
     def start_model_warmup(self) -> None:
         """Warm the configured Ollama model in a background thread (silent on failure)."""
@@ -1889,6 +1964,10 @@ class InteractiveSession:
             self.console.print("[yellow]Cancelled.[/yellow]")
             return True
         except Exception as exc:
+            from spark_cli.safety.paths import OutsideAllowedRootsError, is_interactive_allowlist_prompt_active
+
+            if isinstance(exc, OutsideAllowedRootsError) and is_interactive_allowlist_prompt_active():
+                raise
             if type(exc).__name__ == "Abort":
                 self.console.print("[yellow]Cancelled.[/yellow]")
                 return True
@@ -2029,6 +2108,11 @@ class InteractiveSession:
         except KeyboardInterrupt:
             self._animator.set_state("idle")
         except Exception as exc:
+            from spark_cli.safety.paths import OutsideAllowedRootsError, is_interactive_allowlist_prompt_active
+
+            if isinstance(exc, OutsideAllowedRootsError) and is_interactive_allowlist_prompt_active():
+                self._animator.set_state("waiting")
+                raise
             self._animator.set_state("error")
             render_friendly_error(
                 self.console,
@@ -2048,15 +2132,38 @@ class InteractiveSession:
         Returns:
             True to continue session, False to exit.
         """
+        from spark_cli.safety.paths import (
+            OutsideAllowedRootsError,
+            interactive_allowlist_prompt_scope,
+        )
+
         stripped = line.strip()
         if not stripped:
             return True
-        if stripped.startswith("/"):
-            return self.handle_slash_command(stripped)
-        expanded, ok = resolve_at_file_mentions(stripped, self.console)
-        if not ok:
-            return True
-        return self.handle_task_input(expanded)
+
+        confirm_reader = self._get_confirm_input_fn()
+        with interactive_allowlist_prompt_scope(True):
+            if not stripped.startswith("/"):
+                expanded, ok = resolve_at_file_mentions(
+                    stripped, self.console, input_fn=confirm_reader
+                )
+                if not ok:
+                    return True
+            else:
+                expanded = stripped
+
+            for _attempt in range(4):
+                try:
+                    if stripped.startswith("/"):
+                        return self.handle_slash_command(expanded)
+                    return self.handle_task_input(expanded)
+                except OutsideAllowedRootsError as err:
+                    if not prompt_and_add_allowed_root(
+                        err, console=self.console, input_fn=confirm_reader
+                    ):
+                        self.console.print(f"[bold red]✘ Access denied:[/bold red] {err}")
+                        return True
+        return True
 
     def create_prompt_session(self) -> "PromptSession[str]":
         """Build a configured multiline prompt_toolkit PromptSession with rounded blue box and toolbar."""

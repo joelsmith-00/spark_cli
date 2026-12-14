@@ -743,6 +743,13 @@ def run_task(
         except typer.Exit:
             raise
         except Exception as exc:
+            from spark_cli.safety.paths import (
+                OutsideAllowedRootsError,
+                is_interactive_allowlist_prompt_active,
+            )
+
+            if isinstance(exc, OutsideAllowedRootsError) and is_interactive_allowlist_prompt_active():
+                raise
             console.print(
                 f"[yellow]Recipe routing unavailable ({exc}); falling back to generic agent loop.[/yellow]"
             )
@@ -784,6 +791,13 @@ def run_task(
         console.print("\n[yellow]Aborted by user.[/yellow]")
         raise typer.Exit(code=130)
     except Exception as exc:
+        from spark_cli.safety.paths import (
+            OutsideAllowedRootsError,
+            is_interactive_allowlist_prompt_active,
+        )
+
+        if isinstance(exc, OutsideAllowedRootsError) and is_interactive_allowlist_prompt_active():
+            raise
         console.print(f"[bold red]✘ Agent Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
 
@@ -2913,6 +2927,55 @@ def access_remove_cmd(folder: str = typer.Argument(..., help="Folder path to rem
     console.print(f"[{GREEN}]✔ Removed root.[/] Remaining roots: {len(pol.allowed_roots)}")
 
 
+@access_app.command(name="prune")
+def access_prune_cmd(
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm removal without interactive prompt."),
+) -> None:
+    """List and remove allowed roots that no longer exist or point under /tmp."""
+    from spark_cli.safety import (
+        find_prunable_allowed_roots,
+        list_allowed_roots,
+        prune_allowed_roots,
+    )
+
+    print_banner()
+    before_roots = list_allowed_roots()
+    before_count = len(before_roots)
+    prunable = find_prunable_allowed_roots()
+    if not prunable:
+        console.print(f"[{GREEN}]✔ No missing or /tmp allowed roots to prune.[/] Total roots: {before_count}")
+        return
+
+    table = Table(
+        title=f"[bold {YELLOW}]⚡ Prunable Allowed Roots ({len(prunable)} of {before_count})[/]",
+        box=box.ROUNDED,
+        border_style=PURPLE,
+        header_style=f"bold {YELLOW}",
+        padding=(0, 1),
+    )
+    table.add_column("#", justify="right", width=4)
+    table.add_column("Folder Path", style=f"bold {CYAN}")
+    table.add_column("Reason", style=YELLOW)
+    for i, (root_path, reason) in enumerate(prunable, 1):
+        table.add_row(str(i), root_path, reason)
+    console.print(table)
+
+    if not yes:
+        confirmed = typer.confirm(
+            f"Remove {len(prunable)} prunable root(s) from ~/.spark/access.toml?",
+            default=False,
+        )
+        if not confirmed:
+            console.print(f"[{YELLOW}]Aborted prune. Roots unchanged: {before_count}[/]")
+            return
+
+    removed, after_policy = prune_allowed_roots([r for r, _ in prunable])
+    after_count = len(after_policy.allowed_roots)
+    console.print(
+        f"[{GREEN}]✔ Pruned {len(removed)} root(s).[/] Before: {before_count} -> After: {after_count}"
+    )
+
+
 @app.command(name="audit")
 def audit_cmd(
     last: int = typer.Option(20, "--last", help="Show the last N audit records."),
@@ -3457,12 +3520,25 @@ def form_cmd(
 
 def _handle_files_permission_error(err: PermissionError, path: str) -> None:
     """Display friendly guidance when a file path is outside ~/.spark/access.toml roots."""
+    from spark_cli.safety.paths import (
+        OutsideAllowedRootsError,
+        is_interactive_allowlist_prompt_active,
+    )
+
+    if isinstance(err, OutsideAllowedRootsError) and is_interactive_allowlist_prompt_active():
+        raise err
+
     console.print(f"[bold red]✘ Access denied:[/bold red] {err}")
     if "outside allowed roots" in str(err).lower():
-        hint_target = str(Path(path).expanduser())
+        hint_target = (
+            str(err.suggested_folder)
+            if isinstance(err, OutsideAllowedRootsError)
+            else str(Path(path).expanduser())
+        )
         console.print(
             Panel(
-                f"To allow Spark to access this folder, run:\n[bold {CYAN}]spark access add {hint_target}[/]",
+                f"To allow Spark to access this folder, run:\n[bold {CYAN}]spark access add {hint_target}[/]\n"
+                f"[dim]View all configured roots: spark access list[/dim]",
                 title=f"[bold {YELLOW}]⚡ Allowlist Required[/]",
                 border_style=PURPLE,
                 padding=(0, 2),

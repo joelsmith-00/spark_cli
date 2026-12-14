@@ -19,8 +19,10 @@ from spark_cli.providers.factory import get_provider
 from spark_cli.recipes.base import Recipe, RecipeResult
 from spark_cli.recipes.registry import extract_recipe_inputs, match_recipe
 from spark_cli.safety import (
+    OutsideAllowedRootsError,
     RiskLevel,
     is_denied_url,
+    is_interactive_allowlist_prompt_active,
     load_domain_policy,
     log_audit_event,
     resolve_effective_mode,
@@ -236,6 +238,17 @@ async def run_recipe(
             success=False,
             recipe_name=recipe.name,
             message="Aborted by user (Ctrl+C).",
+            run_id=logger.run_id,
+            run_dir=str(logger.run_dir),
+            duration_s=round(time.monotonic() - t0, 3),
+        )
+    except OutsideAllowedRootsError as exc:
+        if is_interactive_allowlist_prompt_active():
+            raise
+        result = RecipeResult(
+            success=False,
+            recipe_name=recipe.name,
+            message=f"Recipe error: {exc}",
             run_id=logger.run_id,
             run_dir=str(logger.run_dir),
             duration_s=round(time.monotonic() - t0, 3),
