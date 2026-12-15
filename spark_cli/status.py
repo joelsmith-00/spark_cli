@@ -69,7 +69,8 @@ FEATURE_ALIASES: dict[str, str] = {
     "office": "office-tools",
     "pdf": "office-tools",
     "reference": "doc-from-reference",
-    "paper": "doc-from-reference",
+    "paper": "guided-paper",
+    "guided-paper": "guided-paper",
     "pptx": "pptx-fill-template",
     "fill-template": "pptx-fill-template",
     "safety": "safety-system",
@@ -626,6 +627,32 @@ def collect_offline_status(cfg: Optional[SparkConfig] = None) -> StatusReport:
                 summary="PPTX template mode ready (Canva live blocked -> export .pptx)" if pptx_ok else "fill_template unavailable",
                 hint="" if pptx_ok else "Reinstall python-pptx",
                 live_probeable=False,
+            ),
+            cached_live,
+        )
+    )
+
+    gp_ok = (
+        office_deps_ok
+        and _module_available("spark_cli.paper")
+        and _module_available("spark_cli.pdfx.fidelity")
+        and _module_available("pymupdf")
+    )
+    lo_avail = bool(shutil.which("libreoffice") or shutil.which("soffice"))
+    features.append(
+        _apply_recent_verified_badge(
+            FeatureStatus(
+                id="guided-paper",
+                name="Guided Paper Writer",
+                category="Files & Office",
+                state="ok" if gp_ok else "unverified",
+                summary=(
+                    "Analyze + guided collection + Docs builder + fidelity check ready"
+                    + ("" if lo_avail else " (LibreOffice optional)")
+                    if gp_ok
+                    else "Install [pdf] extras for full PDF layout analysis/fidelity"
+                ),
+                hint="" if gp_ok else 'pip install "spark_cli[pdf]"',
             ),
             cached_live,
         )

@@ -194,6 +194,29 @@ async def _apply_highlight_if_placeholder(
     await _click_menu_path(page, ["Format", "Text", "Highlight color"], state=state)
 
 
+async def _fill_dialog_input(dlg: Any, label_re: str, value_str: str) -> bool:
+    """Fill an <input> inside a dialog cleanly even when aria-label/aria-labelledby wraps a <div>."""
+    loc = dlg.get_by_label(re.compile(label_re, re.I)).first
+    if await loc.count() == 0:
+        return False
+    inner = loc.locator("input, textarea").first
+    target = inner if await inner.count() > 0 else loc
+    try:
+        tag = str(await target.evaluate("el => el.tagName") or "").upper()
+    except Exception:
+        tag = ""
+    if tag in ("INPUT", "TEXTAREA"):
+        await target.fill(value_str, timeout=3000)
+        return True
+    try:
+        await loc.click(timeout=3000)
+        await dlg.page.keyboard.press("Control+a")
+        await dlg.page.keyboard.type(value_str, delay=10)
+        return True
+    except Exception:
+        return False
+
+
 async def _apply_align(page: Any, align: str, *, state: Optional[dict[str, Any]] = None) -> None:
     label_map = {
         "center": "Center",
@@ -211,10 +234,40 @@ async def _apply_heading_style_and_update(
     *,
     state: Optional[dict[str, Any]] = None,
 ) -> None:
-    """Apply 'Heading 1'/'Heading 2' and update matching style cleanly via Format > Paragraph styles."""
-    await _click_menu_path(page, ["Format", "Paragraph styles", f"Apply '{style_name}'"], state=state)
+    """Apply 'Heading 1'/'Heading 2'/'Normal text' and update style via Format > Paragraph styles."""
+    if style_name == "Normal text":
+        if not await _click_menu_path(page, ["Format", "Paragraph styles", "Normal text", "Apply 'Normal text'"], state=state):
+            await _click_menu_path(page, ["Format", "Paragraph styles", "Apply 'Normal text'"], state=state)
+        return
+    if not await _click_menu_path(page, ["Format", "Paragraph styles", style_name, f"Apply '{style_name}'"], state=state):
+        await _click_menu_path(page, ["Format", "Paragraph styles", f"Apply '{style_name}'"], state=state)
     if style_name == "Heading 1":
-        await _click_menu_path(page, ["Format", "Paragraph styles", "Update 'Heading 1' to match"], state=state)
+        if not await _click_menu_path(page, ["Format", "Paragraph styles", "Heading 1", "Update 'Heading 1' to match"], state=state):
+            await _click_menu_path(page, ["Format", "Paragraph styles", "Update 'Heading 1' to match"], state=state)
+
+
+async def _insert_one_by_one_table(page: Any, *, state: Optional[dict[str, Any]] = None) -> bool:
+    """Insert a 1x1 table via Insert > Table > 1x1 menuitem or real Docs dimension picker."""
+    if await _click_menu_path(page, ["Insert", "Table", "1x1"], state=state):
+        return True
+    if await _click_menu_path(page, ["Insert", "Table"], state=state):
+        for sel in (
+            '[role="gridcell"][aria-label*="1x1" i]',
+            '[role="gridcell"][aria-label*="1 by 1" i]',
+            ".goog-dimension-picker-highlighted",
+            ".goog-dimension-picker-unhighlighted",
+        ):
+            grid = page.locator(sel).first
+            if await grid.count() > 0 and await grid.is_visible():
+                box = await grid.bounding_box()
+                if box and box.get("width", 0) > 4 and box.get("height", 0) > 4:
+                    await page.mouse.click(box["x"] + 8, box["y"] + 8)
+                else:
+                    await grid.click(timeout=3000, force=True)
+                await asyncio.sleep(0.15)
+                return True
+    await page.keyboard.press("Escape")
+    return False
 
 
 def verify_paper_docx(docx_path: Path, project: PaperProject) -> tuple[bool, str]:
@@ -687,6 +740,7 @@ async def execute_google_docs_paper(
     yes: bool = False,
     input_fn: Optional[Callable[[str], str]] = None,
     allow_fallback_prompt: bool = True,
+    auto_refine: Optional[bool] = None,
 ) -> RecipeResult:
     """Write an approved PaperProject to Google Docs with deterministic layout steps, download & verification."""
     cfg = config or load_config()
@@ -774,13 +828,16 @@ async def execute_google_docs_paper(
         # Idempotent: NEVER open docs.new if doc_url already created in state or project
         existing_url = str(state.get("doc_url") or project.docs_url or "")
         open_url = existing_url if existing_url and extract_doc_id_from_url(existing_url) else target_url
-        await sess.goto(open_url)
-        page = await sess.current_page(fallback_url=open_url)
-        if await detect_blocker(page) or "accounts.google.com" in (page.url or ""):
-            await wait_for_human(page, reason="Google Docs login required; sign in cleanly then press Enter.")
-            page = await sess.current_page(fallback_url=open_url)
+        landed = await sess.goto(open_url)
+        if "docs.new" in open_url and "/document/" not in landed:
+            landed = await sess.goto("https://docs.google.com/document/create?hl=en")
+        page = await sess.current_page(fallback_url=landed or open_url)
+        blocker = await detect_blocker(page)
+        if blocker is not None or "accounts.google.com" in (page.url or ""):
+            await wait_for_human(sess, blocker or "Google Docs sign-in required", console=out_con)
+            page = await sess.current_page(fallback_url=landed or open_url)
         await dismiss_overlays(page)
-        cur_u = page.url or open_url
+        cur_u = page.url or landed or open_url
         state["doc_url"] = cur_u
         did = extract_doc_id_from_url(cur_u)
         if did:
@@ -792,15 +849,26 @@ async def execute_google_docs_paper(
 
     async def _check_open(sess: BrowserSession, state: dict[str, Any], _res: Any) -> bool:
         page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
-        return bool(page and not page.is_closed())
+        return bool(page and not page.is_closed()) and await detect_blocker(page) is None
 
     async def _step_wait_editor(sess: BrowserSession, state: dict[str, Any]) -> str:
         async def _inner() -> str:
-            page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
-            await dismiss_overlays(page)
-            ed = page.get_by_role("textbox", name=re.compile(r"Document content", re.I)).first
-            await ed.wait_for(state="visible", timeout=15000)
-            return "Docs editor visible."
+            for _ in range(25):
+                page = await sess.current_page(fallback_url=str(state.get("doc_url") or target_url))
+                await dismiss_overlays(page)
+                title_loc = await _find_title_input(page, state=state)
+                focused_ok = await _focus_docs_editor(page)
+                if title_loc is not None or focused_ok:
+                    cur_u = page.url or str(state.get("doc_url") or target_url)
+                    state["doc_url"] = cur_u
+                    did = extract_doc_id_from_url(cur_u)
+                    if did:
+                        state["doc_id"] = did
+                        project.docs_id = did
+                        project.docs_url = cur_u
+                    return "Docs editor ready."
+                await asyncio.sleep(0.35)
+            raise RuntimeError("Google Docs editor surface or title box did not appear.")
         return await _recover_if_closed(sess, state, _inner)
 
     async def _step_set_title(sess: BrowserSession, state: dict[str, Any]) -> str:
@@ -858,17 +926,19 @@ async def execute_google_docs_paper(
             if await ps_sel.count() > 0:
                 target_sz = "A4" if "a4" in spec.page_size_name.lower() else "Letter"
                 try:
-                    await ps_sel.select_option(label=target_sz)
+                    tag_ps = str(await ps_sel.evaluate("el => el.tagName") or "").upper()
+                    if tag_ps == "SELECT":
+                        await ps_sel.select_option(label=target_sz)
+                    else:
+                        await ps_sel.click(timeout=2500)
+                        opt_ps = page.get_by_role("option", name=re.compile(target_sz, re.I)).first
+                        if await opt_ps.count() > 0 and await opt_ps.is_visible():
+                            await opt_ps.click(timeout=2500)
                 except Exception:
-                    try:
-                        await ps_sel.select_option(value=target_sz)
-                    except Exception:
-                        pass
+                    pass
 
             for lbl, key in (("Top", "top"), ("Bottom", "bottom"), ("Left", "left"), ("Right", "right")):
-                inp = dlg.get_by_label(re.compile(lbl, re.I)).first
-                if await inp.count() > 0:
-                    await inp.fill(str(spec.margins_in.get(key, 0.75)))
+                await _fill_dialog_input(dlg, lbl, str(spec.margins_in.get(key, 0.75)))
 
             ok_btn = dlg.get_by_role("button", name=re.compile(r"^\s*OK\s*$", re.I)).first
             await ok_btn.click(timeout=3000)
@@ -921,20 +991,25 @@ async def execute_google_docs_paper(
             if not await _click_menu_path(page, ["Insert", "Break", "Section break (continuous)"], state=state):
                 raise RuntimeError("Insert > Break > Section break (continuous) menu unavailable.")
             if spec.columns >= 2:
-                if not await _click_menu_path(page, ["Format", "Columns", "More options"], state=state):
-                    raise RuntimeError("Format > Columns > More options menu unavailable.")
-                dlg = page.get_by_role("dialog", name=re.compile(r"Column options", re.I)).first
-                await dlg.wait_for(state="visible", timeout=4000)
-                num_inp = dlg.get_by_label(re.compile(r"Number of columns", re.I)).first
-                if await num_inp.count() > 0:
-                    await num_inp.fill(str(spec.columns))
-                gap_inp = dlg.get_by_label(re.compile(r"spacing", re.I)).first
-                if await gap_inp.count() > 0:
+                more_ok = await _click_menu_path(page, ["Format", "Columns", "More options"], state=state)
+                if more_ok:
+                    dlg = page.get_by_role("dialog", name=re.compile(r"Column options", re.I)).first
+                    await dlg.wait_for(state="visible", timeout=4000)
+                    await _fill_dialog_input(dlg, r"Number of columns", str(spec.columns))
                     gap_in = round(float(spec.col_gap_pt or 18.0) / 72.0, 2)
-                    await gap_inp.fill(str(gap_in))
-                app_btn = dlg.get_by_role("button", name=re.compile(r"Apply", re.I)).first
-                await app_btn.click(timeout=3000)
-                await asyncio.sleep(0.15)
+                    await _fill_dialog_input(dlg, r"spacing", str(gap_in))
+                    app_btn = dlg.get_by_role("button", name=re.compile(r"Apply", re.I)).first
+                    await app_btn.click(timeout=3000)
+                    await asyncio.sleep(0.15)
+                else:
+                    if not await _click_menu_path(page, ["Format", "Columns"], state=state):
+                        raise RuntimeError("Format > Columns menu unavailable.")
+                    two_col = page.locator('[aria-label*="2 column" i], [aria-label*="Two column" i]').first
+                    if await two_col.count() > 0 and await two_col.is_visible():
+                        await two_col.click(timeout=3000)
+                        await asyncio.sleep(0.15)
+                    else:
+                        raise RuntimeError("Format > Columns > More options / 2-column preset unavailable.")
             state["columns_done"] = True
             return f"Inserted continuous section break & set {spec.columns} column(s)."
 
@@ -950,9 +1025,7 @@ async def execute_google_docs_paper(
             if await _click_menu_path(page, ["Format", "Line & paragraph spacing", "Custom spacing"], state=state):
                 dlg = page.get_by_role("dialog", name=re.compile(r"Custom spacing", re.I)).first
                 if await dlg.count() > 0 and await dlg.is_visible():
-                    sp_inp = dlg.get_by_label(re.compile(r"Line spacing", re.I)).first
-                    if await sp_inp.count() > 0:
-                        await sp_inp.fill(str(spec.line_spacing))
+                    await _fill_dialog_input(dlg, r"Line spacing", str(spec.line_spacing))
                     app_btn = dlg.get_by_role("button", name=re.compile(r"Apply", re.I)).first
                     await app_btn.click(timeout=3000)
 
@@ -972,7 +1045,7 @@ async def execute_google_docs_paper(
                     await page.keyboard.press("Enter")
 
                     # Switch back to Normal text + justified alignment for section body
-                    await _click_menu_path(page, ["Format", "Paragraph styles", "Apply 'Normal text'"], state=state)
+                    await _apply_heading_style_and_update(page, "Normal text", state=state)
                     await _apply_align(page, spec.body_align, state=state)
                     await _apply_highlight_if_placeholder(page, sec_entry.content, state=state)
                     await _type_text_in_chunks_verified(sess, state, target_url, sec_entry.content)
@@ -984,7 +1057,7 @@ async def execute_google_docs_paper(
                     if fig_e.key in done:
                         continue
                     fnum = fig_e.fig_or_tbl_num or 1
-                    await _click_menu_path(page, ["Insert", "Table", "1x1"], state=state)
+                    await _insert_one_by_one_table(page, state=state)
                     await _type_text_in_chunks_verified(
                         sess,
                         state,
@@ -1005,7 +1078,7 @@ async def execute_google_docs_paper(
                     if tbl_e.key in done:
                         continue
                     tnum = tbl_e.fig_or_tbl_num or 1
-                    await _click_menu_path(page, ["Insert", "Table", "1x1"], state=state)
+                    await _insert_one_by_one_table(page, state=state)
                     await _type_text_in_chunks_verified(
                         sess,
                         state,
@@ -1043,7 +1116,7 @@ async def execute_google_docs_paper(
                 spec.reference_style.heading_text,
             )
             await page.keyboard.press("Enter")
-            await _click_menu_path(page, ["Format", "Paragraph styles", "Apply 'Normal text'"], state=state)
+            await _apply_heading_style_and_update(page, "Normal text", state=state)
             await _apply_align(page, "left", state=state)
 
             if await _click_menu_path(
@@ -1059,9 +1132,7 @@ async def execute_google_docs_paper(
                             await sp_sel.select_option(label="Hanging")
                         except Exception:
                             pass
-                    amt = dlg.get_by_label(re.compile(r"amount", re.I)).first
-                    if await amt.count() > 0:
-                        await amt.fill("0.25")
+                    await _fill_dialog_input(dlg, r"amount", "0.25")
                     app_btn = dlg.get_by_role("button", name=re.compile(r"Apply", re.I)).first
                     await app_btn.click(timeout=3000)
 
@@ -1281,6 +1352,41 @@ async def execute_google_docs_paper(
     if doc_url:
         project.docs_url = doc_url
         project.docs_id = doc_id
+
+    fidelity_info: dict[str, Any] = {}
+    if success:
+        from spark_cli.paper.fidelity_loop import evaluate_and_refine_paper_docs
+
+        async def _redownload_for_refine(_dl: Path) -> tuple[Optional[Path], Optional[Path]]:
+            await _step_wait_autosave(session, final_state)
+            await _step_download_docx_pdf(session, final_state)
+            d_raw = final_state.get("docx_path")
+            p_raw = final_state.get("pdf_path")
+            return (Path(str(d_raw)) if d_raw else None, Path(str(p_raw)) if p_raw else None)
+
+        d_init = Path(str(final_state["docx_path"])) if final_state.get("docx_path") else None
+        p_init = Path(str(final_state["pdf_path"])) if final_state.get("pdf_path") else None
+        eff_auto_refine = auto_refine if auto_refine is not None else (True if (yes and not used_local_fallback) else None)
+        fidelity_info = await evaluate_and_refine_paper_docs(
+            project,
+            session=None if used_local_fallback else session,
+            docx_path=d_init,
+            pdf_path=p_init,
+            doc_url=doc_url,
+            dl_dir=resolved_dl_dir,
+            click_menu_fn=None if used_local_fallback else _click_menu_path,
+            redownload_fn=None if used_local_fallback else _redownload_for_refine,
+            console=out_con,
+            input_fn=input_fn,
+            auto_refine=eff_auto_refine,
+        )
+        if fidelity_info.get("docx_path"):
+            final_state["docx_path"] = fidelity_info["docx_path"]
+            project.local_docx_path = str(fidelity_info["docx_path"])
+        if fidelity_info.get("pdf_path"):
+            final_state["pdf_path"] = fidelity_info["pdf_path"]
+            project.local_pdf_path = str(fidelity_info["pdf_path"])
+
     if success:
         project.status = "completed"
     save_paper_project(project)
@@ -1310,6 +1416,13 @@ async def execute_google_docs_paper(
             "last_completed_element": final_state.get("last_completed_element"),
             "used_local_fallback": used_local_fallback,
             "failed_screenshot": failed_shot,
+            "fidelity_score": fidelity_info.get("fidelity_score"),
+            "aspect_scores": fidelity_info.get("aspect_scores", {}),
+            "weak_aspects": fidelity_info.get("weak_aspects", []),
+            "suggestions": fidelity_info.get("suggestions", []),
+            "side_by_side_path": fidelity_info.get("side_by_side_path", ""),
+            "refined": bool(fidelity_info.get("refined", False)),
+            "kept": fidelity_info.get("kept", "initial"),
         },
     )
 

@@ -132,6 +132,36 @@ spark fill-pdf --ref ./samples/letter.pdf --content ./draft.md --mode document -
 
 ---
 
+## Write a paper from a reference paper
+
+Analyze any conference paper (`.pdf`, `.docx`, or `.dotx`), collect your own section content interactively, approve the layout plan, write it into Google Docs matching that structure (1-column title block + continuous section break + 2-column body + empty figure frames + references), download `.docx`/`.pdf`, and verify structural fidelity:
+
+```bash
+spark paper --ref ./samples/conference_paper.pdf --docs --show
+# Or inside interactive `spark`:
+#   /paper --ref @samples/conference_paper.pdf --docs
+#   use the conference paper at ./samples/conference_paper.pdf as the format and write my paper
+# Resume after Ctrl+C cleanly without re-asking finished sections:
+spark paper --resume 20261214_120000_ab12cd --docs
+```
+
+- **Per-section collection options:** Paste prose directly, attach `@notes.md` / `@sec.docx`, type `skip` (visibly highlighted `[Placeholder: ...]`), type `draft <short notes>` (local model drafts strictly from your notes with no invented numbers/citations, marked `DRAFT - review`), or type `all` to paste an entire manuscript (unknown Roman headings prompt `add / merge / ignore`).
+- **Structure only — never copy text or figures:** Reference sentences, logos, and images are never copied into your paper; figures become empty `Insert Figure n here` frames with your caption.
+- **Honest approximation:** Google Docs can approximate a conference layout; for the exact template use the conference's official `.docx`/`.dotx` as the reference.
+- **Fidelity & refinement:** Compares downloaded PDF geometry across 5 aspects (`title_block`, `columns`, `headings`, `figures`, `margins`), offers one refinement pass on the same Doc keeping the highest score, and saves a side-by-side PNG in `~/.spark/outputs/papers/<id>/`.
+- **Direct Docs fallback:** If a Google Docs menu fails twice, Spark offers `[l]` to build a clean two-column `.docx` locally (Stage 15C builder) and import it via Google Drive upload (`set_input_files`), or `[c]` to continue manually without losing collected content in `~/.spark/papers/<id>/content.json`.
+
+### Guided Paper Troubleshooting
+
+| Issue | Resolution |
+| --- | --- |
+| Reference file is outside allowlisted folders | Interactive mode prompts `<folder> is not allowed yet. Add it now? [y/n]`; answer `y` to allow and continue immediately. |
+| Direct Docs step (`Page setup`, `Columns`, etc.) fails twice | Choose `[l]` to build the two-column `.docx` locally and import it to Drive/Docs, or check the debug screenshot in `~/.spark/debug/`. |
+| Low `columns` or `margins` fidelity score | Run the offered automatic refinement pass, or manually adjust via `Format > Columns > More options` / `File > Page setup`. |
+| Docs asks to sign in or shows overlays | Spark dismisses Gemini/template panels automatically and pauses with `wait_for_human` if sign-in is required. |
+
+---
+
 ### Fine-Tuning Workflow (`dataset` -> `train` -> `import` -> `eval` -> `switch`)
 ```bash
 spark dataset include <allowlisted_run_id>   # Strictly opt-in; private recipes always refused

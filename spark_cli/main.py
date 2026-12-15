@@ -1202,6 +1202,23 @@ def doctor_cmd() -> None:
         "—",
     )
 
+    # Guided Paper & Fidelity Pipeline check (PyMuPDF + python-docx + Pillow/numpy + LibreOffice)
+    import importlib.util as _ilu
+
+    has_fitz = _ilu.find_spec("pymupdf") is not None
+    has_docx = _ilu.find_spec("docx") is not None
+    has_img = _ilu.find_spec("PIL") is not None and _ilu.find_spec("numpy") is not None
+    has_lo = bool(shutil.which("libreoffice") or shutil.which("soffice"))
+    if has_fitz and has_docx and has_img:
+        gp_state = "[bold green]✔ Passed[/bold green]"
+        gp_det = f"PDF/DOCX/Fidelity ready; LibreOffice={'yes' if has_lo else 'no'}"
+        gp_hint = "—" if has_lo else "Optional for local PDF export: sudo apt install libreoffice"
+    else:
+        gp_state = "[bold yellow]⚠ Partial[/bold yellow]"
+        gp_det = f"fitz={has_fitz}, docx={has_docx}, img={has_img}, lo={has_lo}"
+        gp_hint = 'pip install "spark_cli[pdf,docs]"'
+    table.add_row("Guided Paper Pipeline", gp_state, gp_det, gp_hint)
+
     def _calc_dir_bytes(path: Path) -> int:
         total = 0
         if not path.exists():
@@ -6333,13 +6350,19 @@ def paper_cmd(
         res = _run_async(_run_docs_flow())
         if not res.success:
             raise typer.Exit(code=1)
+        fid_val = res.outputs.get("fidelity_score")
+        aspects_map = res.outputs.get("aspect_scores") or {}
+        aspects_line = ", ".join(f"{k}={v:.2f}" for k, v in aspects_map.items()) if aspects_map else "-"
         console.print(
             Panel(
                 f"Title: {res.outputs.get('title')}\n"
                 f"Google Docs URL: {res.outputs.get('doc_url') or '-'}\n"
                 f"Word (.docx): {res.outputs.get('docx_path') or '-'}\n"
                 f"PDF (.pdf): {res.outputs.get('pdf_path') or '-'}\n"
-                f"Verification: {res.outputs.get('verification') or '-'}",
+                f"Verification: {res.outputs.get('verification') or '-'}\n"
+                f"Fidelity Score: {f'{fid_val:.2f}' if isinstance(fid_val, (int, float)) else '-'}\n"
+                f"Aspect Scores: {aspects_line}\n"
+                f"Side-by-side PNG: {res.outputs.get('side_by_side_path') or '-'}",
                 title=f"[bold {YELLOW}]⚡ Google Docs Paper Complete[/]",
                 border_style=GREEN,
             )

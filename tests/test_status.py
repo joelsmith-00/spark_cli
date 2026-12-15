@@ -46,7 +46,7 @@ def test_offline_status_all_19_features_fast_and_safe(
         elapsed = time.monotonic() - t0
 
     assert elapsed < 5.0
-    assert len(rep.features) == 19
+    assert len(rep.features) == 20
     by_id = {f.id: f for f in rep.features}
 
     assert by_id["local-model"].state == "failing"
@@ -58,7 +58,8 @@ def test_offline_status_all_19_features_fast_and_safe(
     assert by_id["safety-system"].state == "ok"
     assert by_id["office-tools"].state == "ok"
     assert by_id["doc-from-reference"].state == "ok"
-    assert sum(rep.counts.values()) == 19
+    assert by_id["guided-paper"].state in ("ok", "unverified")
+    assert sum(rep.counts.values()) == 20
 
     # Render grouped Rich table without errors
     buf = StringIO()
@@ -132,7 +133,7 @@ def test_cli_status_json_and_interactive_slash_status(
         res = runner.invoke(app, ["status", "--json"])
     assert res.exit_code == 0, res.output
     parsed = StatusReport.model_validate_json(res.output)
-    assert len(parsed.features) == 19
+    assert len(parsed.features) == 20
     assert get_status_json_path().is_file()
 
     # Confirmation refusal on `--live` does not launch browser
