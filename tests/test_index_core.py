@@ -241,8 +241,10 @@ def test_allowlist_and_protected_dirs_enforced(
         assert store.get_file(str(out_file.resolve())) is None
         assert store.get_file(str(ok_file.resolve())) is not None
 
-    # Even if HOME is allowed, protected dirs like ~/.ssh and ~/.aws are blocked
-    add_allowed_root(str(tmp_path))
+    # Even if HOME is configured in access.toml, protected dirs like ~/.ssh and ~/.aws are blocked
+    from spark_cli.safety.paths import AccessPolicy, save_access_policy
+
+    save_access_policy(AccessPolicy(allowed_roots=[str(tmp_path)]))
     ssh_dir = tmp_path / ".ssh"
     ssh_dir.mkdir(exist_ok=True)
     (ssh_dir / "id_rsa").write_text("PRIVATE KEY DATA", encoding="utf-8")

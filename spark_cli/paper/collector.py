@@ -31,8 +31,12 @@ from spark_cli.safety.paths import (
     add_allowed_root,
     check_path,
     is_interactive_allowlist_prompt_active,
+    prompt_for_validated_file_async,
+    validate_existing_file_input,
 )
 from spark_cli.ui.theme import CYAN, DIM_GRAY, GREEN, PURPLE, RED, YELLOW, create_console
+
+_ORIG_BUILTIN_INPUT = builtins.input
 
 _ROMAN_HEADING_LINE_RE = re.compile(
     r"^(?:#{1,6}\s+)?(?:section\s+)?([IVXLC]+)\s*[.)\-:]\s+(.+?)\s*$",
@@ -177,23 +181,39 @@ def _sanitize_draft_no_inventions(draft_text: str, notes: str) -> str:
     return text.strip()
 
 
-def _read_user_file_text(
+async def _read_user_file_text_async(
     raw_path: str,
     *,
     console: Console,
     input_fn: Optional[Callable[[str], str]] = None,
 ) -> str:
-    """Read .txt, .md, or .docx via Stage 6 allowlist (with Stage 15D [y/n] recovery if outside)."""
+    """Validate and read .txt, .md, or .docx via Stage 6 allowlist (offering parent folder if outside)."""
     cleaned = raw_path.strip().lstrip("@").strip("\"'")
+    candidate, val_err = validate_existing_file_input(
+        cleaned, allow_extensions=(".txt", ".md", ".docx")
+    )
+    if val_err is not None or candidate is None:
+        raise FileNotFoundError(val_err or f"That path does not exist: {cleaned}. Type the full path of the file.")
+
     while True:
         try:
-            safe = check_path(cleaned, mode="read")
+            safe = check_path(candidate, mode="read")
             break
         except OutsideAllowedRootsError as err:
             if is_interactive_allowlist_prompt_active():
                 raise
-            reader = input_fn or builtins.input
-            ans = (reader(f"{err.suggested_folder} is not allowed yet. Add it now? [y/n] ") or "").strip().lower()
+            if err.target_path != err.suggested_folder:
+                console.print(f"[{DIM_GRAY}]Parent folder to allow: {err.suggested_folder}[/]")
+            ans = (
+                (
+                    await _prompt_line_async(
+                        f"{err.suggested_folder} is not allowed yet. Add it now? [y/n] ",
+                        input_fn=input_fn,
+                    )
+                )
+                .strip()
+                .lower()
+            )
             if ans not in ("y", "yes"):
                 raise
             add_allowed_root(str(err.suggested_folder))
@@ -481,14 +501,17 @@ def assert_no_reference_leakage(project: PaperProject) -> list[str]:
     return leaks
 
 
-def _prompt_line(
+async def _prompt_line_async(
     prompt_text: str,
     *,
     input_fn: Optional[Callable[[str], str]] = None,
     multiline_hint: bool = False,
 ) -> str:
+    """Await a line from *input_fn*, patched builtins.input, or prompt_toolkit async session."""
     if input_fn is not None:
         return input_fn(prompt_text)
+    if builtins.input is not _ORIG_BUILTIN_INPUT:
+        return builtins.input(prompt_text)
     if sys.stdin.isatty():
         try:
             from prompt_toolkit import PromptSession
@@ -510,7 +533,7 @@ def _prompt_line(
                 complete_while_typing=True,
                 multiline=False,
             )
-            return ps.prompt(prompt_text)
+            return await ps.prompt_async(prompt_text)
         except KeyboardInterrupt:
             raise
         except Exception:
@@ -589,12 +612,28 @@ async def collect_paper_content(
         )
         render_format_summary(project.spec, console=out)
     else:
-        if not ref_path or not str(ref_path).strip():
-            raw_ref = _prompt_line("Path to reference paper (.pdf/.docx/.dotx): ", input_fn=input_fn).strip()
-            ref_path = raw_ref.lstrip("@").strip("\"'")
+        async def _ask_async(prompt_str: str) -> str:
+            return await _prompt_line_async(prompt_str, input_fn=input_fn)
 
-        clean_ref = str(ref_path).strip().lstrip("@").strip("\"'")
-        # Allow standalone prompt-based allowlist recovery if not inside InteractiveSession
+        if not ref_path or not str(ref_path).strip():
+            picked_ref, _ = await prompt_for_validated_file_async(
+                "Reference paper path (PDF or Word file), e.g. ~/Downloads/paper.pdf  (or type 'browse' to pick from the Spark folder): ",
+                extensions=(".pdf", ".docx", ".dotx"),
+                async_prompt_fn=_ask_async,
+                print_fn=lambda msg: out.print(f"[{YELLOW}]{msg}[/]"),
+                max_tries=3,
+            )
+            clean_ref = str(picked_ref)
+        else:
+            clean_ref = str(ref_path).strip().lstrip("@").strip("\"'")
+            validated_ref, val_err = validate_existing_file_input(
+                clean_ref, allow_extensions=(".pdf", ".docx", ".dotx")
+            )
+            if val_err is not None or validated_ref is None:
+                raise FileNotFoundError(val_err or f"That path does not exist: {clean_ref}. Type the full path of the file.")
+            clean_ref = str(validated_ref)
+
+        # Allow standalone prompt-based allowlist recovery only AFTER existence validation succeeds
         while True:
             try:
                 spec = analyze_paper_reference(clean_ref)
@@ -602,10 +641,14 @@ async def collect_paper_content(
             except OutsideAllowedRootsError as err:
                 if is_interactive_allowlist_prompt_active():
                     raise
+                if err.target_path != err.suggested_folder:
+                    out.print(f"[{DIM_GRAY}]Parent folder to allow: {err.suggested_folder}[/]")
                 ans = (
-                    _prompt_line(
-                        f"{err.suggested_folder} is not allowed yet. Add it now? [y/n] ",
-                        input_fn=input_fn,
+                    (
+                        await _prompt_line_async(
+                            f"{err.suggested_folder} is not allowed yet. Add it now? [y/n] ",
+                            input_fn=input_fn,
+                        )
                     )
                     .strip()
                     .lower()
@@ -645,7 +688,7 @@ async def collect_paper_content(
             if sec.style_hint:
                 prompt_hdr += f" ({sec.style_hint})"
             out.print(f"[bold {CYAN}]{prompt_hdr}[/]")
-            raw_ans = _prompt_line(f"  Content for '{sec.prompt_label}': ", input_fn=input_fn)
+            raw_ans = await _prompt_line_async(f"  Content for '{sec.prompt_label}': ", input_fn=input_fn)
             ans_s = raw_ans.strip()
             ans_low = ans_s.lower()
 
@@ -661,7 +704,7 @@ async def collect_paper_content(
                 if rest:
                     cand = _extract_input_file_candidate(rest)
                     full_text = (
-                        _read_user_file_text(cand, console=out, input_fn=input_fn)
+                        await _read_user_file_text_async(cand, console=out, input_fn=input_fn)
                         if cand
                         else rest
                     )
@@ -671,15 +714,17 @@ async def collect_paper_content(
                         f"[{DIM_GRAY}]Paste your full paper below (or enter @path/to/file), "
                         "then enter a line with 'END' (or blank line twice):[/]"
                     )
-                    first_line = _prompt_line("  > ", input_fn=input_fn)
+                    first_line = await _prompt_line_async("  > ", input_fn=input_fn)
                     cand_first = _extract_input_file_candidate(first_line)
                     if cand_first:
-                        full_text = _read_user_file_text(cand_first, console=out, input_fn=input_fn)
+                        full_text = await _read_user_file_text_async(
+                            cand_first, console=out, input_fn=input_fn
+                        )
                     else:
                         pasted_lines.append(first_line)
                         while True:
                             try:
-                                nxt = _prompt_line("  > ", input_fn=input_fn)
+                                nxt = await _prompt_line_async("  > ", input_fn=input_fn)
                             except EOFError:
                                 break
                             if nxt.strip().upper() == "END":
@@ -700,10 +745,12 @@ async def collect_paper_content(
                     ex_head = extra["heading"]
                     ex_body = extra["content"]
                     choice = (
-                        _prompt_line(
-                            f"Roman heading '{ex_head}' is not in the reference. "
-                            "[a]dd section / [m]erge / [i]gnore? ",
-                            input_fn=input_fn,
+                        (
+                            await _prompt_line_async(
+                                f"Roman heading '{ex_head}' is not in the reference. "
+                                "[a]dd section / [m]erge / [i]gnore? ",
+                                input_fn=input_fn,
+                            )
                         )
                         .strip()
                         .lower()
@@ -725,9 +772,11 @@ async def collect_paper_content(
                         choice_str = ", ".join(
                             f"{n}:{e_i.label}" for n, e_i in enumerate(heading_choices, 1)
                         )
-                        target_raw = _prompt_line(
-                            f"  Merge '{ex_head}' into which section ({choice_str})? ",
-                            input_fn=input_fn,
+                        target_raw = (
+                            await _prompt_line_async(
+                                f"  Merge '{ex_head}' into which section ({choice_str})? ",
+                                input_fn=input_fn,
+                            )
                         ).strip()
                         target_entry: Optional[CollectedSectionEntry] = None
                         if target_raw.isdigit() and 1 <= int(target_raw) <= len(heading_choices):
@@ -757,7 +806,12 @@ async def collect_paper_content(
             if ans_low == "draft" or ans_low.startswith("draft "):
                 notes = ans_s[5:].strip()
                 if not notes:
-                    notes = _prompt_line("  Short notes to draft from (no invented facts): ", input_fn=input_fn).strip()
+                    notes = (
+                        await _prompt_line_async(
+                            "  Short notes to draft from (no invented facts): ",
+                            input_fn=input_fn,
+                        )
+                    ).strip()
                 if not notes:
                     entry.status = "placeholder"
                     entry.content = f"[Placeholder: Add {sec.prompt_label} here]"
@@ -791,7 +845,9 @@ async def collect_paper_content(
 
             file_cand = _extract_input_file_candidate(ans_s)
             if file_cand:
-                loaded_txt = _read_user_file_text(file_cand, console=out, input_fn=input_fn)
+                loaded_txt = await _read_user_file_text_async(
+                    file_cand, console=out, input_fn=input_fn
+                )
                 clean_txt = _filter_reference_sentences(
                     loaded_txt,
                     project.spec.reference_sentences,
@@ -829,7 +885,11 @@ async def collect_paper_content(
     render_approval_plan(project, out)
     if not yes:
         ans_ok = (
-            _prompt_line("Approve this guided paper plan? [y/n] ", input_fn=input_fn)
+            (
+                await _prompt_line_async(
+                    "Approve this guided paper plan? [y/n] ", input_fn=input_fn
+                )
+            )
             .strip()
             .lower()
         )

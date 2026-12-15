@@ -104,7 +104,9 @@ def test_protected_dirs_denied_even_inside_allowed_root(
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("SPARK_NON_INTERACTIVE", "1")
     ensure_spark_home()
-    add_allowed_root(str(tmp_path))
+    from spark_cli.safety.paths import AccessPolicy, save_access_policy
+
+    save_access_policy(AccessPolicy(allowed_roots=[str(tmp_path)]))
 
     for rel in (".ssh/id_rsa", ".gnupg/trustdb.gpg", ".config/app.conf", ".aws/credentials", ".spark/profiles/default/cookies"):
         target = tmp_path / rel

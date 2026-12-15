@@ -535,12 +535,42 @@ def prompt_and_add_allowed_root(
 ) -> bool:
     """Ask the user `[y/n]` to allowlist the folder behind an OutsideAllowedRootsError."""
     from spark_cli.safety.audit import log_audit_event
-    from spark_cli.safety.paths import OutsideAllowedRootsError, add_allowed_root
+    from spark_cli.safety.paths import (
+        OutsideAllowedRootsError,
+        add_allowed_root,
+        path_leaf_looks_like_extension_only,
+        validate_allowlist_candidate,
+    )
 
     if not isinstance(err, OutsideAllowedRootsError):
         return False
 
+    if path_leaf_looks_like_extension_only(str(err.target_path)):
+        console.print(
+            f"[bold red]✘ Invalid path:[/bold red] '{err.target_path}' looks like a file extension only. "
+            "Type the full path of the file."
+        )
+        return False
+
+    if err.mode == "read" and not err.target_path.exists():
+        console.print(
+            f"[bold red]✘ That path does not exist:[/bold red] {err.target_path}. "
+            "Type the full path of the file."
+        )
+        return False
+
     folder = err.suggested_folder
+    if err.target_path.is_file():
+        folder = err.target_path.parent
+
+    forbidden_reason = validate_allowlist_candidate(folder)
+    if forbidden_reason is not None:
+        console.print(f"[bold red]✘ Denied:[/bold red] {forbidden_reason}")
+        return False
+
+    if err.target_path != folder:
+        console.print(f"[dim]Parent folder to allow: {folder}[/dim]")
+
     reader = input_fn or builtins.input
     try:
         ans = (reader(f"{folder} is not allowed yet. Add it now? [y/n] ") or "").strip().lower()
@@ -578,7 +608,11 @@ def resolve_at_file_mentions(
     input_fn: Optional[Callable[[str], str]] = None,
 ) -> tuple[str, bool]:
     """Expand ``@path`` mentions to allowlisted absolute paths; optionally prompt `[y/n]` to add."""
-    from spark_cli.safety.paths import OutsideAllowedRootsError, check_path
+    from spark_cli.safety.paths import (
+        OutsideAllowedRootsError,
+        check_path,
+        validate_existing_file_input,
+    )
 
     pattern = re.compile(r'(?:(?<=^)|(?<=\s))@("[^"]+"|\S+)')
     matches = list(pattern.finditer(line))
@@ -589,6 +623,15 @@ def resolve_at_file_mentions(
     offset = 0
     for m in matches:
         raw_tok = m.group(1).strip('"')
+        try:
+            _, val_err = validate_existing_file_input(raw_tok)
+        except PermissionError as err:
+            console.print(f"[bold red]✘ Attachment '@{raw_tok}' refused:[/bold red] {err}")
+            return line, False
+        if val_err is not None:
+            console.print(f"[bold red]✘ Attachment '@{raw_tok}' invalid:[/bold red] {val_err}")
+            return line, False
+
         try:
             resolved = check_path(raw_tok, mode="read")
         except OutsideAllowedRootsError as err:

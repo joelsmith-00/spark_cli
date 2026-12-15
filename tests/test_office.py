@@ -339,8 +339,10 @@ def test_office_allowlist_and_cli_commands(
     res_denied = cli_runner.invoke(app, ["office", "excel", "from-csv", str(out_csv)])
     assert res_denied.exit_code != 0
 
-    # Protected dir denied even if HOME allowed
-    add_allowed_root(str(tmp_path))
+    # Protected dir denied even if HOME is configured in access.toml
+    from spark_cli.safety.paths import AccessPolicy, save_access_policy
+
+    save_access_policy(AccessPolicy(allowed_roots=[str(tmp_path)]))
     ssh_file = tmp_path / ".ssh" / "key.txt"
     ssh_file.parent.mkdir(exist_ok=True)
     ssh_file.write_text("secret", encoding="utf-8")

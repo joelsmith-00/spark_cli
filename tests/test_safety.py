@@ -354,10 +354,12 @@ def test_check_path_blocks_escapes_symlinks_and_sensitive_dirs(
     with pytest.raises(PermissionError):
         check_path(sym, mode="read")
 
-    # 3. ~/.ssh denied EVEN when Path.home() is explicitly added as an allowed root
+    # 3. ~/.ssh denied EVEN if Path.home() is manually configured in access.toml
+    from spark_cli.safety.paths import AccessPolicy, save_access_policy
+
     home_dir = Path.home().expanduser().resolve()
     ssh_target = home_dir / ".ssh" / "id_rsa"
-    add_allowed_root(str(home_dir))
+    save_access_policy(AccessPolicy(allowed_roots=[str(home_dir)]))
     with pytest.raises(PermissionError):
         check_path(ssh_target, mode="read")
 

@@ -10,8 +10,9 @@ from contextlib import contextmanager
 import contextvars
 import os
 from pathlib import Path
+import re
 import tempfile
-from typing import Iterator, Literal, Optional, Sequence
+from typing import Awaitable, Callable, Iterator, Literal, Optional, Sequence
 import tomllib
 
 from pydantic import BaseModel, Field
@@ -160,17 +161,118 @@ def list_allowed_roots() -> list[str]:
     return load_access_policy().allowed_roots
 
 
-def add_allowed_root(folder: str) -> AccessPolicy:
-    """Add a folder to ~/.spark/access.toml allowed_roots (blocking sensitive system folders)."""
-    resolved = Path(os.path.realpath(str(Path(folder).expanduser())))
+_COMMON_EXTENSION_TOKENS: frozenset[str] = frozenset(
+    {
+        "pdf",
+        "docx",
+        "doc",
+        "dotx",
+        "pptx",
+        "ppt",
+        "xlsx",
+        "xls",
+        "csv",
+        "txt",
+        "md",
+        "rtf",
+        "odt",
+        "ods",
+        "odp",
+        "png",
+        "jpg",
+        "jpeg",
+        "webp",
+        "gif",
+        "mp4",
+        "mov",
+        "mkv",
+        "webm",
+        "avi",
+        "mp3",
+        "wav",
+        "m4a",
+        "html",
+        "htm",
+        "json",
+        "yaml",
+        "yml",
+        "toml",
+        "xml",
+    }
+)
+
+
+def looks_like_extension_only(raw: str) -> bool:
+    """Return True if *raw* looks like a bare extension ('.pdf', 'pdf', '.docx', etc.)."""
+    token = str(raw or "").strip().lstrip("@").strip("\"'").strip()
+    if not token or "/" in token or "\\" in token:
+        return False
+    if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", token):
+        return True
+    return token.lower() in _COMMON_EXTENSION_TOKENS
+
+
+def path_leaf_looks_like_extension_only(raw: str) -> bool:
+    """Return True if *raw* itself or its final path component is an extension-only name."""
+    cleaned = str(raw or "").strip().lstrip("@").strip("\"'").strip()
+    if not cleaned:
+        return False
+    if looks_like_extension_only(cleaned):
+        return True
+    leaf = Path(cleaned).name
+    return bool(leaf) and looks_like_extension_only(leaf)
+
+
+def _spark_source_roots() -> tuple[Path, Path]:
+    """Return (spark_cli_package_dir, spark_cli_repo_root) resolved paths."""
+    pkg_dir = Path(os.path.realpath(str(Path(__file__).resolve().parents[1])))
+    return pkg_dir, pkg_dir.parent
+
+
+def _has_hidden_component(path_obj: Path) -> bool:
+    """Return True if any non-trivial segment in *path_obj* starts with '.'."""
+    return any(part.startswith(".") and part not in (".", "..") for part in path_obj.parts)
+
+
+def validate_allowlist_candidate(folder: str | Path) -> Optional[str]:
+    """Return a refusal reason if *folder* must never be added to allowed_roots, else None."""
+    raw_str = str(folder or "").strip()
+    if not raw_str:
+        return "Cannot allow an empty path."
+    if path_leaf_looks_like_extension_only(raw_str):
+        return f"Cannot allow extension-only name '{raw_str}'."
+
+    raw_expanded = Path(raw_str).expanduser()
+    resolved = Path(os.path.realpath(str(raw_expanded)))
+
+    if resolved == resolved.parent:
+        return f"Cannot allow filesystem root '{resolved}'."
+
+    home_resolved = Path(os.path.realpath(str(Path.home().expanduser())))
+    if resolved == home_resolved:
+        return f"Cannot allow home directory '{home_resolved}' directly; choose a subfolder instead."
+
+    if _has_hidden_component(raw_expanded) or _has_hidden_component(resolved):
+        return f"Cannot allow hidden folder or dot-named path '{resolved}'."
+
     for denied in _always_denied_paths():
-        if _is_under(resolved, denied) or _is_under(denied, resolved):
-            # Adding /home/user when ~/.ssh exists is allowed because check_path blocks ~/.ssh anyway,
-            # but directly adding ~/.ssh or /etc is refused cleanly.
-            if _is_under(resolved, denied):
-                raise PermissionError(
-                    f"Cannot allow sensitive folder '{resolved}' (inside denied path '{denied}')."
-                )
+        if _is_under(resolved, denied):
+            return f"Cannot allow sensitive folder '{resolved}' (inside denied path '{denied}')."
+
+    pkg_dir, repo_dir = _spark_source_roots()
+    if _is_under(resolved, pkg_dir) or resolved == repo_dir:
+        return f"Cannot allow Spark CLI source folder '{resolved}'."
+
+    return None
+
+
+def add_allowed_root(folder: str) -> AccessPolicy:
+    """Add a folder to ~/.spark/access.toml allowed_roots (blocking unsafe/forbidden targets)."""
+    reason = validate_allowlist_candidate(folder)
+    if reason is not None:
+        raise PermissionError(reason)
+
+    resolved = Path(os.path.realpath(str(Path(folder).expanduser())))
     policy = load_access_policy()
     root_str = str(resolved)
     if root_str not in policy.allowed_roots:
@@ -202,13 +304,16 @@ def find_prunable_allowed_roots() -> list[tuple[str, str]]:
     for raw in raw_roots:
         p = Path(raw).expanduser()
         resolved = Path(os.path.realpath(str(p)))
+        is_ext_only = path_leaf_looks_like_extension_only(raw)
         is_tmp = (
             _is_under(p, tmp_slash)
             or _is_under(resolved, tmp_slash)
             or _is_under(resolved, tmp_real)
         )
         is_missing = not p.exists()
-        if is_missing and is_tmp:
+        if is_ext_only:
+            prunable.append((raw, "extension-only name"))
+        elif is_missing and is_tmp:
             prunable.append((raw, "missing, /tmp"))
         elif is_tmp:
             prunable.append((raw, "under /tmp"))
@@ -307,3 +412,222 @@ def check_path(
         suggested_folder=suggested_folder,
         mode=mode,
     )
+
+
+def validate_existing_file_input(
+    raw: str,
+    *,
+    allow_extensions: Optional[Sequence[str]] = None,
+) -> tuple[Optional[Path], Optional[str]]:
+    """Validate a raw file-path string BEFORE touching the allowlist.
+
+    Rejects empty strings, bare extension tokens (``.pdf``, ``pdf``, ``.docx``),
+    protected directories, nonexistent paths, directories, and unsupported extensions.
+    Returns ``(expanded_path, None)`` when valid or ``(None, error_message)`` otherwise.
+    """
+    cleaned = str(raw or "").strip().lstrip("@").strip("\"'").strip()
+    if not cleaned:
+        return None, "Empty path. Type the full path of the file."
+
+    if path_leaf_looks_like_extension_only(cleaned):
+        return (
+            None,
+            f"'{cleaned}' is only a file extension, not a file. Type the full path of the file.",
+        )
+
+    expanded = Path(cleaned).expanduser()
+    raw_abs = Path(os.path.abspath(str(expanded)))
+    resolved = Path(os.path.realpath(str(expanded)))
+
+    for denied in _always_denied_paths():
+        if _is_under(raw_abs, denied) or _is_under(resolved, denied):
+            raise PermissionError(
+                f"Access denied (read): '{resolved}' is inside protected directory '{denied}'."
+            )
+
+    if not expanded.exists():
+        return None, f"That path does not exist: {expanded}. Type the full path of the file."
+
+    if expanded.is_dir():
+        return None, f"That path is a folder, not a file: {expanded}. Type the full path of the file."
+
+    if allow_extensions:
+        allowed_set = {e.lower() for e in allow_extensions}
+        if expanded.suffix.lower() not in allowed_set:
+            return (
+                None,
+                f"Unsupported file type '{expanded.suffix or '(none)'}'. Expected {', '.join(sorted(allowed_set))}.",
+            )
+
+    return expanded, None
+
+
+def looks_like_file_path_attempt(raw: str) -> bool:
+    """Return True if *raw* appears intended as a file path rather than pasted inline text."""
+    s = str(raw or "").strip()
+    if not s or "\n" in s:
+        return False
+    if s.startswith("@") or path_leaf_looks_like_extension_only(s):
+        return True
+    toks = s.split()
+    if len(toks) > 1:
+        return False
+    if s.startswith(("/", "~/", "./", "../")) or "/" in s or "\\" in s:
+        return True
+    p = Path(s)
+    return p.suffix.lower() in {f".{ext}" for ext in _COMMON_EXTENSION_TOKENS}
+
+
+def discover_browsable_files(
+    *,
+    extensions: Optional[Sequence[str]] = None,
+    limit: int = 20,
+) -> list[Path]:
+    """List matching files from Spark workspace (if present) or allowlisted folders."""
+    ext_set = {e.lower() for e in extensions} if extensions else None
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    search_roots: list[Path] = []
+    try:
+        cfg = load_config()
+        ws = getattr(cfg, "workspace", None)
+        if ws:
+            ws_path = Path(str(ws)).expanduser()
+            if ws_path.is_dir():
+                search_roots.append(ws_path)
+    except Exception:
+        pass
+    default_ws = Path.home() / "Videos" / "spark"
+    if default_ws.is_dir() and default_ws not in search_roots:
+        search_roots.append(default_ws)
+
+    for root_str in list_allowed_roots():
+        rp = Path(root_str).expanduser()
+        if rp.is_dir() and rp not in search_roots:
+            search_roots.append(rp)
+
+    for root in search_roots:
+        try:
+            for item in sorted(root.rglob("*")):
+                if len(candidates) >= limit:
+                    return candidates
+                if not item.is_file():
+                    continue
+                if any(part.startswith(".") for part in item.relative_to(root).parts):
+                    continue
+                if ext_set and item.suffix.lower() not in ext_set:
+                    continue
+                key = str(item.resolve())
+                if key not in seen:
+                    seen.add(key)
+                    candidates.append(item)
+        except OSError:
+            continue
+    return candidates
+
+
+def _handle_browse_sync(
+    *,
+    extensions: Optional[Sequence[str]],
+    prompt_fn: Callable[[str], str],
+    print_fn: Callable[[str], None],
+) -> Optional[Path]:
+    files = discover_browsable_files(extensions=extensions)
+    if not files:
+        print_fn("No matching files found in the Spark folder or allowed folders. Type the full path of the file.")
+        return None
+    for idx, fpath in enumerate(files, 1):
+        print_fn(f"  [{idx}] {fpath}")
+    pick = (prompt_fn("Pick file number (or press Enter to type a path): ") or "").strip()
+    if pick.isdigit():
+        num = int(pick)
+        if 1 <= num <= len(files):
+            return files[num - 1]
+    return None
+
+
+async def _handle_browse_async(
+    *,
+    extensions: Optional[Sequence[str]],
+    async_prompt_fn: Callable[[str], Awaitable[str]],
+    print_fn: Callable[[str], None],
+) -> Optional[Path]:
+    files = discover_browsable_files(extensions=extensions)
+    if not files:
+        print_fn("No matching files found in the Spark folder or allowed folders. Type the full path of the file.")
+        return None
+    for idx, fpath in enumerate(files, 1):
+        print_fn(f"  [{idx}] {fpath}")
+    pick = (await async_prompt_fn("Pick file number (or press Enter to type a path): ") or "").strip()
+    if pick.isdigit():
+        num = int(pick)
+        if 1 <= num <= len(files):
+            return files[num - 1]
+    return None
+
+
+def prompt_for_validated_file_sync(
+    prompt_text: str,
+    *,
+    extensions: Optional[Sequence[str]] = None,
+    prompt_fn: Callable[[str], str],
+    print_fn: Callable[[str], None] = print,
+    max_tries: int = 3,
+    allow_inline_text: bool = False,
+) -> tuple[Optional[Path], str]:
+    """Prompt synchronously up to *max_tries* until an existing file (or inline text) is entered."""
+    last_err = "No valid file path provided."
+    tries = 0
+    while tries < max_tries:
+        raw = prompt_fn(prompt_text) or ""
+        stripped = raw.strip()
+        if stripped.lower() == "browse":
+            picked = _handle_browse_sync(extensions=extensions, prompt_fn=prompt_fn, print_fn=print_fn)
+            if picked is not None:
+                return picked, ""
+            continue
+        if allow_inline_text and stripped and not looks_like_file_path_attempt(stripped):
+            return None, stripped
+        candidate, err = validate_existing_file_input(stripped, allow_extensions=extensions)
+        if candidate is not None:
+            return candidate, ""
+        last_err = err or last_err
+        print_fn(last_err)
+        tries += 1
+    raise FileNotFoundError(last_err)
+
+
+async def prompt_for_validated_file_async(
+    prompt_text: str,
+    *,
+    extensions: Optional[Sequence[str]] = None,
+    async_prompt_fn: Callable[[str], Awaitable[str]],
+    print_fn: Callable[[str], None] = print,
+    max_tries: int = 3,
+    allow_inline_text: bool = False,
+) -> tuple[Optional[Path], str]:
+    """Prompt asynchronously up to *max_tries* until an existing file (or inline text) is entered."""
+    last_err = "No valid file path provided."
+    tries = 0
+    while tries < max_tries:
+        raw = (await async_prompt_fn(prompt_text)) or ""
+        stripped = raw.strip()
+        if stripped.lower() == "browse":
+            picked = await _handle_browse_async(
+                extensions=extensions,
+                async_prompt_fn=async_prompt_fn,
+                print_fn=print_fn,
+            )
+            if picked is not None:
+                return picked, ""
+            continue
+        if allow_inline_text and stripped and not looks_like_file_path_attempt(stripped):
+            return None, stripped
+        candidate, err = validate_existing_file_input(stripped, allow_extensions=extensions)
+        if candidate is not None:
+            return candidate, ""
+        last_err = err or last_err
+        print_fn(last_err)
+        tries += 1
+    raise FileNotFoundError(last_err)

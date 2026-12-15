@@ -41,7 +41,11 @@ from spark_cli.pdfx.content import (
 from spark_cli.providers.base import BaseProvider
 from spark_cli.recipes.base import Recipe, RecipeInput, RecipeResult
 from spark_cli.safety.audit import log_audit_event
-from spark_cli.safety.paths import check_path
+from spark_cli.safety.paths import (
+    check_path,
+    prompt_for_validated_file_sync,
+    validate_existing_file_input,
+)
 from spark_cli.system.apps import open_path
 from spark_cli.ui.theme import CYAN, DIM_GRAY, GREEN, PURPLE, RED, YELLOW, create_console
 
@@ -740,16 +744,27 @@ async def run_pdf_fill_workflow(
     out_con = console or create_console()
     reader = _select_input_reader(input_fn)
 
-    ref_str = str(ref or "").strip().lstrip("@")
+    ref_str = str(ref or "").strip().lstrip("@").strip("\"'")
     if not ref_str and reader is not None:
         try:
-            ref_str = (reader("Path to sample PDF (.pdf): ") or "").strip().lstrip("@")
+            picked_ref, _ = prompt_for_validated_file_sync(
+                "Sample PDF path (.pdf file), e.g. ~/Downloads/sample.pdf  (or type 'browse' to pick from the Spark folder): ",
+                extensions=(".pdf",),
+                prompt_fn=reader,
+                print_fn=lambda msg: out_con.print(f"[{YELLOW}]{msg}[/]"),
+                max_tries=3,
+            )
+            ref_str = str(picked_ref)
         except (EOFError, KeyboardInterrupt):
             ref_str = ""
     if not ref_str:
         raise ValueError("Provide a sample PDF via --ref <sample.pdf>.")
 
-    safe_ref = resolve_office_input(ref_str, action="pdf_fill_ref")
+    validated_ref, val_err = validate_existing_file_input(ref_str, allow_extensions=(".pdf",))
+    if val_err is not None or validated_ref is None:
+        raise FileNotFoundError(val_err or f"That path does not exist: {ref_str}. Type the full path of the file.")
+
+    safe_ref = resolve_office_input(validated_ref, action="pdf_fill_ref")
     analysis = analyze_pdf(safe_ref)
 
     for note in analysis.notes:
@@ -768,9 +783,15 @@ async def run_pdf_fill_workflow(
     raw_source: str | Path = text if (text is not None and text.strip()) else (content or "")
     if not str(raw_source).strip() and reader is not None:
         try:
-            ans_c = (reader("Path to your content file (.txt/.md/.docx/.pdf) or paste text: ") or "").strip()
-            if ans_c:
-                raw_source = ans_c.lstrip("@")
+            picked_content, inline_txt = prompt_for_validated_file_sync(
+                "Content file path (.txt/.md/.docx/.pdf, e.g. ~/Documents/notes.txt, or type 'browse' to pick from the Spark folder), or paste text: ",
+                extensions=(".txt", ".md", ".docx", ".pdf"),
+                prompt_fn=reader,
+                print_fn=lambda msg: out_con.print(f"[{YELLOW}]{msg}[/]"),
+                max_tries=3,
+                allow_inline_text=True,
+            )
+            raw_source = str(picked_content) if picked_content is not None else inline_txt
         except (EOFError, KeyboardInterrupt):
             pass
     if not str(raw_source).strip():
