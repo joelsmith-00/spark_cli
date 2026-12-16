@@ -391,6 +391,19 @@ def build_welcome_panel(
         fr_line.append("Run /setup to configure folders & safety.", style=None if strip_colors else Style(color=palette.dim_gray))
         container.add_row(fr_line)
 
+    try:
+        ws_raw = str(getattr(cfg, "workspace", "") or "~/Videos/spark")
+        ws_root = Path(ws_raw).expanduser()
+        if not (ws_root.is_dir() and (ws_root / "inbox").is_dir()):
+            ws_hint = Text("  ")
+            ws_hint.append(
+                "Run /workspace init to create your Spark folder",
+                style=None if strip_colors else Style(color=palette.dim_gray),
+            )
+            container.add_row(ws_hint)
+    except Exception:
+        pass
+
     container.add_row(Text(""))
 
     # 5. Three concise tips in dim gray (no duplicates)

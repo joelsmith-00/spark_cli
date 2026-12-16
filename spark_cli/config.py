@@ -176,6 +176,26 @@ class SparkConfig(BaseModel):
         le=1.0,
         description="Warn if cloned PDF layout fidelity score drops below this threshold.",
     )
+    workspace: str = Field(
+        default="~/Videos/spark",
+        description="Default Spark workspace root folder path.",
+    )
+    workspace_watch: bool = Field(
+        default=False,
+        description="Optional background polling watch on Spark workspace (indexes new files only).",
+    )
+    classroom_dest: str = Field(
+        default="",
+        description="Optional destination override for Classroom downloads (defaults to <workspace>/notes when initialized).",
+    )
+    mail_dest: str = Field(
+        default="",
+        description="Optional destination override for downloaded mail attachments (defaults to <workspace>/mail when initialized).",
+    )
+    workspace_outputs_dir: str = Field(
+        default="",
+        description="Optional override for generated outputs (defaults to <workspace>/outputs when initialized).",
+    )
 
     REQUIRED_SUBDIRECTORIES: ClassVar[tuple[str, ...]] = (
         "runs",

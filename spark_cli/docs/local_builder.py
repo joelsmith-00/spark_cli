@@ -197,9 +197,11 @@ def convert_docx_to_pdf(
 
 
 def save_output_mirror(file_path: Path, *, category: str = "letters") -> Path:
-    """Copy a generated letter/document into ~/.spark/outputs/<category>/ for `spark outputs`."""
+    """Copy a generated letter/document into workspace outputs/<category>/ (or ~/.spark/outputs/<category>/)."""
     ensure_spark_home()
-    dest_dir = get_outputs_dir() / category
+    from spark_cli.workspace.manager import get_feature_outputs_dir
+
+    dest_dir = get_feature_outputs_dir(category)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / file_path.name
     shutil.copy2(file_path, dest)

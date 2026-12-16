@@ -96,8 +96,21 @@ def resolve_file_or_name(
     if _looks_like_path(cleaned):
         return resolve_office_input(cleaned, action="office_recipe_resolve")
 
-    # Strip conversational filler like "my " or "the "
+    # Check Spark workspace before falling back to Stage 8I index
     query = re.sub(r"^(?:the|my|a|an)\s+", "", cleaned, flags=re.I).strip() or cleaned
+    from spark_cli.workspace.resolver import find_workspace_candidates
+
+    exts = (ext_hint,) if ext_hint else ()
+    ws_hits = find_workspace_candidates(query, extensions=exts, limit=5)
+    if ws_hits:
+        resolved_ws = check_path(ws_hits[0], mode="read")
+        out.print(f"[{CYAN}]Resolved '{cleaned}' from Spark workspace ->[/] {resolved_ws}", highlight=False)
+        if confirm_resolved:
+            ans = _prompt_confirm_line(f"Use resolved file '{resolved_ws}'? [y/n]: ", input_fn=input_fn)
+            if not ans or ans.strip().lower() not in ("y", "yes"):
+                raise ValueError(f"Cancelled acting on resolved file '{resolved_ws}'.")
+        return resolved_ws
+
     with IndexStore() as store:
         hits = search(query, SearchFilters(ext=ext_hint, limit=5), store=store, rerank=False)
 

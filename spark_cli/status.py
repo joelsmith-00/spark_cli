@@ -133,6 +133,7 @@ class StatusReport(BaseModel):
     features: list[FeatureStatus] = Field(default_factory=list)
     counts: dict[str, int] = Field(default_factory=dict)
     summary_line: str = ""
+    workspace_summary: str = ""
 
 
 def get_status_json_path() -> Path:
@@ -696,11 +697,14 @@ def collect_offline_status(cfg: Optional[SparkConfig] = None) -> StatusReport:
     )
 
     counts = _compute_counts(features)
+    from spark_cli.workspace.manager import format_workspace_summary_line
+
     report = StatusReport(
         generated_at=now_iso,
         features=features,
         counts=counts,
         summary_line=format_summary_line(counts),
+        workspace_summary=format_workspace_summary_line(config),
     )
     return report
 
@@ -865,6 +869,11 @@ def render_status_report(report: StatusReport, console: Optional[Console] = None
 
     con.print(table)
     cfg_now = load_config()
+    ws_line = report.workspace_summary
+    if not ws_line:
+        from spark_cli.workspace.manager import format_workspace_summary_line
+
+        ws_line = format_workspace_summary_line(cfg_now)
     limits_line = (
         f"[bold]Background jobs:[/bold] max_workers={cfg_now.max_workers} (cap 3) · "
         f"model_slots={cfg_now.parallel_model_slots} · min_free_ram={cfg_now.min_free_ram_mb} MB · "
@@ -873,6 +882,7 @@ def render_status_report(report: StatusReport, console: Optional[Console] = None
     con.print(
         Panel(
             f"[bold]Summary:[/bold] {report.summary_line}\n"
+            f"[bold]{ws_line}[/bold]\n"
             f"{limits_line}\n"
             f"[{DIM_GRAY}]Tip: pass `--live \\[feature ...]` for read-only browser verification "
             f"(saves 1 screenshot per check to ~/.spark/debug/status/; Canva & Gmail-send excluded).[/{DIM_GRAY}]",

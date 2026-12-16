@@ -89,6 +89,7 @@ SLASH_COMMANDS: dict[str, str] = {
     "/paper": "Guided section-by-section paper writer from a reference PDF/DOCX (/paper [--ref <file>] [--resume <id>])",
     "/pdf-analyze": "Classify and inspect fields/regions in a PDF (/pdf-analyze <file.pdf>)",
     "/files": "Inspect and manage allowlisted files (ls | find | info | trash | restore | trash-list)",
+    "/workspace": "Manage Spark workspace folder (init | sort | undo | status)",
     "/index": "Manage local SQLite FTS5 file index (build | status | clear | exclude)",
     "/where": "Locate files in local index (/where <description>)",
     "/ask-files": "Ask a question about indexed local files (/ask-files <question>)",
@@ -118,6 +119,12 @@ SUBCOMMANDS: dict[str, dict[str, str]] = {
     "/anim": {
         "on": "Enable running bolt pulse and spinner animation",
         "off": "Show static bolt and indicators",
+    },
+    "/workspace": {
+        "init": "Create ~/Videos/spark subfolders, READMEs, allowlist root & index",
+        "sort": "Classify and move files from workspace/inbox/",
+        "undo": "Restore files from the last workspace sort",
+        "status": "Show folder file counts, sizes, newest files & index freshness",
     },
     "/models": {
         "pull": "Download a model from Ollama",
@@ -623,23 +630,36 @@ def resolve_at_file_mentions(
     offset = 0
     for m in matches:
         raw_tok = m.group(1).strip('"')
+        resolved_tok = raw_tok
         try:
-            _, val_err = validate_existing_file_input(raw_tok)
+            _, val_err = validate_existing_file_input(resolved_tok)
         except PermissionError as err:
             console.print(f"[bold red]✘ Attachment '@{raw_tok}' refused:[/bold red] {err}")
             return line, False
+        if val_err is not None and "/" not in resolved_tok and "\\" not in resolved_tok:
+            from spark_cli.workspace.resolver import resolve_spark_file
+
+            ws_match = resolve_spark_file(
+                resolved_tok,
+                console=console,
+                input_fn=input_fn,
+                prompt_if_ambiguous=input_fn is not None,
+            )
+            if ws_match.path is not None:
+                resolved_tok = str(ws_match.path)
+                val_err = None
         if val_err is not None:
             console.print(f"[bold red]✘ Attachment '@{raw_tok}' invalid:[/bold red] {val_err}")
             return line, False
 
         try:
-            resolved = check_path(raw_tok, mode="read")
+            resolved = check_path(resolved_tok, mode="read")
         except OutsideAllowedRootsError as err:
             if input_fn is not None and prompt_and_add_allowed_root(
                 err, console=console, input_fn=input_fn
             ):
                 try:
-                    resolved = check_path(raw_tok, mode="read")
+                    resolved = check_path(resolved_tok, mode="read")
                 except PermissionError as err2:
                     console.print(f"[bold red]✘ Attachment '@{raw_tok}' refused:[/bold red] {err2}")
                     return line, False
@@ -652,7 +672,7 @@ def resolve_at_file_mentions(
         except PermissionError as err:
             console.print(
                 f"[bold red]✘ Attachment '@{raw_tok}' refused:[/bold red] {err}\n"
-                f"Allowlist its parent folder first with: [cyan]spark access add {Path(raw_tok).expanduser().parent}[/cyan]"
+                f"Allowlist its parent folder first with: [cyan]spark access add {Path(resolved_tok).expanduser().parent}[/cyan]"
             )
             return line, False
 
@@ -917,7 +937,7 @@ class InteractiveSession:
             ),
             (
                 "Files & Local Index",
-                ("/files", "/index", "/where", "/ask-files", "/recent", "/duplicates", "/folder-summary"),
+                ("/files", "/workspace", "/index", "/where", "/ask-files", "/recent", "/duplicates", "/folder-summary"),
             ),
         )
 
@@ -1791,6 +1811,57 @@ class InteractiveSession:
                     )
                 return True
 
+            if cmd == "/workspace":
+                from spark_cli.workspace.manager import (
+                    apply_workspace_sort,
+                    get_workspace_status,
+                    init_workspace,
+                    render_workspace_status,
+                    undo_last_sort,
+                )
+
+                sub = tokens[1].lower() if len(tokens) > 1 else "status"
+                rest = tokens[2:] if len(tokens) > 2 else []
+                confirm_reader = self._get_confirm_input_fn()
+                if sub == "init":
+                    w_path: Optional[str] = None
+                    w_yes = "--yes" in rest or "-y" in rest
+                    i = 0
+                    while i < len(rest):
+                        if rest[i] in ("--path", "-p") and i + 1 < len(rest):
+                            w_path = rest[i + 1]
+                            i += 2
+                        elif rest[i] not in ("--yes", "-y") and w_path is None:
+                            w_path = rest[i]
+                            i += 1
+                        else:
+                            i += 1
+                    init_workspace(
+                        path=w_path,
+                        yes=w_yes,
+                        console=self.console,
+                        input_fn=confirm_reader,
+                    )
+                    _GLOBAL_FILE_CACHE.schedule_refresh()
+                elif sub == "sort":
+                    w_yes = "--yes" in rest or "-y" in rest
+                    apply_workspace_sort(
+                        yes=w_yes,
+                        console=self.console,
+                        input_fn=confirm_reader,
+                    )
+                    _GLOBAL_FILE_CACHE.schedule_refresh()
+                elif sub == "undo":
+                    undo_last_sort(console=self.console)
+                    _GLOBAL_FILE_CACHE.schedule_refresh()
+                elif sub == "status":
+                    render_workspace_status(get_workspace_status(), console=self.console)
+                else:
+                    self.console.print(
+                        "[yellow]Usage:[/yellow] /workspace init [--path P] [--yes] | sort [--yes] | undo | status"
+                    )
+                return True
+
             if cmd == "/index":
                 from spark_cli.main import (
                     index_build_cmd,
@@ -2415,6 +2486,27 @@ class InteractiveSession:
             refresh_slash_cache_async()
             _GLOBAL_FILE_CACHE.schedule_refresh()
             self.start_model_warmup()
+            try:
+                from spark_cli.workspace.manager import (
+                    apply_workspace_sort,
+                    get_workspace_status,
+                    is_workspace_initialized,
+                )
+
+                if is_workspace_initialized(self._explicit_config):
+                    ws_st = get_workspace_status(cfg=self._explicit_config)
+                    if ws_st.inbox_count > 0 and sys.stdin.isatty():
+                        self.console.print(
+                            f"[yellow]Inbox has {ws_st.inbox_count} unsorted file(s) in {ws_st.root / 'inbox'}.[/yellow]"
+                        )
+                        apply_workspace_sort(
+                            workspace_root=ws_st.root,
+                            yes=False,
+                            console=self.console,
+                            input_fn=self._get_confirm_input_fn(),
+                        )
+            except Exception:
+                pass
             if sys.stdin.isatty():
                 pt_session = self.create_prompt_session()
                 prompt_fn = pt_session.prompt

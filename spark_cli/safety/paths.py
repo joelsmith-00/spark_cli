@@ -481,9 +481,10 @@ def looks_like_file_path_attempt(raw: str) -> bool:
 def discover_browsable_files(
     *,
     extensions: Optional[Sequence[str]] = None,
+    preferred_subfolders: Sequence[str] = (),
     limit: int = 20,
 ) -> list[Path]:
-    """List matching files from Spark workspace (if present) or allowlisted folders."""
+    """List matching files from preferred workspace subfolders, workspace root, or allowed roots."""
     ext_set = {e.lower() for e in extensions} if extensions else None
     candidates: list[Path] = []
     seen: set[str] = set()
@@ -492,14 +493,22 @@ def discover_browsable_files(
     try:
         cfg = load_config()
         ws = getattr(cfg, "workspace", None)
-        if ws:
-            ws_path = Path(str(ws)).expanduser()
-            if ws_path.is_dir():
+        ws_path = Path(str(ws)).expanduser() if ws else (Path.home() / "Videos" / "spark")
+        if ws_path.is_dir():
+            for sub in preferred_subfolders:
+                sub_dir = ws_path / sub
+                if sub_dir.is_dir() and sub_dir not in search_roots:
+                    search_roots.append(sub_dir)
+            if ws_path not in search_roots:
                 search_roots.append(ws_path)
     except Exception:
         pass
     default_ws = Path.home() / "Videos" / "spark"
     if default_ws.is_dir() and default_ws not in search_roots:
+        for sub in preferred_subfolders:
+            sub_dir = default_ws / sub
+            if sub_dir.is_dir() and sub_dir not in search_roots:
+                search_roots.append(sub_dir)
         search_roots.append(default_ws)
 
     for root_str in list_allowed_roots():
@@ -514,7 +523,7 @@ def discover_browsable_files(
                     return candidates
                 if not item.is_file():
                     continue
-                if any(part.startswith(".") for part in item.relative_to(root).parts):
+                if item.name == "README.txt" or any(part.startswith(".") for part in item.relative_to(root).parts):
                     continue
                 if ext_set and item.suffix.lower() not in ext_set:
                     continue
@@ -527,13 +536,43 @@ def discover_browsable_files(
     return candidates
 
 
+def _resolve_workspace_or_index_fallback(
+    raw: str,
+    *,
+    extensions: Optional[Sequence[str]],
+    preferred_subfolders: Sequence[str],
+    prompt_fn: Optional[Callable[[str], str]] = None,
+) -> Optional[Path]:
+    """Try resolving a bare filename/query through Spark workspace -> Stage 8I index."""
+    cleaned = raw.strip().lstrip("@").strip("\"'").strip()
+    if not cleaned or looks_like_extension_only(cleaned) or "/" in cleaned or "\\" in cleaned:
+        return None
+    try:
+        from spark_cli.workspace.resolver import resolve_spark_file
+
+        res = resolve_spark_file(
+            cleaned,
+            preferred_subfolders=preferred_subfolders,
+            extensions=extensions or (),
+            input_fn=prompt_fn,
+            prompt_if_ambiguous=prompt_fn is not None,
+        )
+        return res.path
+    except Exception:
+        return None
+
+
 def _handle_browse_sync(
     *,
     extensions: Optional[Sequence[str]],
+    preferred_subfolders: Sequence[str],
     prompt_fn: Callable[[str], str],
     print_fn: Callable[[str], None],
 ) -> Optional[Path]:
-    files = discover_browsable_files(extensions=extensions)
+    files = discover_browsable_files(
+        extensions=extensions,
+        preferred_subfolders=preferred_subfolders,
+    )
     if not files:
         print_fn("No matching files found in the Spark folder or allowed folders. Type the full path of the file.")
         return None
@@ -550,10 +589,14 @@ def _handle_browse_sync(
 async def _handle_browse_async(
     *,
     extensions: Optional[Sequence[str]],
+    preferred_subfolders: Sequence[str],
     async_prompt_fn: Callable[[str], Awaitable[str]],
     print_fn: Callable[[str], None],
 ) -> Optional[Path]:
-    files = discover_browsable_files(extensions=extensions)
+    files = discover_browsable_files(
+        extensions=extensions,
+        preferred_subfolders=preferred_subfolders,
+    )
     if not files:
         print_fn("No matching files found in the Spark folder or allowed folders. Type the full path of the file.")
         return None
@@ -571,6 +614,7 @@ def prompt_for_validated_file_sync(
     prompt_text: str,
     *,
     extensions: Optional[Sequence[str]] = None,
+    preferred_subfolders: Sequence[str] = (),
     prompt_fn: Callable[[str], str],
     print_fn: Callable[[str], None] = print,
     max_tries: int = 3,
@@ -583,15 +627,31 @@ def prompt_for_validated_file_sync(
         raw = prompt_fn(prompt_text) or ""
         stripped = raw.strip()
         if stripped.lower() == "browse":
-            picked = _handle_browse_sync(extensions=extensions, prompt_fn=prompt_fn, print_fn=print_fn)
+            picked = _handle_browse_sync(
+                extensions=extensions,
+                preferred_subfolders=preferred_subfolders,
+                prompt_fn=prompt_fn,
+                print_fn=print_fn,
+            )
             if picked is not None:
                 return picked, ""
             continue
-        if allow_inline_text and stripped and not looks_like_file_path_attempt(stripped):
-            return None, stripped
         candidate, err = validate_existing_file_input(stripped, allow_extensions=extensions)
         if candidate is not None:
             return candidate, ""
+        resolved_ws = _resolve_workspace_or_index_fallback(
+            stripped,
+            extensions=extensions,
+            preferred_subfolders=preferred_subfolders,
+            prompt_fn=prompt_fn,
+        )
+        if resolved_ws is not None:
+            cand2, err2 = validate_existing_file_input(str(resolved_ws), allow_extensions=extensions)
+            if cand2 is not None:
+                return cand2, ""
+            err = err2 or err
+        if allow_inline_text and stripped and not looks_like_file_path_attempt(stripped):
+            return None, stripped
         last_err = err or last_err
         print_fn(last_err)
         tries += 1
@@ -602,6 +662,7 @@ async def prompt_for_validated_file_async(
     prompt_text: str,
     *,
     extensions: Optional[Sequence[str]] = None,
+    preferred_subfolders: Sequence[str] = (),
     async_prompt_fn: Callable[[str], Awaitable[str]],
     print_fn: Callable[[str], None] = print,
     max_tries: int = 3,
@@ -616,17 +677,28 @@ async def prompt_for_validated_file_async(
         if stripped.lower() == "browse":
             picked = await _handle_browse_async(
                 extensions=extensions,
+                preferred_subfolders=preferred_subfolders,
                 async_prompt_fn=async_prompt_fn,
                 print_fn=print_fn,
             )
             if picked is not None:
                 return picked, ""
             continue
-        if allow_inline_text and stripped and not looks_like_file_path_attempt(stripped):
-            return None, stripped
         candidate, err = validate_existing_file_input(stripped, allow_extensions=extensions)
         if candidate is not None:
             return candidate, ""
+        resolved_ws = _resolve_workspace_or_index_fallback(
+            stripped,
+            extensions=extensions,
+            preferred_subfolders=preferred_subfolders,
+        )
+        if resolved_ws is not None:
+            cand2, err2 = validate_existing_file_input(str(resolved_ws), allow_extensions=extensions)
+            if cand2 is not None:
+                return cand2, ""
+            err = err2 or err
+        if allow_inline_text and stripped and not looks_like_file_path_attempt(stripped):
+            return None, stripped
         last_err = err or last_err
         print_fn(last_err)
         tries += 1

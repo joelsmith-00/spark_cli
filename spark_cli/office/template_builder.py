@@ -865,6 +865,29 @@ class DocFromReferenceRecipe(Recipe):
         out_console = inputs.get("_console") or create_console()
         input_fn = inputs.get("_input_fn")
 
+        from spark_cli.workspace.resolver import resolve_spark_file
+
+        tpl_res = resolve_spark_file(
+            str(inputs["template"]),
+            preferred_subfolders=("papers", "pdf", "docs"),
+            extensions=(".docx", ".dotx", ".pdf"),
+            console=out_console,
+            input_fn=input_fn,
+        )
+        resolved_template = str(tpl_res.path) if tpl_res.path is not None else str(inputs["template"])
+        inputs["template"] = resolved_template
+
+        if Path(str(inputs["content"])).expanduser().suffix.lower() in (".txt", ".md", ".docx"):
+            c_res = resolve_spark_file(
+                str(inputs["content"]),
+                preferred_subfolders=("content", "docs"),
+                extensions=(".txt", ".md", ".docx"),
+                console=out_console,
+                input_fn=input_fn,
+            )
+            if c_res.path is not None:
+                inputs["content"] = str(c_res.path)
+
         if Path(str(inputs["template"])).expanduser().suffix.lower() == ".pdf":
             from spark_cli.pdfx.layout import (
                 HONEST_PDF_DOC_NOTICE,

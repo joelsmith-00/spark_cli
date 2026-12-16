@@ -619,6 +619,7 @@ async def collect_paper_content(
             picked_ref, _ = await prompt_for_validated_file_async(
                 "Reference paper path (PDF or Word file), e.g. ~/Downloads/paper.pdf  (or type 'browse' to pick from the Spark folder): ",
                 extensions=(".pdf", ".docx", ".dotx"),
+                preferred_subfolders=("papers", "pdf"),
                 async_prompt_fn=_ask_async,
                 print_fn=lambda msg: out.print(f"[{YELLOW}]{msg}[/]"),
                 max_tries=3,
@@ -626,6 +627,17 @@ async def collect_paper_content(
             clean_ref = str(picked_ref)
         else:
             clean_ref = str(ref_path).strip().lstrip("@").strip("\"'")
+            from spark_cli.workspace.resolver import resolve_spark_file
+
+            ws_ref = resolve_spark_file(
+                clean_ref,
+                preferred_subfolders=("papers", "pdf"),
+                extensions=(".pdf", ".docx", ".dotx"),
+                console=out,
+                input_fn=input_fn,
+            )
+            if ws_ref.path is not None:
+                clean_ref = str(ws_ref.path)
             validated_ref, val_err = validate_existing_file_input(
                 clean_ref, allow_extensions=(".pdf", ".docx", ".dotx")
             )

@@ -188,11 +188,12 @@ def resolve_classroom_dest(
 ) -> Path:
     """Ensure Classroom download root is allowlisted (asking once before adding ~/Documents/Classroom)."""
     out = console or create_console()
-    target = (
-        Path(dest).expanduser().resolve()
-        if dest
-        else (Path.home() / "Documents" / "Classroom").expanduser().resolve()
-    )
+    if dest:
+        target = Path(dest).expanduser().resolve()
+    else:
+        from spark_cli.workspace.manager import get_classroom_default_dest
+
+        target = get_classroom_default_dest()
     try:
         safe = check_path(target, mode="write")
     except PermissionError as err:

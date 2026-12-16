@@ -121,6 +121,15 @@ def classify_local_route(task: str) -> Optional[dict[str, Any]]:
     if not raw:
         return None
 
+    # -1b. Workspace-aware natural phrases ("the paper in my spark folder", "use my pdf", "upload the videos in my spark folder")
+    if (
+        re.search(r"\b(?:upload|publish)\b", low)
+        and "video" in low
+        and ("spark folder" in low or "spark workspace" in low or "my workspace" in low or "in my spark" in low)
+    ):
+        if "http://" not in low and "https://" not in low:
+            return {"route": "youtube_workspace_upload", "task": raw}
+
     # Do not intercept browser upload or web URLs (allow local paths whose folder names include 'YouTube')
     if "http://" in low or "https://" in low or "google form" in low or ("upload" in low and "youtube" in low):
         return None
@@ -168,6 +177,16 @@ def classify_local_route(task: str) -> Optional[dict[str, Any]]:
             if m_ref
             else (ref_doc_paths[0] if ref_doc_paths else path_tok)
         )
+        has_ws_paper_phrase = (
+            re.search(r"\b(?:the|my|a)\s+paper\b", fuzzy_low) is not None
+            and ("spark folder" in fuzzy_low or "workspace" in fuzzy_low or "in my spark" in fuzzy_low)
+        )
+        if not ref_target and has_ws_paper_phrase:
+            from spark_cli.workspace.resolver import find_workspace_candidates
+
+            cands = find_workspace_candidates("", preferred_subfolders=("papers",), extensions=(".pdf", ".docx", ".dotx"))
+            if len(cands) == 1:
+                ref_target = str(cands[0])
         return {
             "route": "paper_guided",
             "ref": ref_target,
@@ -179,6 +198,10 @@ def classify_local_route(task: str) -> Optional[dict[str, Any]]:
     if pdf_paths and re.search(r"\b(?:analyze|analyse|inspect|classify)\b", fuzzy_low) and not re.search(r"\b(?:fill|put|format)\b", fuzzy_low):
         return {"route": "pdf_analyze", "path": pdf_paths[0]}
 
+    has_ws_pdf_phrase = (
+        ("use my pdf" in fuzzy_low or "fill my pdf" in fuzzy_low or "pdf in my spark" in fuzzy_low or "pdf in my workspace" in fuzzy_low)
+        and re.search(r"\b(?:use|fill|put|content|format)\b", fuzzy_low) is not None
+    )
     has_fill_pdf_cue = (
         bool(pdf_paths)
         and (
@@ -189,12 +212,18 @@ def classify_local_route(task: str) -> Optional[dict[str, Any]]:
     ) or (
         re.search(r"\b(?:type\s+my\s+(?:research\s+)?paper|fill\s+this\s+paper\s+template)\b", fuzzy_low) is not None
         and ("format" in fuzzy_low or "template" in fuzzy_low or "content" in fuzzy_low)
-    )
+    ) or has_ws_pdf_phrase
     if has_fill_pdf_cue:
         m_out = re.search(r"--out\s+(['\"]?)([^\s'\"]+)\1", raw)
         m_mode = re.search(r"--mode\s+([a-zA-Z_-]+)", raw)
         m_ref = re.search(r"(?:format\s+of|sample\s+pdf(?:\s+at)?|ref|template|using)\s+(@?[^\s'\"]+\.pdf)\b", raw, re.I)
         ref_pdf = _strip_at(m_ref.group(1).rstrip(".,;)?!")) if m_ref else (pdf_paths[0] if pdf_paths else None)
+        if not ref_pdf and has_ws_pdf_phrase:
+            from spark_cli.workspace.resolver import find_workspace_candidates
+
+            cands = find_workspace_candidates("", preferred_subfolders=("pdf", "papers"), extensions=(".pdf",))
+            if len(cands) == 1:
+                ref_pdf = str(cands[0])
         content_file = non_pdf_docs[0] if non_pdf_docs else None
         inline_text: Optional[str] = None
         if content_file is None:
@@ -781,6 +810,25 @@ async def execute_local_route(
             blank_images=route_spec.get("blank_images"),
             to_google_docs=bool(route_spec.get("to_google_docs")),
             provider=active_provider,
+            console=out,
+            input_fn=input_fn,
+        )
+        return True
+
+    if rtype == "youtube_workspace_upload":
+        from spark_cli.recipes.runner import run_recipe
+        from spark_cli.workspace.manager import get_workspace_root, is_workspace_initialized
+
+        if not is_workspace_initialized():
+            out.print(
+                f"[{YELLOW}]Spark workspace is not initialized yet.[/] Run [cyan]spark workspace init[/] first."
+            )
+            return True
+        videos_dir = get_workspace_root() / "videos"
+        out.print(f"[{CYAN}]Resolved YouTube upload folder ->[/] {videos_dir}")
+        await run_recipe(
+            "youtube-upload",
+            raw_inputs={"folder": str(videos_dir)},
             console=out,
             input_fn=input_fn,
         )

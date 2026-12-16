@@ -705,11 +705,12 @@ def resolve_mail_attachments_dest(
 ) -> Path:
     """Ensure ~/Documents/MailAttachments (or custom dest) is allowlisted after asking once."""
     out = console or create_console()
-    target = (
-        Path(dest).expanduser().resolve()
-        if dest
-        else (Path.home() / "Documents" / "MailAttachments").expanduser().resolve()
-    )
+    if dest:
+        target = Path(dest).expanduser().resolve()
+    else:
+        from spark_cli.workspace.manager import get_mail_default_dest
+
+        target = get_mail_default_dest()
     try:
         safe = check_path(target, mode="write")
     except PermissionError as err:

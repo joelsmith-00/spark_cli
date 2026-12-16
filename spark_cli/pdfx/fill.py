@@ -693,7 +693,9 @@ def render_pdf_previews(
     """Render each page of ``pdf_path`` to PNG under ~/.spark/outputs/pdf-fill/<run>/."""
     ensure_spark_home()
     tag = run_id or f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-    out_dir = get_spark_home() / "outputs" / "pdf-fill" / tag
+    from spark_cli.workspace.manager import get_feature_outputs_dir
+
+    out_dir = get_feature_outputs_dir("pdf-fill") / tag
     out_dir.mkdir(parents=True, exist_ok=True)
     images: list[Path] = []
 
@@ -750,6 +752,7 @@ async def run_pdf_fill_workflow(
             picked_ref, _ = prompt_for_validated_file_sync(
                 "Sample PDF path (.pdf file), e.g. ~/Downloads/sample.pdf  (or type 'browse' to pick from the Spark folder): ",
                 extensions=(".pdf",),
+                preferred_subfolders=("papers", "pdf"),
                 prompt_fn=reader,
                 print_fn=lambda msg: out_con.print(f"[{YELLOW}]{msg}[/]"),
                 max_tries=3,
@@ -757,6 +760,18 @@ async def run_pdf_fill_workflow(
             ref_str = str(picked_ref)
         except (EOFError, KeyboardInterrupt):
             ref_str = ""
+    elif ref_str:
+        from spark_cli.workspace.resolver import resolve_spark_file
+
+        ws_ref = resolve_spark_file(
+            ref_str,
+            preferred_subfolders=("papers", "pdf"),
+            extensions=(".pdf",),
+            console=out_con,
+            input_fn=input_fn,
+        )
+        if ws_ref.path is not None:
+            ref_str = str(ws_ref.path)
     if not ref_str:
         raise ValueError("Provide a sample PDF via --ref <sample.pdf>.")
 
@@ -786,6 +801,7 @@ async def run_pdf_fill_workflow(
             picked_content, inline_txt = prompt_for_validated_file_sync(
                 "Content file path (.txt/.md/.docx/.pdf, e.g. ~/Documents/notes.txt, or type 'browse' to pick from the Spark folder), or paste text: ",
                 extensions=(".txt", ".md", ".docx", ".pdf"),
+                preferred_subfolders=("content", "docs"),
                 prompt_fn=reader,
                 print_fn=lambda msg: out_con.print(f"[{YELLOW}]{msg}[/]"),
                 max_tries=3,
@@ -794,6 +810,18 @@ async def run_pdf_fill_workflow(
             raw_source = str(picked_content) if picked_content is not None else inline_txt
         except (EOFError, KeyboardInterrupt):
             pass
+    elif content and str(content).strip() and not Path(str(content).strip().lstrip("@")).expanduser().exists():
+        from spark_cli.workspace.resolver import resolve_spark_file
+
+        ws_c = resolve_spark_file(
+            str(content),
+            preferred_subfolders=("content", "docs"),
+            extensions=(".txt", ".md", ".docx", ".pdf"),
+            console=out_con,
+            input_fn=input_fn,
+        )
+        if ws_c.path is not None:
+            raw_source = str(ws_c.path)
     if not str(raw_source).strip():
         raise ValueError("Provide user content via --content <file> or --text \"...\".")
 

@@ -886,7 +886,7 @@ class YouTubeUploadRecipe(Recipe):
         "studio.youtube.com",
     ]
     inputs = [
-        RecipeInput(name="folder", type="path", description="Allowlisted folder containing videos to upload", required=True),
+        RecipeInput(name="folder", type="path", description="Allowlisted folder containing videos to upload (defaults to workspace/videos if initialized)", default="", required=False),
         RecipeInput(name="ext", type="str", description="Comma-separated video extensions", default="mp4,mov,mkv,webm", required=False),
         RecipeInput(name="visibility", type="str", description="Video visibility (private default; unlisted/public explicit only)", default="private", required=False),
         RecipeInput(name="made_for_kids", type="str", description="REQUIRED: 'yes' or 'no' (no default; agent never guesses)", default=None, required=False),
@@ -923,7 +923,14 @@ class YouTubeUploadRecipe(Recipe):
 
     async def generate(self, inputs: dict[str, Any], provider: BaseProvider) -> dict[str, Any]:
         """Scan allowlisted folder deterministically (never invents claims or made_for_kids)."""
-        folder_raw = str(inputs["folder"])
+        folder_raw = str(inputs.get("folder") or "").strip()
+        if not folder_raw or folder_raw.lower() in ("spark", "videos", "spark folder", "my spark folder"):
+            from spark_cli.workspace.manager import get_workspace_root, is_workspace_initialized
+
+            if is_workspace_initialized():
+                folder_raw = str(get_workspace_root() / "videos")
+            elif not folder_raw:
+                raise ValueError("Provide a video folder or initialize the Spark workspace first (`spark workspace init`).")
         resolved_folder = check_path(folder_raw, mode="read")
         if not resolved_folder.exists() or not resolved_folder.is_dir():
             raise FileNotFoundError(f"Video folder not found: '{resolved_folder}'")

@@ -274,7 +274,9 @@ class PageSummarizerRecipe(Recipe):
 
             domain = (extract_host(resolved_url) or "page").replace(":", "_")
             date_str = datetime.now().strftime("%Y-%m-%d")
-            out_dir = get_outputs_dir() / "summaries"
+            from spark_cli.workspace.manager import get_feature_outputs_dir
+
+            out_dir = get_feature_outputs_dir("summaries")
             out_dir.mkdir(parents=True, exist_ok=True)
             out_file = out_dir / f"{domain}-{date_str}.md"
 

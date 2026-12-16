@@ -463,6 +463,14 @@ plugins_app = typer.Typer(
 )
 app.add_typer(plugins_app, name="plugins")
 
+workspace_app = typer.Typer(
+    name="workspace",
+    help="Manage the local Spark workspace folder (init, sort, undo, watch, status).",
+    invoke_without_command=False,
+    add_completion=False,
+)
+app.add_typer(workspace_app, name="workspace")
+
 profile_app = typer.Typer(
     name="profile",
     help="Manage local sender details for letters/documents (~/.spark/user_profile.yaml).",
@@ -1283,6 +1291,19 @@ def doctor_cmd() -> None:
             "[bold yellow]• Optional[/bold yellow]",
             f"tesseract={'yes' if tess_bin else 'no'}, pytesseract={'yes' if has_pytess else 'no'}",
             "Install tesseract-ocr & pytesseract for scanned PDFs",
+        )
+
+    from spark_cli.workspace.manager import format_workspace_summary_line, is_workspace_initialized
+
+    ws_line = format_workspace_summary_line(cfg)
+    if is_workspace_initialized(cfg):
+        table.add_row("Spark Folder", "[bold green]✔ Ready[/bold green]", ws_line, "—")
+    else:
+        table.add_row(
+            "Spark Folder",
+            "[bold yellow]○ Not Set Up[/bold yellow]",
+            ws_line,
+            "Run 'spark workspace init' (or /workspace init)",
         )
 
     console.print(table)
@@ -8065,6 +8086,98 @@ def accept_cmd(
         raise typer.Exit(code=1)
     if not ok:
         raise typer.Exit(code=1)
+
+
+@workspace_app.command(name="init")
+def workspace_init_cmd(
+    path: Optional[str] = typer.Option(
+        None,
+        "--path",
+        "-p",
+        help="Optional workspace folder root (defaults to ~/Videos/spark).",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Confirm initialization and allowlist root without prompting.",
+    ),
+) -> None:
+    """Create the Spark workspace subfolders with README.txt guides, allowlist root, and index it."""
+    from spark_cli.workspace.manager import init_workspace
+
+    print_banner()
+    try:
+        res = init_workspace(path=path, yes=yes, console=console)
+    except PermissionError as err:
+        console.print(f"[yellow]{err}[/yellow]")
+        raise typer.Exit(code=1)
+    console.print(
+        f"[dim]Created folders: {len(res.created_dirs)}, README guides: {len(res.created_readmes)}, "
+        f"Indexed: {res.indexed_files}[/dim]"
+    )
+
+
+@workspace_app.command(name="sort")
+def workspace_sort_cmd(
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm moving inbox files without prompting."),
+) -> None:
+    """Classify and move files from workspace/inbox/ into matching workspace folders."""
+    from spark_cli.workspace.manager import apply_workspace_sort
+
+    print_banner()
+    try:
+        apply_workspace_sort(yes=yes, console=console)
+    except PermissionError as err:
+        console.print(f"[bold red]✘ Workspace sort error:[/bold red] {err}")
+        raise typer.Exit(code=1)
+
+
+@workspace_app.command(name="undo")
+def workspace_undo_cmd() -> None:
+    """Restore the most recent batch of files moved by `spark workspace sort`."""
+    from spark_cli.workspace.manager import undo_last_sort
+
+    print_banner()
+    undo_last_sort(console=console)
+
+
+@workspace_app.command(name="watch")
+def workspace_watch_cmd(
+    interval: float = typer.Option(10.0, "--interval", "-i", min=1.0, help="Polling interval in seconds."),
+) -> None:
+    """Watch the Spark workspace folder and run incremental local indexing on new/changed files."""
+    import time
+    from spark_cli.workspace.manager import WorkspaceWatcher, is_workspace_initialized
+
+    print_banner()
+    if not is_workspace_initialized():
+        console.print("[yellow]Spark workspace is not initialized. Run `spark workspace init` first.[/yellow]")
+        raise typer.Exit(code=1)
+
+    watcher = WorkspaceWatcher(
+        poll_interval_s=interval,
+        on_notice=lambda msg: console.print(f"[green]⚡ {msg}[/green]"),
+    )
+    console.print(
+        f"[cyan]Watching Spark workspace ({watcher.root}) every {interval:.0f}s (index only). Press Ctrl+C to stop.[/cyan]"
+    )
+    watcher.start()
+    try:
+        while True:
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        watcher.stop()
+        console.print("\n[yellow]Workspace watcher stopped.[/yellow]")
+
+
+@workspace_app.command(name="status")
+def workspace_status_cmd() -> None:
+    """Show counts, sizes, newest files, inbox count, and index freshness for the Spark workspace."""
+    from spark_cli.workspace.manager import get_workspace_status, render_workspace_status
+
+    print_banner()
+    render_workspace_status(get_workspace_status(), console=console)
 
 
 if __name__ == "__main__":
