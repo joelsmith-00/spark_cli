@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="Spark CLI: a local-first, safety-first browser, document, file index, and assistant CLI running on Python 3.11+ with Ollama." />
+  <title>Spark CLI — Local-First, Safety-First Browser Agent</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="./config.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container nav-row">
+      <a class="brand-link" href="#hero" aria-label="Spark CLI Home">
+        <span class="brand-badge">SPARK</span>
+        <span class="muted">CLI</span>
+      </a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="#features">Features</a>
+        <a href="#how-it-works">How it works</a>
+        <a href="#safety">Safety</a>
+        <a href="#install">Install</a>
+        <a href="#ai-install">AI Install</a>
+        <a href="#faq">FAQ</a>
+        <button id="theme-toggle" class="btn btn-small" type="button" aria-pressed="false" aria-label="Toggle light or dark color theme">Theme: Dark</button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section id="hero" class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="wordmark-wrap" aria-label="SPARK logo wordmark">
+<pre class="spark-wordmark" role="img" aria-label="SPARK block logo">███████╗██████╗  █████╗ ██████╗ ██╗  ██╗
+██╔════╝██╔══██╗██╔══██╗██╔══██╗██║ ██╔╝
+███████╗██████╔╝███████║██████╔╝█████╔╝
+╚════██║██╔═══╝ ██╔══██║██╔══██╗██╔═██╗
+███████║██║     ██║  ██║██║  ██║██║  ██╗
+╚══════╝╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝</pre>
+          </div>
+          <h1>A local-first, safety-first browser agent for your terminal.</h1>
+          <p class="muted">
+            Automate forms, draft letters and formatted papers, organize local files, index study notes,
+            and manage mail workflows using your local Ollama model and strict human-in-the-loop approvals.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#install">Install</a>
+            <a class="btn" data-repo-href="" href="https://github.com/OWNER/spark_cli" rel="noopener noreferrer">View on GitHub</a>
+            <button class="btn" type="button" data-copy-target="ai-prompt-text">Copy AI install prompt</button>
+          </div>
+        </div>
+
+        <div class="terminal-card" aria-label="Animated CLI demonstration">
+          <div class="terminal-bar">
+            <span class="terminal-dots">
+              <span class="dot dot-r" aria-hidden="true"></span>
+              <span class="dot dot-y" aria-hidden="true"></span>
+              <span class="dot dot-g" aria-hidden="true"></span>
+              <span>spark-demo</span>
+            </span>
+            <div class="terminal-controls">
+              <button id="demo-pause-btn" class="btn btn-small" type="button" aria-pressed="false">Pause</button>
+              <button id="demo-next-btn" class="btn btn-small" type="button">Next example</button>
+            </div>
+          </div>
+          <pre id="demo-terminal-output" class="terminal-body" aria-live="polite">$ spark form build &quot;Workshop Feedback Quiz&quot; --questions 3 --yes
+⚡ Routing -&gt; google-form (local Ollama planning)</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Capabilities</p>
+          <h2>What Spark does</h2>
+          <p class="muted">Deterministic recipes for high-precision flows paired with a bounded browser loop, local Office tools, and private indexing.</p>
+        </div>
+        <div class="card-grid">
+          <article class="card reveal-card">
+            <h3>Forms &amp; Quizzes</h3>
+            <p>Generate Google Forms quizzes with strict JSON validation, CSV attendance sheets, or PDF-based quizzes.</p>
+            <code class="example-line">spark form build &quot;Networking Basics Quiz&quot; --questions 5 --yes</code>
+          </article>
+          <article class="card reveal-card">
+            <h3>Letters &amp; Papers in Docs</h3>
+            <p>Draft formal letters or format two-column papers from reference templates into Google Docs or local A4 DOCX/PDF.</p>
+            <code class="example-line">spark letter &quot;leave letter to my MD for 12 December&quot; --local</code>
+          </article>
+          <article class="card reveal-card">
+            <h3>Classroom Notes</h3>
+            <p>Read-only course listing, filtered material downloads into allowlisted folders, and local Q&amp;A over your class notes.</p>
+            <code class="example-line">spark classroom list &amp;&amp; spark notes ask &quot;summarize lecture 3&quot;</code>
+          </article>
+          <article class="card reveal-card">
+            <h3>Gmail Read &amp; Explain</h3>
+            <p>Read-only inbox search, local summarization, action extraction, safe attachments, and typed-confirm file sends.</p>
+            <code class="example-line">spark mail search &quot;newer_than:7d&quot; --limit 3</code>
+          </article>
+          <article class="card reveal-card">
+            <h3>YouTube Upload</h3>
+            <p>Resumable upload queue defaulting to private visibility, requiring explicit made-for-kids status and typed confirmation.</p>
+            <code class="example-line">spark recipe run youtube-upload --dry-run</code>
+          </article>
+          <article class="card reveal-card">
+            <h3>Files &amp; Local Index</h3>
+            <p>Organize files inside your Spark folder (<code>~/Videos/spark</code>) and search with local SQLite FTS5 indexing.</p>
+            <code class="example-line">spark workspace sort &amp;&amp; spark where &quot;architecture notes&quot; --ext pdf</code>
+          </article>
+          <article class="card reveal-card">
+            <h3>Office &amp; PDF Tools</h3>
+            <p>Non-destructive Word, Excel, PowerPoint edits, AcroForm/flat-form PDF filling, and slide template filling.</p>
+            <code class="example-line">spark fill-pdf --ref sample_form.pdf --content applicant_notes.txt</code>
+          </article>
+          <article class="card reveal-card">
+            <h3>Interactive Chat</h3>
+            <p>Persistent multi-turn browser assistant plus slash commands and <code>@file</code> mentions inside the terminal.</p>
+            <code class="example-line">spark chat https://example.com</code>
+          </article>
+          <article class="card reveal-card">
+            <h3>Background Jobs</h3>
+            <p>Run bounded multi-tab local/web tasks in the background with RAM caps and instant pause/resume/cancel controls.</p>
+            <code class="example-line">spark bg &quot;summarize https://example.com&quot; &amp;&amp; spark jobs</code>
+          </article>
+          <article class="card reveal-card">
+            <h3>Scheduler</h3>
+            <p>Cron-based recurring safe tasks under strict unattended limits (never runs dangerous or send actions unattended).</p>
+            <code class="example-line">spark schedule list</code>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="how-it-works" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Architecture</p>
+          <h2>How it works</h2>
+          <p class="muted">Every task passes through routing, structured recipes or the agent loop, and the Stage 6 safety classifier before touching Playwright or files.</p>
+        </div>
+        <div class="svg-flow-wrap">
+          <svg class="pipeline-svg" viewBox="0 0 980 120" role="img" aria-label="Architecture pipeline: Prompt to Router to Recipes or Agent loop to Safety layer to Browser, Files, and Mail plus Local model">
+            <defs>
+              <marker id="arrowHead" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+                <polygon points="0 0, 8 3, 0 6" fill="currentColor"></polygon>
+              </marker>
+            </defs>
+            <g class="pipe-node is-active" transform="translate(10,30)">
+              <rect width="128" height="58" rx="10"></rect>
+              <text x="64" y="34" text-anchor="middle">Your prompt</text>
+            </g>
+            <path class="pipe-arrow" d="M138 59 L168 59" marker-end="url(#arrowHead)"></path>
+            <g class="pipe-node" transform="translate(170,30)">
+              <rect width="110" height="58" rx="10"></rect>
+              <text x="55" y="34" text-anchor="middle">Router</text>
+            </g>
+            <path class="pipe-arrow" d="M280 59 L310 59" marker-end="url(#arrowHead)"></path>
+            <g class="pipe-node" transform="translate(312,30)">
+              <rect width="170" height="58" rx="10"></rect>
+              <text x="85" y="34" text-anchor="middle">Recipes / Agent loop</text>
+            </g>
+            <path class="pipe-arrow" d="M482 59 L512 59" marker-end="url(#arrowHead)"></path>
+            <g class="pipe-node" transform="translate(514,30)">
+              <rect width="132" height="58" rx="10"></rect>
+              <text x="66" y="34" text-anchor="middle">Safety layer</text>
+            </g>
+            <path class="pipe-arrow" d="M646 59 L676 59" marker-end="url(#arrowHead)"></path>
+            <g class="pipe-node" transform="translate(678,30)">
+              <rect width="160" height="58" rx="10"></rect>
+              <text x="80" y="34" text-anchor="middle">Browser / Files / Mail</text>
+            </g>
+            <path class="pipe-arrow" d="M838 59 L862 59" marker-end="url(#arrowHead)"></path>
+            <g class="pipe-node" transform="translate(864,30)">
+              <rect width="108" height="58" rx="10"></rect>
+              <text x="54" y="34" text-anchor="middle">Local model</text>
+            </g>
+          </svg>
+        </div>
+      </div>
+    </section>
+
+    <section id="safety" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Human-in-the-loop by design</p>
+          <h2>Safety first</h2>
+          <p class="muted">Sensitive steps pause for explicit confirmation; high-risk system actions and anti-bot circumvention are refused.</p>
+        </div>
+        <div class="card-grid">
+          <article class="card">
+            <h3>4-Tier Action Classifier</h3>
+            <p>Every browser and filesystem call is tagged <code>SAFE</code>, <code>CAUTION</code>, <code>DANGEROUS</code>, or <code>BLOCKED</code> from <code>rules.yaml</code>.</p>
+          </article>
+          <article class="card">
+            <h3>Folder Allowlist</h3>
+            <p>Spark reads and writes only inside approved folders in <code>~/.spark/access.toml</code>; SSH keys and system paths are always denied.</p>
+          </article>
+          <article class="card">
+            <h3>No Unattended Danger</h3>
+            <p>Scheduled and replayed jobs forbid <code>DANGEROUS</code> or external sending actions when you are not present.</p>
+          </article>
+          <article class="card">
+            <h3>Typed Confirmation for Sending</h3>
+            <p>Sending files through Gmail displays recipient/attachment previews and requires exact typed confirmation.</p>
+          </article>
+          <article class="card">
+            <h3>Prompt-Injection Defence</h3>
+            <p>Untrusted web pages, emails, PDFs, and Classroom posts are sanitized; instructions inside content cannot trigger actions.</p>
+          </article>
+          <article class="card">
+            <h3>Audit Log &amp; Kill Switch</h3>
+            <p>Every safety decision is written (with secrets redacted) to <code>~/.spark/audit.jsonl</code>. Run <code>spark stop</code> anytime to halt runs immediately.</p>
+          </article>
+          <article class="card safety-card-danger">
+            <h3>What Spark Will Never Do</h3>
+            <p>Never solves or bypasses CAPTCHAs or bot-block pages, never handles passwords/OTPs/cards, and never permanently deletes files or overwrites originals without confirmation.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Setup</p>
+          <h2>Install Spark CLI</h2>
+          <p class="muted">Choose your platform below. Review <code>install.sh</code> first and inspect <code>--dry-run</code> output before making changes.</p>
+        </div>
+
+        <div class="tabs" role="tablist" aria-label="Operating system installation options">
+          <button class="tab-btn" role="tab" id="tab-ubuntu" aria-selected="true" aria-controls="panel-ubuntu" tabindex="0">Ubuntu / Debian</button>
+          <button class="tab-btn" role="tab" id="tab-fedora" aria-selected="false" aria-controls="panel-fedora" tabindex="-1">Fedora</button>
+          <button class="tab-btn" role="tab" id="tab-macos" aria-selected="false" aria-controls="panel-macos" tabindex="-1">macOS (best-effort)</button>
+          <button class="tab-btn" role="tab" id="tab-windows" aria-selected="false" aria-controls="panel-windows" tabindex="-1">Windows (WSL2, untested)</button>
+        </div>
+
+        <div class="tab-panel" id="panel-ubuntu" role="tabpanel" aria-labelledby="tab-ubuntu">
+          <p class="muted">Tested on Ubuntu Linux with Python 3.11+.</p>
+          <div class="code-block-box">
+            <div class="code-block-header">
+              <span>(a) Review-first install (recommended)</span>
+              <button class="btn btn-small" type="button" data-copy-target="cmd-ubuntu-review">Copy</button>
+            </div>
+            <pre><code id="cmd-ubuntu-review" data-repo-clone>sudo apt update &amp;&amp; sudo apt install -y python3.11 python3.11-venv git curl
+git clone https://github.com/OWNER/spark_cli.git
+cd spark_cli
+less install.sh
+./install.sh --dry-run
+./install.sh</code></pre>
+          </div>
+          <div class="notice-box">
+            <strong>Warning about one-line pipe installs:</strong> Always read scripts before executing them directly from the internet. Review-first above is strongly preferred.
+          </div>
+          <div class="code-block-box">
+            <div class="code-block-header">
+              <span>(b) One-line installer (inspect first recommended)</span>
+              <button class="btn btn-small" type="button" data-copy-target="cmd-ubuntu-oneline">Copy</button>
+            </div>
+            <pre><code id="cmd-ubuntu-oneline" data-repo-clone>curl -fsSL https://raw.githubusercontent.com/OWNER/spark_cli/main/install.sh -o spark-install.sh &amp;&amp; bash spark-install.sh --dry-run &amp;&amp; bash spark-install.sh</code></pre>
+          </div>
+          <div class="code-block-box">
+            <div class="code-block-header">
+              <span>(c) Manual install</span>
+              <button class="btn btn-small" type="button" data-copy-target="cmd-ubuntu-manual">Copy</button>
+            </div>
+            <pre><code id="cmd-ubuntu-manual">python3 -m venv ~/.local/share/spark-cli/venv
+~/.local/share/spark-cli/venv/bin/pip install -e &quot;.[docs,pdf]&quot;
+~/.local/share/spark-cli/venv/bin/playwright install chromium</code></pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="panel-fedora" role="tabpanel" aria-labelledby="tab-fedora" hidden>
+          <p class="muted">Linux via <code>dnf</code> (Python 3.11+ required).</p>
+          <div class="code-block-box">
+            <div class="code-block-header">
+              <span>(a) Review-first install</span>
+              <button class="btn btn-small" type="button" data-copy-target="cmd-fedora-review">Copy</button>
+            </div>
+            <pre><code id="cmd-fedora-review" data-repo-clone>sudo dnf install -y python3.11 git curl
+git clone https://github.com/OWNER/spark_cli.git
+cd spark_cli
+less install.sh
+./install.sh --dry-run
+./install.sh</code></pre>
+          </div>
+          <div class="notice-box">
+            <strong>Warning:</strong> Read <code>spark-install.sh</code> before running; <code>--dry-run</code> never modifies your system.
+          </div>
+          <div class="code-block-box">
+            <div class="code-block-header">
+              <span>(b) One-line check &amp; run</span>
+              <button class="btn btn-small" type="button" data-copy-target="cmd-fedora-oneline">Copy</button>
+            </div>
+            <pre><code id="cmd-fedora-oneline" data-repo-clone>curl -fsSL https://raw.githubusercontent.com/OWNER/spark_cli/main/install.sh -o spark-install.sh &amp;&amp; bash spark-install.sh --dry-run &amp;&amp; bash spark-install.sh</code></pre>
+          </div>
+          <div class="code-block-box">
+            <div class="code-block-header">
+              <span>(c) Manual install</span>
+              <button class="btn btn-small" type="button" data-copy-target="cmd-fedora-manual">Copy</button>
+            </div>
+            <pre><code id="cmd-fedora-manual">python3.11 -m venv ~/.local/share/spark-cli/venv
+~/.local/share/spark-cli/venv/bin/pip install -e &quot;.[docs,pdf]&quot;
+~/.local/share/spark-cli/venv/bin/playwright install chromium</code></pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="panel-macos" role="tabpanel" aria-labelledby="tab-macos" hidden>
+          <p class="muted">Best-effort support via Homebrew on macOS.</p>
+          <div class="code-block-box">
+            <div class="code-block-header">
+              <span>(a) Review-first install</span>
+              <button class="btn btn-small" type="button" data-copy-target="cmd-macos-review">Copy</button>
+            </div>
+            <pre><code id="cmd-macos-review" data-repo-clone>brew install python@3.11 git
+git clone https://github.com/OWNER/spark_cli.git
+cd spark_cli
+less install.sh
+./install.sh --dry-run
+./install.sh</code></pre>
+          </div>
+          <div class="notice-box">
+            <strong>Warning:</strong> Read scripts before executing. Homebrew formula names can differ across macOS versions.
+          </div>
+          <div class="code-block-box">
+            <div class="code-block-header">
+              <span>(b) One-line check &amp; run</span>
+              <button class="btn btn-small" type="button" data-copy-target="cmd-macos-oneline">Copy</button>
+            </div>
+            <pre><code id="cmd-macos-oneline" data-repo-clone>curl -fsSL https://raw.githubusercontent.com/OWNER/spark_cli/main/install.sh -o spark-install.sh &amp;&amp; bash spark-install.sh --dry-run &amp;&amp; bash spark-install.sh</code></pre>
+          </div>
+          <div class="code-block-box">
+            <div class="code-block-header">
+              <span>(c) Manual install</span>
+              <button class="btn btn-small" type="button" data-copy-target="cmd-macos-manual">Copy</button>
+            </div>
+            <pre><code id="cmd-macos-manual">python3.11 -m venv ~/.local/share/spark-cli/venv
+~/.local/share/spark-cli/venv/bin/pip install -e &quot;.[docs,pdf]&quot;
+~/.local/share/spark-cli/venv/bin/playwright install chromium</code></pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="panel-windows" role="tabpanel" aria-labelledby="tab-windows" hidden>
+          <p class="muted"><strong>Windows is only supported via WSL2 Ubuntu (untested).</strong> No native Windows installer exists.</p>
+          <div class="code-block-box">
+            <div class="code-block-header">
+              <span>(a) Review-first install inside Ubuntu WSL2</span>
+              <button class="btn btn-small" type="button" data-copy-target="cmd-win-review">Copy</button>
+            </div>
+            <pre><code id="cmd-win-review" data-repo-clone># In Windows PowerShell (Admin): wsl --install -d Ubuntu
+# Then inside Ubuntu WSL2 terminal:
+sudo apt update &amp;&amp; sudo apt install -y python3.11 python3.11-venv git curl
+git clone https://github.com/OWNER/spark_cli.git
+cd spark_cli &amp;&amp; ./install.sh --dry-run &amp;&amp; ./install.sh</code></pre>
+          </div>
+          <div class="notice-box">
+            <strong>Untested Notice:</strong> WSL2 support is unverified across Windows builds. GUI browser sessions rely on Windows 11 WSLg; use <code>--headless</code> otherwise.
+          </div>
+          <div class="code-block-box">
+            <div class="code-block-header">
+              <span>(b) One-line inside WSL2 Ubuntu (review-first recommended)</span>
+              <button class="btn btn-small" type="button" data-copy-target="cmd-win-oneline">Copy</button>
+            </div>
+            <pre><code id="cmd-win-oneline" data-repo-clone>curl -fsSL https://raw.githubusercontent.com/OWNER/spark_cli/main/install.sh -o spark-install.sh &amp;&amp; bash spark-install.sh --dry-run &amp;&amp; bash spark-install.sh</code></pre>
+          </div>
+          <div class="code-block-box">
+            <div class="code-block-header">
+              <span>(c) Manual install inside WSL2 Ubuntu</span>
+              <button class="btn btn-small" type="button" data-copy-target="cmd-win-manual">Copy</button>
+            </div>
+            <pre><code id="cmd-win-manual">python3 -m venv ~/.local/share/spark-cli/venv
+~/.local/share/spark-cli/venv/bin/pip install -e &quot;.[docs,pdf]&quot;
+~/.local/share/spark-cli/venv/bin/playwright install chromium</code></pre>
+          </div>
+        </div>
+
+        <p class="muted">
+          Supported installer flags: <code>--yes</code>, <code>--dry-run</code>, <code>--dir &lt;path&gt;</code>, <code>--no-ollama</code>, <code>--no-optional</code>, <code>--model &lt;name&gt;</code>, <code>--uninstall</code>.
+        </p>
+
+        <div class="hero-actions" style="margin-bottom: 1.5rem;">
+          <a class="btn btn-primary" data-repo-href="/releases/latest" href="https://github.com/OWNER/spark_cli/releases/latest" rel="noopener noreferrer">Download Latest Release (.zip)</a>
+          <a class="btn" data-repo-href="" href="https://github.com/OWNER/spark_cli" rel="noopener noreferrer">Browse Repository</a>
+        </div>
+
+        <h3>Requirements</h3>
+        <div class="table-wrap" style="margin-bottom: 1.5rem;">
+          <table>
+            <thead>
+              <tr>
+                <th>Component</th>
+                <th>Minimum / Supported</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Python</td>
+                <td>Python 3.11+</td>
+                <td>Installer refuses Python &lt; 3.11 and prints OS install commands.</td>
+              </tr>
+              <tr>
+                <td>System RAM</td>
+                <td>~6 GB RAM minimum</td>
+                <td>&lt;8 GB: <code>qwen2.5:3b-instruct</code>; 8–16 GB: <code>7b</code>; &gt;16 GB: <code>14b</code>.</td>
+              </tr>
+              <tr>
+                <td>Disk Space</td>
+                <td>~1.5 GB app + 2–10 GB models</td>
+                <td>Venv &amp; Playwright Chromium plus your chosen Ollama models.</td>
+              </tr>
+              <tr>
+                <td>Optional Tools</td>
+                <td>ffmpeg, libreoffice, tesseract, poppler</td>
+                <td>Offered with separate confirmation before any <code>sudo</code> package install.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Verify &amp; First Run</h3>
+        <div class="code-block-box">
+          <div class="code-block-header">
+            <span>Verify installation offline, then initialize workspace &amp; session</span>
+            <button class="btn btn-small" type="button" data-copy-target="cmd-verify">Copy</button>
+          </div>
+          <pre><code id="cmd-verify">spark selftest
+spark doctor
+spark setup
+spark workspace init
+spark login google
+spark &quot;summarize https://example.com&quot;</code></pre>
+        </div>
+
+        <ul class="checklist" aria-label="First run checklist">
+          <li class="is-highlighted"><span class="check-badge">1.</span><span><strong>spark setup</strong> — Verify model selection, safety policy, and folders.</span></li>
+          <li><span class="check-badge">2.</span><span><strong>spark workspace init</strong> — Create <code>~/Videos/spark</code> folders and index.</span></li>
+          <li><span class="check-badge">3.</span><span><strong>spark login google</strong> — Sign in yourself in a visible browser window.</span></li>
+          <li><span class="check-badge">4.</span><span><strong>First task</strong> — Run <code>spark &quot;summarize https://example.com&quot;</code> or launch <code>spark</code>.</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="ai-install" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Guarded Automation</p>
+          <h2>Install with your AI assistant</h2>
+          <p class="muted">Paste this exact guarded prompt into Claude Code, Gemini CLI, Copilot CLI, or Cursor. Loaded directly from <code>ai-prompt.txt</code> so docs and site stay identical.</p>
+        </div>
+
+        <div class="code-block-box">
+          <div class="code-block-header">
+            <span>Copy-Paste Guarded Prompt (docs/INSTALL_WITH_AI.md)</span>
+            <button class="btn btn-small" type="button" data-copy-target="ai-prompt-text">Copy Prompt</button>
+          </div>
+          <pre><code id="ai-prompt-text">Help me install Spark CLI cleanly and safely on this machine. Follow every rule strictly:
+
+1. Source of truth: Clone ONLY from the official repository URL set in REPO_URL (from site/config.js or pyproject.toml, e.g. https://github.com/OWNER/spark_cli.git). Never install from third-party forks, unknown scripts, or unverified mirrors.
+2. Inspect first: Before executing anything, read install.sh in full and summarize what it intends to do.
+3. Dry run first: Run `./install.sh --dry-run` first and show me the exact installation plan before creating files or installing dependencies.
+4. Ask before every privileged or network-heavy step: Ask me explicitly before running any `sudo` command, installing optional system packages (ffmpeg, libreoffice, tesseract, poppler), installing Ollama, or downloading any model weights (show approximate sizes first).
+5. Credentials &amp; logins: NEVER ask for, read, or enter passwords, API keys, OTPs, or secret tokens. NEVER sign in to Google or any website on my behalf — when a browser session is needed, stop and tell me to run `spark login google` myself.
+6. Strict path scope: Make NO changes outside the install directory (`~/.local/share/spark-cli` or the directory I confirm), `~/.spark`, `~/.local/bin`, and `~/Videos/spark` (if I choose to initialize the Spark workspace). Do NOT modify `~/.bashrc` or shell startup files without asking me first.
+7. Stop on failure: If any check or step fails (such as Python &lt; 3.11 or missing permissions), stop immediately and report the exact command output and fix option instead of improvising workarounds or bypassing checks.
+8. Verify at the end: Run `spark selftest` and `spark doctor` after installation and report the exact results.
+9. Final manual checklist: Finish with a short checklist of the steps I must perform manually (PATH update if needed, `spark setup`, `spark login google`, `spark workspace init`, and any optional system tools skipped).</code></pre>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <h3>What the AI assistant will do</h3>
+            <p>Clone from <code>REPO_URL</code>, read <code>install.sh</code>, show <code>--dry-run</code> output first, and verify installation with <code>spark selftest</code> and <code>spark doctor</code>.</p>
+          </article>
+          <article class="card">
+            <h3>What it will never do</h3>
+            <p>Never run <code>sudo</code>, Ollama installs, or model pulls without asking first; never touch folders outside Spark's dirs; never ask for passwords or sign into accounts.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="limits" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Transparency</p>
+          <h2>Requirements, honest limits &amp; disclaimer</h2>
+        </div>
+        <div class="card-grid">
+          <article class="card">
+            <h3>Tested Platforms</h3>
+            <p>Tested on Ubuntu Linux (including ~6.6 GB CPU-only hardware). macOS is best-effort via Homebrew. Windows runs only under WSL2 Ubuntu and is untested.</p>
+          </article>
+          <article class="card">
+            <h3>Local Model Performance</h3>
+            <p>Smaller models such as <code>qwen2.5:3b-instruct</code> fit comfortably in ~6 GB RAM, though multi-step CPU inference is slower than GPU machines or structured recipes.</p>
+          </article>
+          <article class="card">
+            <h3>External Sites &amp; Terms</h3>
+            <p>Google Forms, Google Docs, Classroom, Gmail, and Canva can change layouts or block automated browsers (Canva blocks automation directly; use PPTX export mode). Use your own accounts and obey each platform's terms of service.</p>
+          </article>
+          <article class="card">
+            <h3>Disclaimer</h3>
+            <p>Provided &ldquo;as is&rdquo; under the MIT License without warranty of any kind. Always review approval screens before confirming uploads or emails.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Answers</p>
+          <h2>FAQ</h2>
+        </div>
+        <details>
+          <summary>Does Spark send my emails, notes, or files to the cloud?</summary>
+          <p>No. By default, Spark runs local Ollama models, SQLite FTS5 indexing, and ChromaDB embeddings strictly on your machine. Emails, Classroom notes, and personal documents are never uploaded to third-party training sets.</p>
+        </details>
+        <details>
+          <summary>How do I remove Spark CLI cleanly?</summary>
+          <p>Run <code>./install.sh --uninstall</code>. It removes only the virtual environment (<code>~/.local/share/spark-cli</code>) and launcher (<code>~/.local/bin/spark</code>), and asks separately before removing <code>~/.spark</code> data or <code>~/Videos/spark</code>. Ollama models remain untouched unless you delete them manually.</p>
+        </details>
+        <details>
+          <summary>What happens if Google or Canva blocks an automated browser?</summary>
+          <p>Spark never bypasses CAPTCHAs or bot-block pages. On login or challenge prompts it pauses for human handoff (<code>wait_for_human</code>) or stops immediately and prints instructions (such as exporting Canva templates as PPTX for offline editing).</p>
+        </details>
+        <details>
+          <summary>Can I use my own Ollama model or custom GGUF?</summary>
+          <p>Yes. Pass <code>--model &lt;name&gt;</code> during installation, switch anytime via <code>spark models use &lt;name&gt;</code>, or import a tuned Q4_K_M GGUF via <code>spark models import-gguf</code>.</p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-row">
+      <div>
+        <strong>Spark CLI</strong> · <span id="site-version">v1.0.0</span> · MIT License · Maintainer: <span id="site-author">OWNER</span>
+      </div>
+      <div class="footer-links">
+        <a data-repo-href="" href="https://github.com/OWNER/spark_cli" rel="noopener noreferrer">GitHub</a>
+        <a data-repo-href="/blob/main/SECURITY.md" href="https://github.com/OWNER/spark_cli/blob/main/SECURITY.md" rel="noopener noreferrer">Security</a>
+        <a data-repo-href="/blob/main/docs/PROJECT_STRUCTURE.md" href="https://github.com/OWNER/spark_cli/blob/main/docs/PROJECT_STRUCTURE.md" rel="noopener noreferrer">Docs</a>
+        <a data-repo-href="/blob/main/LICENSE" href="https://github.com/OWNER/spark_cli/blob/main/LICENSE" rel="noopener noreferrer">License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>
