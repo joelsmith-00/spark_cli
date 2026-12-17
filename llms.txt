@@ -1,0 +1,31 @@
+# Spark CLI (`spark_cli`)
+
+> A local-first, safety-first browser, document, file index, and assistant CLI running on Python 3.11+ with local Ollama models.
+
+## Key Links
+
+- Repository URL: configure via `REPO_URL` in `site/config.js` / `pyproject.toml`
+- Installer: `install.sh` (Ubuntu Linux tested, macOS best-effort, Windows WSL2 untested)
+- AI Assisted Install Guide: `docs/INSTALL_WITH_AI.md`
+- Windows WSL2 Guide: `docs/WINDOWS.md`
+- Project Layout: `docs/PROJECT_STRUCTURE.md`
+- Security & Safety Model: `SECURITY.md`
+
+## Core Capabilities
+
+- Autonomous browser planner/executor with Playwright, aria-snapshot loop, and human handoff (`spark "<task>"`, `spark login`)
+- Local-first Qwen2.5 inference via Ollama (works offline on ~6 GB+ RAM)
+- Google Forms, Docs letters, guided paper formatting, and PPTX/PDF/Word/Excel local tools (`spark form`, `spark letter`, `spark paper`, `spark fill-pdf`, `spark office`)
+- Read-only Google Classroom downloader & per-class local notes (`spark classroom`, `spark notes`)
+- Gmail read-only search/explain and typed-confirmation attachment sending (`spark mail`)
+- Local SQLite FTS5 file index + Spark workspace organizer (`spark index`, `spark workspace`, `spark where`)
+- 4-tier action safety classifier (`SAFE`, `CAUTION`, `DANGEROUS`, `BLOCKED`), folder allowlist (`~/.spark/access.toml`), audit log, and `STOP` kill switch
+
+## Safe Install Summary
+
+1. Review `install.sh` and run `./install.sh --dry-run`.
+2. Require Python >= 3.11 (never auto-install system Python silently).
+3. Install venv into `~/.local/share/spark-cli/venv` and launcher at `~/.local/bin/spark`.
+4. Confirm before `sudo`, optional OS packages, Ollama install, or model weights download.
+5. Verify offline readiness with `spark selftest` and `spark doctor`.
+6. Users always run `spark login google` and typed send confirmations themselves.

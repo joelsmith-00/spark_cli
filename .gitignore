@@ -31,10 +31,15 @@ Thumbs.db
 *.bak
 *.orig
 
-# Stage 9 fine-tuning datasets, weights, outputs, checkpoints (never commit)
+# Stage 9 / 18 datasets, weights, outputs, checkpoints (never commit)
 dataset/
+models/
 *.gguf
 *.safetensors
+*.onnx
+*.bin
+*.pt
+*.pth
 outputs/
 checkpoints/
 

@@ -1897,13 +1897,93 @@ def set_config_cmd(
 
 
 @app.command(name="version")
-def version_cmd() -> None:
-    """Print the Spark CLI version."""
+def version_cmd(
+    check: bool = typer.Option(
+        False,
+        "--check",
+        help="Check the latest GitHub release tag over HTTPS without modifying files.",
+    ),
+) -> None:
+    """Print the Spark CLI version and optionally check for newer releases."""
     print_banner()
     console.print(
         f"[bold cyan]Spark CLI[/bold cyan] version [bold white]{__version__}[/bold white] "
         f"[dim](Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro})[/dim]"
     )
+    if check:
+        from spark_cli.updater import check_for_updates
+
+        try:
+            res = check_for_updates()
+        except Exception as exc:
+            console.print(f"[yellow]Could not check releases:[/yellow] {exc}")
+            raise typer.Exit(code=1)
+        if res.release is None:
+            console.print(f"[yellow]{res.note}[/yellow]")
+        elif res.update_available:
+            console.print(
+                f"[bold green]Update available:[/bold green] {res.release.tag_name} "
+                f"({res.release.html_url})\nRun [cyan]spark update[/cyan] to inspect the changelog and upgrade."
+            )
+        else:
+            console.print(f"[green]✔ You are on the latest release ({res.release.tag_name}).[/green]")
+
+
+@app.command(name="update")
+def update_cmd(
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Confirm upgrade without interactive prompt (never runs automatically unless invoked with --yes).",
+    ),
+) -> None:
+    """Check latest GitHub release over HTTPS, show changelog, ask confirmation, and update."""
+    import builtins
+    from spark_cli.updater import apply_update, check_for_updates
+
+    print_banner()
+    try:
+        res = check_for_updates()
+    except Exception as exc:
+        console.print(f"[bold red]✘ Release check failed:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    if res.release is None:
+        console.print(f"[yellow]{res.note}[/yellow]")
+        return
+
+    if not res.update_available:
+        console.print(
+            f"[green]✔ Spark CLI {__version__} is already up to date (latest: {res.release.tag_name}).[/green]"
+        )
+        return
+
+    notes = res.release.body or "(No changelog notes published for this release.)"
+    console.print(
+        Panel(
+            f"[bold]Current:[/bold] v{__version__}  →  [bold green]Latest:[/bold green] {res.release.tag_name}\n"
+            f"[bold]Release URL:[/bold] {res.release.html_url}\n\n"
+            f"[bold]Changelog:[/bold]\n{notes[:1200]}",
+            title=f"[bold {YELLOW}]⚡ Spark Update Available[/]",
+            box=box.ROUNDED,
+            border_style=PURPLE,
+        )
+    )
+    if not yes:
+        try:
+            ans = (builtins.input(f"Update Spark CLI to {res.release.tag_name}? [y/N]: ") or "").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = "n"
+        if ans not in ("y", "yes"):
+            console.print("[yellow]Update cancelled. No files changed.[/yellow]")
+            return
+
+    ok, msg = apply_update(res.release)
+    if not ok:
+        console.print(f"[bold red]✘ {msg}[/bold red]")
+        raise typer.Exit(code=1)
+    console.print(f"[bold green]✔ {msg}[/bold green]")
 
 
 # ============================================================================
