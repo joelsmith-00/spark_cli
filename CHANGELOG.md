@@ -4,6 +4,14 @@ All notable changes to Spark CLI are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-17
+
+### Added
+- **Installer, Uninstaller & Updater:** POSIX bash `./install.sh` (`--yes`, `--dry-run`, `--dir`, `--no-ollama`, `--no-optional`, `--model`, `--uninstall`) with OS/package-manager/RAM detection, `spark update` and `spark version --check` (`spark_cli/updater.py`).
+- **Static Project Website (`site/`):** Accessible dark/light single-page landing site with animated CLI demo, inline SVG pipeline, OS install tabs, reduced-motion support, `ai-prompt.txt` loader, and GitHub Pages workflow (`.github/workflows/pages.yml`).
+- **Clean-Room Verification & Release Tooling:** `scripts/fresh_install_test.sh`, `.github/workflows/install-test.yml`, `scripts/make_release.sh`, `docs/INSTALL_WITH_AI.md`, `AGENTS.md`, `llms.txt`, `docs/WINDOWS.md`, `docs/PROJECT_STRUCTURE.md`, and `docs/FAQ.md`.
+- **Spark Workspace & Safer Prompts (Stages 11–17):** New UI layout, `/status`, latency pass, loop completion detection, multi-tab background jobs, PDF form/document layout cloning (`fill-pdf`, two-column paper clone), guided Docs paper workflow (`spark paper`), pre-allowlist path validation, and `spark workspace` (`init`, `sort`, `undo`, `watch`, `status`).
+
 ## [1.0.0] - 2026-12-08
 
 ### Added

@@ -12,6 +12,7 @@ from prompt_toolkit.document import Document
 from rich.console import Console
 from typer.testing import CliRunner
 
+from spark_cli import __version__
 from spark_cli.config import SparkConfig
 from spark_cli.main import app
 from spark_cli.ui.session import InteractiveSession, SlashCommandCompleter
@@ -42,7 +43,7 @@ def test_welcome_renders_at_widths(
         show_welcome(console=console, no_anim=True, config=cfg)
 
     output = buf.getvalue()
-    assert "Spark v1.0.0" in output
+    assert f"Spark v{__version__}" in output
     assert "Local-first browser agent" in output
     assert "Model: qwen2.5:3b-instruct (connected)" in output
     assert "Profile: default" in output

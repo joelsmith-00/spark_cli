@@ -1,7 +1,7 @@
 # Stage 7G — Live Google Forms Verification Results
 
 **Date:** 2026-12-03  
-**Workspace:** `/home/joel-smith/spark_cli`  
+**Workspace:** `~/spark_cli`  
 **Mode:** Visible Chromium (`--show`) using saved `default` profile, English UI (`hl=en`)  
 **Commits:** `11ac2af` (editor/options/Publish/preview fixes), `ac9e02f` (quiz/email/answer-key fixes)
 

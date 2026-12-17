@@ -1,7 +1,7 @@
 # Stage 7.5E — Live YouTube Studio Verification Notes
 
 **Date:** 2026-12-04  
-**Workspace:** `/home/joel-smith/spark_cli`  
+**Workspace:** `~/spark_cli`  
 **Mode:** Visible Chromium (`--show`) using saved `default` profile, English UI (`hl=en`)  
 **Commit:** `6911dc3` (Studio Content verification, Shadow DOM URL extraction, SPA hydration settle, and regression mocks)
 

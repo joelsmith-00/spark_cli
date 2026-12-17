@@ -2,5 +2,5 @@
 window.SPARK_SITE_CONFIG = {
   AUTHOR_NAME: "OWNER",
   REPO_URL: "https://github.com/OWNER/spark_cli",
-  VERSION: "1.0.0",
+  VERSION: "1.1.0",
 };
