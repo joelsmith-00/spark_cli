@@ -341,6 +341,8 @@ def run_perf_suite(*, skip_llm: bool = False, cfg: Optional[SparkConfig] = None)
 
     # Ollama ping + streaming benchmark
     ping_ms: Optional[float] = None
+    cold_load_ms: Optional[float] = None
+    warm_call_ms: Optional[float] = None
     first_tok_ms: Optional[float] = None
     tps: Optional[float] = None
     ping_note = ""
@@ -352,16 +354,37 @@ def run_perf_suite(*, skip_llm: bool = False, cfg: Optional[SparkConfig] = None)
             r = httpx.get(f"{config.ollama_host.rstrip('/')}/api/tags", timeout=1.5)
             if r.status_code == 200:
                 ping_ms = round((time.perf_counter() - t_p) * 1000.0, 2)
-                ft, speed, _tot, st_note = benchmark_ollama_model(
+                # Measure true cold load by unloading model cleanly first, then measuring warm call
+                try:
+                    httpx.post(
+                        f"{config.ollama_host.rstrip('/')}/api/generate",
+                        json={"model": config.model, "keep_alive": 0},
+                        timeout=10.0,
+                    )
+                except Exception:
+                    pass
+                _ft_c, _sp_c, cold_tot_ms, cold_st = benchmark_ollama_model(
                     config.ollama_host,
                     config.model,
                     num_ctx=getattr(config, "num_ctx", 3072),
                     keep_alive=getattr(config, "keep_alive", "30m"),
-                    timeout=25.0,
+                    timeout=120.0,
+                )
+                if cold_st == "ok":
+                    cold_load_ms = cold_tot_ms
+
+                ft, speed, warm_tot_ms, st_note = benchmark_ollama_model(
+                    config.ollama_host,
+                    config.model,
+                    num_ctx=getattr(config, "num_ctx", 3072),
+                    keep_alive=getattr(config, "keep_alive", "30m"),
+                    timeout=60.0,
                 )
                 first_tok_ms = ft
                 tps = speed
-                if st_note != "ok":
+                if st_note == "ok":
+                    warm_call_ms = warm_tot_ms
+                else:
                     llm_note = st_note
             else:
                 ping_note = f"HTTP {r.status_code}"
@@ -373,6 +396,8 @@ def run_perf_suite(*, skip_llm: bool = False, cfg: Optional[SparkConfig] = None)
         llm_note = "skipped"
 
     _add("ollama_ping_ms", "Ollama ping (/api/tags)", ping_ms, note=ping_note)
+    _add("model_cold_ms", f"Model cold load ({config.model})", cold_load_ms, note=llm_note)
+    _add("model_warm_ms", f"Model warm call ({config.model})", warm_call_ms, note=llm_note)
     _add("model_first_token_ms", f"Model first token ({config.model})", first_tok_ms, note=llm_note)
     _add("model_tokens_per_s", f"Model throughput ({config.model})", tps, unit="tok/s", note=llm_note)
 

@@ -8,6 +8,7 @@ from typing import Any, Callable, Optional
 
 from rich import box
 from rich.console import Console
+from rich.panel import Panel
 from rich.table import Table
 
 from spark_cli.agent.planner import Plan
@@ -16,7 +17,9 @@ from spark_cli.browser.session import BrowserSession
 from spark_cli.config import SparkConfig, load_config
 from spark_cli.providers.base import BaseProvider
 from spark_cli.providers.factory import get_provider
+from spark_cli.providers.ollama import ollama_status_scope
 from spark_cli.recipes.base import Recipe, RecipeResult
+from spark_cli.recipes.progress import RecipeProgress, RecipeStepProgress, save_progress
 from spark_cli.recipes.registry import extract_recipe_inputs, match_recipe
 from spark_cli.safety import (
     OutsideAllowedRootsError,
@@ -140,19 +143,94 @@ async def run_recipe(
         from spark_cli.recipes.youtube_upload import prompt_made_for_kids
 
         resolved_inputs["made_for_kids"] = prompt_made_for_kids(console=out_console)
-    spec = await recipe.generate(resolved_inputs, active_provider)
-    step_names = recipe.step_names(spec)
 
     domain_policy = load_domain_policy()
     effective_mode = resolve_effective_mode(cfg, domain_policy, yolo=yolo)
 
-    target_url = str(resolved_inputs.get("url") or spec.get("url") or "")
+    target_url = str(resolved_inputs.get("url") or "")
     logger = RunLogger(
         task=f"recipe:{recipe.name} {target_url}".strip(),
         url=target_url or None,
         provider_name=active_provider.name,
         model_name=getattr(active_provider, "model", active_provider.name),
     )
+
+    def _on_ollama_status(msg: str) -> None:
+        out_console.print(f"[{YELLOW}]⏳ Ollama: {msg}[/]")
+
+    try:
+        with ollama_status_scope(_on_ollama_status):
+            spec = await recipe.generate(resolved_inputs, active_provider)
+    except Exception as exc:
+        if isinstance(exc, ValueError) and "cancelled" in str(exc).lower():
+            raise
+        err_low = str(exc).lower()
+        is_model_err = (
+            "timed out" in err_low
+            or "timeout" in err_low
+            or "ollama" in err_low
+            or "ollama" in type(exc).__name__.lower()
+        )
+        safe_inputs = {k: v for k, v in resolved_inputs.items() if not k.startswith("_")}
+        save_progress(
+            logger.run_dir,
+            RecipeProgress(
+                run_id=logger.run_id,
+                recipe_name=recipe.name,
+                inputs=safe_inputs,
+                step_names=["Generate content"],
+                current_step=0,
+                steps=[
+                    RecipeStepProgress(
+                        step_index=0,
+                        name="Generate content",
+                        status="failed",
+                        message=str(exc),
+                    )
+                ],
+                status="failed",
+            ),
+        )
+        logger.save_result(
+            success=False,
+            result_text=f"Content generation failed: {exc}",
+            steps=0,
+            final_url=target_url or None,
+            files=[],
+            duration_s=round(time.monotonic() - t0, 3),
+        )
+        if is_model_err:
+            resume_hint = (
+                f"spark form {safe_inputs.get('topic', '')!r}"
+                if recipe.name == "google-form"
+                else f"spark resume {logger.run_id}"
+            )
+            out_console.print(
+                Panel(
+                    "The local model did not answer in time: run `ollama ps`, retry, or use a smaller model.\n"
+                    f"Preserved inputs: {safe_inputs}\n"
+                    f"Retry / resume command: [cyan]{resume_hint}[/]\n"
+                    f"[dim]Run ID: {logger.run_id} | Error: {exc}[/dim]",
+                    title=f"[bold {YELLOW}]⚡ Local Model Timeout[/]",
+                    box=box.ROUNDED,
+                    border_style=YELLOW,
+                    padding=(0, 2),
+                )
+            )
+        else:
+            out_console.print(f"[bold red]✘ Recipe '{recipe.name}' failed:[/bold red] {exc}")
+        return RecipeResult(
+            success=False,
+            recipe_name=recipe.name,
+            message=str(exc),
+            outputs={"preserved_inputs": safe_inputs, "model_timeout": is_model_err},
+            run_id=logger.run_id,
+            run_dir=str(logger.run_dir),
+            duration_s=round(time.monotonic() - t0, 3),
+        )
+
+    step_names = recipe.step_names(spec)
+    target_url = str(resolved_inputs.get("url") or spec.get("url") or "")
 
     if target_url and is_denied_url(target_url, domain_policy):
         reason = f"Target URL '{target_url}' is blocked by deny_domains policy."
@@ -333,10 +411,32 @@ async def try_route_and_run_recipe(
         return None
 
     try:
-        extracted = await extract_recipe_inputs(recipe, task, url, provider)
+        with ollama_status_scope(lambda m: console.print(f"[{YELLOW}]⏳ Ollama: {m}[/]")):
+            extracted = await extract_recipe_inputs(recipe, task, url, provider)
     except ValueError as err:
-        console.print(f"[{YELLOW}]Recipe '{recipe.name}' skipped ({err}); using generic agent loop.[/]")
-        return None
+        console.print(f"[{RED}]✘ Recipe '{recipe.name}' could not parse inputs: {err}[/]")
+        return RecipeResult(
+            success=False,
+            recipe_name=recipe.name,
+            message=str(err),
+        )
+    except Exception as err:
+        console.print(
+            Panel(
+                "The local model did not answer in time: run `ollama ps`, retry, or use a smaller model.\n"
+                f"[dim]Recipe: {recipe.name} | Error: {err}[/dim]",
+                title=f"[bold {YELLOW}]⚡ Local Model Timeout[/]",
+                box=box.ROUNDED,
+                border_style=YELLOW,
+                padding=(0, 2),
+            )
+        )
+        return RecipeResult(
+            success=False,
+            recipe_name=recipe.name,
+            message=str(err),
+            outputs={"model_timeout": True},
+        )
 
     if recipe.name in (
         "google-doc-letter",

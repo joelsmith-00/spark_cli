@@ -380,6 +380,10 @@ def run_pty_interaction(
                 handled_prompts.add((turn_idx, "yt_start"))
                 os.write(master, (answers.get("yt_start", "n") + "\r").encode("utf-8"))
                 last_prompt_pos = len(clean)
+            elif is_prompt_line and "Choice [y/a/n/s/e]" in last_tail and (turn_idx, f"sg_{len(tail)}") not in handled_prompts:
+                handled_prompts.add((turn_idx, f"sg_{len(tail)}"))
+                os.write(master, (answers.get("safety_gate", "y") + "\r").encode("utf-8"))
+                last_prompt_pos = len(clean)
             elif is_prompt_line and any(
                 p in last_tail
                 for p in (

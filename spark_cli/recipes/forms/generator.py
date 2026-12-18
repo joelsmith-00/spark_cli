@@ -340,6 +340,29 @@ async def generate_form_spec(
     title = topic.strip()[:120] or "Generated Form"
     description = ""
 
+    def _invoke_chat_json(
+        msgs: list[dict[str, str]],
+        sch: dict[str, Any],
+        temp: float,
+    ) -> str:
+        last_exc: Optional[Exception] = None
+        for retry_idx in range(2):
+            try:
+                return provider.chat_json(msgs, sch, temperature=temp)
+            except Exception as exc:
+                last_exc = exc
+                msg_low = str(exc).lower()
+                is_timeout = (
+                    isinstance(exc, TimeoutError)
+                    or "timed out" in msg_low
+                    or "timeout" in msg_low
+                )
+                if is_timeout and retry_idx == 0:
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
     # Planned batches of up to 5 questions each
     num_batches = max(1, math.ceil(target_count / BATCH_SIZE))
     for batch_idx in range(num_batches):
@@ -358,7 +381,7 @@ async def generate_form_spec(
             existing_questions=collected,
             source_text=source_text,
         )
-        raw = provider.chat_json(messages, schema, temperature=0.2)
+        raw = _invoke_chat_json(messages, schema, 0.2)
         parsed = _parse_raw_batch_json(raw)
         if include_meta:
             if isinstance(parsed.get("title"), str) and parsed["title"].strip():
@@ -392,7 +415,7 @@ async def generate_form_spec(
             existing_questions=collected,
             source_text=source_text,
         )
-        raw = provider.chat_json(messages, schema, temperature=0.3)
+        raw = _invoke_chat_json(messages, schema, 0.3)
         parsed = _parse_raw_batch_json(raw)
         raw_qs = parsed.get("questions") if isinstance(parsed.get("questions"), list) else []
         valid_qs = validate_and_filter_questions(

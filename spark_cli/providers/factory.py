@@ -89,16 +89,51 @@ def get_provider(
     )
 
 
+_FAST_MODEL_RAM_NOTED = False
+
+
 def get_fast_provider(
     config: Optional[SparkConfig] = None,
     fallback: Optional[BaseProvider] = None,
+    *,
+    check_low_ram: bool = False,
 ) -> Optional[BaseProvider]:
     """Return a fast provider for planning/verification/routing when ``fast_model`` is configured."""
+    global _FAST_MODEL_RAM_NOTED
     cfg = config or load_config()
     fast_name = str(getattr(cfg, "fast_model", "") or "").strip()
     if not fast_name:
         return fallback
     if fallback is not None and getattr(fallback, "name", "") != "ollama":
         return fallback
+    if check_low_ram:
+        try:
+            import httpx
+            import psutil
+
+            vm = psutil.virtual_memory()
+            total_gb = vm.total / (1024.0**3)
+            avail_mb = vm.available / (1024.0**2)
+            # Only disable fast_model on <8 GB machines when memory is tight or max-loaded limit would evict main
+            max_loaded = str(os.environ.get("OLLAMA_MAX_LOADED_MODELS") or "").strip()
+            both_loaded = False
+            try:
+                r = httpx.get(f"{cfg.ollama_host.rstrip('/')}/api/ps", timeout=1.0)
+                if r.status_code == 200:
+                    names = [str(m.get("name") or "") for m in (r.json().get("models") or [])]
+                    main_ok = any(n.startswith(cfg.model) for n in names)
+                    fast_ok = any(n.startswith(fast_name) for n in names)
+                    both_loaded = main_ok and fast_ok
+            except Exception:
+                pass
+            if total_gb < 8.0 and (max_loaded == "1" or (not both_loaded and avail_mb < 1600.0)):
+                if not _FAST_MODEL_RAM_NOTED:
+                    _FAST_MODEL_RAM_NOTED = True
+                    console.print(
+                        "[yellow]ℹ Note: Low RAM (<8 GB): keeping main model resident and skipping fast_model to avoid eviction.[/yellow]"
+                    )
+                return fallback
+        except Exception:
+            pass
     fast_cfg = cfg.model_copy(update={"model": fast_name})
     return get_provider(fast_cfg, warn_on_fallback=False)

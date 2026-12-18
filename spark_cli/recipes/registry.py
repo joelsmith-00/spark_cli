@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shlex
 from typing import Any, Optional
 
 from spark_cli.agent.actions import _parse_dict_tolerantly, _strip_markdown_fences
@@ -134,11 +135,143 @@ def index_recipes_in_rag(
         return 0
 
 
+def strip_leading_spark_command(task: str) -> str:
+    """Strip an accidental leading ``spark`` CLI prefix inside interactive prompts or NL routing."""
+    raw = (task or "").strip()
+    if not raw:
+        return ""
+    m = re.match(r"^spark(?:\s+|$)(.*)$", raw, flags=re.I | re.S)
+    return m.group(1).strip() if m else raw
+
+
+def parse_google_form_command_flags(task: str) -> Optional[dict[str, Any]]:
+    """Deterministically parse ``form build ...``, ``form ...``, and explicit form CLI flags."""
+    cleaned = strip_leading_spark_command(task)
+    if not cleaned:
+        return None
+    try:
+        tokens = shlex.split(cleaned)
+    except ValueError:
+        tokens = cleaned.split()
+    if not tokens:
+        return None
+
+    low_tokens = [t.lower() for t in tokens]
+    is_cli_form_cmd = low_tokens[0] in ("form", "/form", "google-form", "form-draft")
+    has_explicit_flags = any(
+        t.startswith(("--questions", "-n", "--type", "--quiz", "--email", "--topic", "--copy"))
+        for t in low_tokens
+    )
+    if not is_cli_form_cmd and not has_explicit_flags:
+        return None
+
+    idx = 1 if is_cli_form_cmd else 0
+    if is_cli_form_cmd and idx < len(tokens) and tokens[idx].lower() == "build":
+        idx += 1
+
+    out: dict[str, Any] = {}
+    pos: list[str] = []
+    while idx < len(tokens):
+        tok = tokens[idx]
+        tl = tok.lower()
+        if tl in ("--questions", "-n") and idx + 1 < len(tokens):
+            try:
+                out["questions"] = max(1, min(30, int(tokens[idx + 1])))
+            except ValueError:
+                pass
+            idx += 2
+            continue
+        if tl.startswith("--questions="):
+            try:
+                out["questions"] = max(1, min(30, int(tl.split("=", 1)[1])))
+            except ValueError:
+                pass
+            idx += 1
+            continue
+        if tl in ("--type", "-t") and idx + 1 < len(tokens):
+            out["type"] = tokens[idx + 1].strip()
+            idx += 2
+            continue
+        if tl.startswith("--type="):
+            out["type"] = tok.split("=", 1)[1].strip()
+            idx += 1
+            continue
+        if tl == "--topic" and idx + 1 < len(tokens):
+            out["topic"] = tokens[idx + 1].strip()
+            idx += 2
+            continue
+        if tl.startswith("--topic="):
+            out["topic"] = tok.split("=", 1)[1].strip()
+            idx += 1
+            continue
+        if tl == "--quiz":
+            out["quiz"] = True
+            idx += 1
+            continue
+        if tl == "--email":
+            out["email"] = True
+            idx += 1
+            continue
+        if tl == "--copy":
+            out["copy"] = True
+            idx += 1
+            continue
+        if tl in ("--yes", "-y"):
+            out["yes"] = True
+            idx += 1
+            continue
+        if tl in ("--show", "--headless", "--no-dashboard", "--yolo"):
+            idx += 1
+            continue
+        if tl in ("--profile", "--out", "--model", "--provider") and idx + 1 < len(tokens):
+            idx += 2
+            continue
+        pos.append(tok)
+        idx += 1
+
+    if "topic" not in out and pos:
+        out["topic"] = " ".join(pos).strip()
+    if not str(out.get("topic") or "").strip():
+        return None
+    out.setdefault("questions", 5)
+    out.setdefault("type", "mcq")
+    out.setdefault("quiz", False)
+    out.setdefault("email", False)
+    out.setdefault("copy", False)
+    return out
+
+
+def _strip_quoted_and_titled_segments(task: str, topic_hint: Optional[str] = None) -> str:
+    """Remove quoted title/topic strings so words like 'Quiz' inside a title don't trigger quiz mode."""
+    txt = re.sub(r'"[^"]*"|\'[^\']*\'', " ", task or "")
+    txt = re.sub(r"\btitle\s+[^,.;]+", " ", txt, flags=re.I)
+    if topic_hint and topic_hint.strip():
+        txt = txt.replace(topic_hint.strip(), " ")
+    return txt.lower()
+
+
+def _infer_form_quiz_from_nl(task: str, topic_hint: Optional[str] = None) -> bool:
+    """Enable quiz mode ONLY when requested explicitly (flag, quiz form, answers, points), not merely a 'Quiz' title."""
+    cleaned = strip_leading_spark_command(task)
+    if re.search(r"(?:^|\s)--quiz(?:\s|$)", cleaned, flags=re.I):
+        return True
+    non_title_low = _strip_quoted_and_titled_segments(cleaned, topic_hint=topic_hint)
+    return bool(
+        re.search(
+            r"\b(?:quiz\s+(?:form|mode)|make\s+a\s+quiz|as\s+a\s+quiz|answer\s+key|correct\s+answers?|points?\s+per\s+question|with\s+points?)\b",
+            non_title_low,
+        )
+    )
+
+
 def _keyword_match_score(task: str, recipe: Recipe) -> float:
     """Compute a deterministic [0.0, 1.0] keyword & phrase match score."""
-    task_low = (task or "").strip().lower()
+    cleaned_task = strip_leading_spark_command(task)
+    task_low = cleaned_task.strip().lower()
     if not task_low:
         return 0.0
+    if recipe.name == "google-form" and parse_google_form_command_flags(cleaned_task) is not None:
+        return 0.96
 
     best = 0.0
     name_low = recipe.name.lower().replace("-", " ")
@@ -179,6 +312,8 @@ def _keyword_match_score(task: str, recipe: Recipe) -> float:
             best = max(best, 0.88)
     elif recipe.name == "make-slides" and re.search(r"\bfill\b.*\b(template|canva|ppt|pptx)\b", task_low):
         best = min(best, 0.30)
+    elif recipe.name == "fill-pdf" and not any(w in task_low for w in ("pdf", "acroform", "paper", "flat form")):
+        best = min(best, 0.15)
     return round(best, 4)
 
 
@@ -259,6 +394,11 @@ async def extract_recipe_inputs(
     """Extract typed inputs for ``recipe`` from task + URL with ONE forced-JSON LLM call."""
     if not recipe.inputs:
         return {}
+
+    if recipe.name == "google-form":
+        cli_parsed = parse_google_form_command_flags(task)
+        if cli_parsed is not None:
+            return recipe.resolve_inputs(cli_parsed)
 
     if recipe.name in ("google-doc-letter", "meeting-minutes", "notice", "report-outline"):
         doc_inputs: dict[str, Any] = {"request": (task or "").strip()}
@@ -472,10 +612,15 @@ async def extract_recipe_inputs(
             parsed = _parse_dict_tolerantly(cleaned[start : end + 1])
             if isinstance(parsed, dict):
                 extracted = parsed
-    except Exception:
-        extracted = {}
+    except Exception as exc:
+        if recipe.name == "google-form":
+            extracted = {}
+        elif "timed out" in str(exc).lower() or "ollama" in type(exc).__name__.lower():
+            raise
+        else:
+            extracted = {}
 
-    # Deterministic fallbacks for URL and Google Form quantities/types when 3B omits them
+    # Deterministic fallbacks for URL and Google Form quantities/types when LLM omits them or times out
     input_names = {i.name for i in recipe.inputs}
     if url and "url" in input_names and not extracted.get("url"):
         extracted["url"] = url
@@ -502,14 +647,27 @@ async def extract_recipe_inputs(
         elif "mcq" in t_low or "multiple choice" in t_low:
             extracted["type"] = "mcq"
 
+    if recipe.name == "google-form":
+        clean_nl = strip_leading_spark_command(task)
+        m_title_explicit = re.search(r'\btitle\s+["\']?([^"\'\n]+?)["\']?(?:$|\s+with\s+|\s+--)', clean_nl, re.I)
+        if m_title_explicit:
+            extracted["topic"] = m_title_explicit.group(1).strip()
+        else:
+            m_q = re.search(r'["\']([^"\']+)["\']', clean_nl)
+            if m_q and (not extracted.get("topic") or "quiz" in m_q.group(1).lower()):
+                extracted["topic"] = m_q.group(1).strip()
+            elif not extracted.get("topic"):
+                m_on = re.search(r"\b(?:on|about|for)\s+([^,.;]+)", clean_nl, re.I)
+                extracted["topic"] = (m_on.group(1).strip() if m_on else clean_nl) or "Generated Form"
+
     if "topic" in input_names and not extracted.get("topic"):
-        extracted["topic"] = (task or "").strip()
+        extracted["topic"] = strip_leading_spark_command(task)
 
     t_low_gen = (task or "").lower()
-    if "quiz" in input_names and ("quiz" in t_low_gen or "answer key" in t_low_gen):
-        extracted["quiz"] = True
+    if "quiz" in input_names:
+        extracted["quiz"] = _infer_form_quiz_from_nl(task, topic_hint=str(extracted.get("topic") or ""))
     if "email" in input_names and (
-        "collect email" in t_low_gen or "email collection" in t_low_gen or "with emails" in t_low_gen
+        "collect email" in t_low_gen or "email collection" in t_low_gen or "with emails" in t_low_gen or "--email" in t_low_gen
     ):
         extracted["email"] = True
 

@@ -278,7 +278,11 @@ async def run_task(
     cfg = config or load_config()
     out_console = ui or create_console()
     active_provider = provider or get_provider(cfg)
-    helper_provider = fast_provider or get_fast_provider(cfg, fallback=active_provider) or active_provider
+    helper_provider = (
+        fast_provider
+        or get_fast_provider(cfg, fallback=active_provider, check_low_ram=True)
+        or active_provider
+    )
     effective_max_steps = max_steps if max_steps is not None else cfg.max_steps
     effective_headless = cfg.headless if headless is None else headless
     active_profile = profile or cfg.profile
@@ -405,16 +409,29 @@ async def run_task(
             final_url = None
         else:
             dashboard.pause()
-            out_console.print(
-                f"[{YELLOW}]No start URL specified or suggested by planner.[/]"
-            )
             try:
                 user_url = await asyncio.to_thread(
-                    input, "Enter start URL (or press Enter for blank): "
+                    input,
+                    "This task does not include a web address. What URL should Spark open? ",
                 )
             except (EOFError, KeyboardInterrupt):
                 user_url = ""
             dashboard.resume()
+            if not user_url.strip():
+                final_success = False
+                final_text = "No web address provided for browser task."
+                log_audit_event(
+                    logger.run_id, "goto(missing)", RiskLevel.SAFE.value, "cancelled", final_text
+                )
+                return RunResult(
+                    success=False,
+                    result_text=final_text,
+                    steps=0,
+                    final_url=None,
+                    run_id=logger.run_id,
+                    run_dir=str(logger.run_dir),
+                    duration_s=round(time.monotonic() - start_time, 3),
+                )
             if user_url.strip():
                 cand_url = user_url.strip()
                 if is_denied_url(cand_url, domain_policy):

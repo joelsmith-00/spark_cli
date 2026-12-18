@@ -830,6 +830,9 @@ class InteractiveSession:
         self._input_fn: Optional[Callable[[str], str]] = input_fn
         self._compact_mode: bool = False
         self._bg_runner: Optional[Any] = None
+        self._warmup_done_event = threading.Event()
+        self._warmup_done_event.set()
+        self._warmup_started = False
         cfg = config or load_config_fast()
         self._toolbar_cache = ToolbarStatusCache(host=cfg.ollama_host, interval_s=15.0)
         anim_on = bool(getattr(cfg, "animation", True)) and sys.stdin.isatty() and sys.stdout.isatty()
@@ -842,7 +845,10 @@ class InteractiveSession:
         """Warm the configured Ollama model in a background thread (silent on failure)."""
         cfg = self._explicit_config or load_config_fast()
         if (cfg.provider or "ollama").lower().strip() != "ollama":
+            self._warmup_done_event.set()
             return
+        self._warmup_started = True
+        self._warmup_done_event.clear()
         self._toolbar_cache.set_warmup_status("warming")
 
         def _bg_warmup() -> None:
@@ -854,10 +860,12 @@ class InteractiveSession:
                     embed_model=cfg.embed_model,
                     host=cfg.ollama_host,
                 )
-                ok = prov.warmup(keep_alive=getattr(cfg, "keep_alive", "30m"), timeout=6.0)
+                ok = prov.warmup(keep_alive=getattr(cfg, "keep_alive", "30m"), timeout=120.0)
                 self._toolbar_cache.set_warmup_status("ready" if ok else "")
             except Exception:
                 self._toolbar_cache.set_warmup_status("")
+            finally:
+                self._warmup_done_event.set()
 
         t = threading.Thread(target=_bg_warmup, daemon=True, name="spark-model-warmup")
         t.start()
@@ -1669,6 +1677,8 @@ class InteractiveSession:
                 if not f_pos:
                     self.console.print('[yellow]Usage:[/yellow] /form "<topic>" ...')
                     return True
+                if f_pos[0].lower() == "build" and len(f_pos) >= 2:
+                    f_pos = f_pos[1:]
                 form_cmd(
                     topic=" ".join(f_pos),
                     questions=f_questions,
@@ -2177,9 +2187,16 @@ class InteractiveSession:
 
     def handle_task_input(self, line: str) -> bool:
         """Treat non-slash input as a browser task or URL + task (supports trailing ` &` for background)."""
-        from spark_cli.main import run_task
+        from spark_cli.main import _run_async, run_task
+        from spark_cli.recipes.registry import parse_google_form_command_flags, strip_leading_spark_command
 
-        raw_stripped = line.strip()
+        if self._warmup_started and not self._warmup_done_event.is_set():
+            self.console.print("[dim]⏳ Waiting for local model warm-up to finish...[/dim]")
+            self._warmup_done_event.wait(timeout=45.0)
+
+        raw_stripped = strip_leading_spark_command(line.strip())
+        if not raw_stripped:
+            return True
         if raw_stripped.endswith(" &") or raw_stripped == "&":
             bg_body = raw_stripped[:-2].strip() if raw_stripped.endswith(" &") else ""
             if bg_body:
@@ -2188,6 +2205,62 @@ class InteractiveSession:
 
         tokens = _split_tokens(raw_stripped)
         if not tokens:
+            return True
+
+        # Preserve explicit `form build "<topic>" --questions 5 --yes` / `form "<topic>"` flags cleanly
+        form_parsed = parse_google_form_command_flags(raw_stripped)
+        if form_parsed is not None:
+            from spark_cli.config import load_config
+            from spark_cli.providers.factory import get_provider
+            from spark_cli.recipes.forms.google_form import GoogleFormRecipe
+            from spark_cli.recipes.runner import try_route_and_run_recipe
+
+            f_headless: Optional[bool] = None
+            f_profile: Optional[str] = None
+            f_no_dashboard = False
+            f_yolo = False
+            f_yes = bool(form_parsed.get("yes", False))
+            for i, tok in enumerate(tokens):
+                if tok == "--headless":
+                    f_headless = True
+                elif tok == "--show":
+                    f_headless = False
+                elif tok == "--no-dashboard":
+                    f_no_dashboard = True
+                elif tok == "--yolo":
+                    f_yolo = True
+                elif tok in ("--yes", "-y"):
+                    f_yes = True
+                elif tok == "--profile" and i + 1 < len(tokens):
+                    f_profile = tokens[i + 1]
+
+            cfg_now = self._explicit_config or load_config()
+            prov = get_provider(cfg_now)
+            self._animator.set_state("running", reset_timer=True)
+            self._animator.start()
+            try:
+                res = _run_async(
+                    try_route_and_run_recipe(
+                        task=raw_stripped,
+                        url=None,
+                        provider=prov,
+                        config=cfg_now,
+                        console=self.console,
+                        headless=f_headless,
+                        yolo=f_yolo,
+                        yes=f_yes,
+                        profile=f_profile,
+                        no_dashboard=f_no_dashboard,
+                        input_fn=self._get_confirm_input_fn(),
+                    )
+                )
+                self._animator.set_state("done" if (res and res.success) else "error")
+            except (typer.Exit, SystemExit):
+                self._animator.set_state("done")
+            except KeyboardInterrupt:
+                self._animator.set_state("idle")
+            finally:
+                self._animator.stop()
             return True
 
         positional: list[str] = []
@@ -2313,8 +2386,11 @@ class InteractiveSession:
         confirm_reader = self._get_confirm_input_fn()
         with interactive_allowlist_prompt_scope(True):
             if not stripped.startswith("/"):
+                stripped_no_spark = line.strip()
+                if stripped_no_spark.lower().startswith("spark "):
+                    stripped_no_spark = stripped_no_spark[6:].strip()
                 expanded, ok = resolve_at_file_mentions(
-                    stripped, self.console, input_fn=confirm_reader
+                    stripped_no_spark, self.console, input_fn=confirm_reader
                 )
                 if not ok:
                     return True

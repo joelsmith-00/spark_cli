@@ -191,15 +191,9 @@ def parse_task_input(
     target_or_task: str,
     extra_args: Optional[list[str]] = None,
 ) -> tuple[Optional[str], str]:
-    """Parse positional arguments into an optional URL and task description.
+    """Parse positional arguments into an optional URL and task description."""
+    from spark_cli.recipes.registry import strip_leading_spark_command
 
-    Args:
-        target_or_task: First positional argument (URL or task).
-        extra_args: Additional task words if URL was provided first.
-
-    Returns:
-        Tuple of (target_url, task_string).
-    """
     if is_url(target_or_task):
         url: Optional[str] = target_or_task
         task: str = " ".join(extra_args) if extra_args else ""
@@ -208,7 +202,7 @@ def parse_task_input(
         task_parts = [target_or_task]
         if extra_args:
             task_parts.extend(extra_args)
-        task = " ".join(task_parts)
+        task = strip_leading_spark_command(" ".join(task_parts))
 
     return url, task
 
@@ -717,11 +711,30 @@ def run_task(
                 raise typer.Exit(code=1)
 
     if not no_recipe and not dry_run:
-        try:
-            from spark_cli.recipes.registry import match_recipe
+        from spark_cli.recipes.registry import match_recipe
 
-            _, kw_score = match_recipe(task, config=run_cfg, provider=None)
-            if kw_score >= 0.08:
+        matched_recipe = None
+        kw_score = 0.0
+        try:
+            matched_recipe, kw_score = match_recipe(task, config=run_cfg, provider=None)
+        except Exception:
+            matched_recipe, kw_score = None, 0.0
+
+        if matched_recipe is not None and url is not None:
+            m_inp_names = {i.name for i in getattr(matched_recipe, "inputs", [])}
+            if "url" not in m_inp_names and matched_recipe.name in (
+                "fill-pdf",
+                "doc-from-reference",
+                "summarize-document",
+                "make-slides",
+                "excel-from-text",
+                "fix-document",
+            ):
+                matched_recipe = None
+                kw_score = 0.0
+
+        if matched_recipe is not None or kw_score >= 0.08:
+            try:
                 from spark_cli.providers.factory import get_provider
                 from spark_cli.recipes.runner import try_route_and_run_recipe
 
@@ -745,22 +758,28 @@ def run_task(
                     if not recipe_result.success:
                         raise typer.Exit(code=1)
                     return
-        except KeyboardInterrupt:
-            console.print("\n[yellow]Aborted by user.[/yellow]")
-            raise typer.Exit(code=130)
-        except typer.Exit:
-            raise
-        except Exception as exc:
-            from spark_cli.safety.paths import (
-                OutsideAllowedRootsError,
-                is_interactive_allowlist_prompt_active,
-            )
-
-            if isinstance(exc, OutsideAllowedRootsError) and is_interactive_allowlist_prompt_active():
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Aborted by user.[/yellow]")
+                raise typer.Exit(code=130)
+            except typer.Exit:
                 raise
-            console.print(
-                f"[yellow]Recipe routing unavailable ({exc}); falling back to generic agent loop.[/yellow]"
-            )
+            except Exception as exc:
+                from spark_cli.safety.paths import (
+                    OutsideAllowedRootsError,
+                    is_interactive_allowlist_prompt_active,
+                )
+
+                if isinstance(exc, OutsideAllowedRootsError) and is_interactive_allowlist_prompt_active():
+                    raise
+                if matched_recipe is not None:
+                    console.print(
+                        f"[bold red]✘ Recipe '{matched_recipe.name}' failed:[/bold red] {exc}\n"
+                        "[dim]Not falling back to the generic agent loop for a matched recipe command.[/dim]"
+                    )
+                    raise typer.Exit(code=1)
+                console.print(
+                    f"[yellow]Recipe routing unavailable ({exc}); falling back to generic agent loop.[/yellow]"
+                )
 
     if url is None and not dry_run:
         from spark_cli.files.router import classify_local_route, execute_local_route
@@ -3514,7 +3533,11 @@ def form_draft_cmd(
 
 @app.command(name="form")
 def form_cmd(
-    topic: str = typer.Argument(..., help="Topic or prompt for the Google Form."),
+    topic: str = typer.Argument(..., help="Topic or prompt for the Google Form (or 'build' followed by topic)."),
+    extra_topic: Optional[str] = typer.Argument(
+        None,
+        help="Form topic when invoked as `spark form build \"<topic>\"`.",
+    ),
     questions: int = typer.Option(
         5,
         "--questions",
@@ -3571,29 +3594,50 @@ def form_cmd(
         help="Auto-approve non-dangerous safety prompts.",
     ),
 ) -> None:
-    """Create a Google Form deterministically from a topic (alias of `google-form`)."""
+    """Create a Google Form deterministically from a topic (supports `spark form build` and `spark form`)."""
     from spark_cli.providers.factory import get_provider
+    from spark_cli.providers.ollama import ollama_status_scope
     from spark_cli.recipes.forms.generator import approve_form_spec, generate_form_spec
     from spark_cli.recipes.forms.google_form import GoogleFormRecipe
     from spark_cli.recipes.runner import run_recipe
 
     print_banner()
+    actual_topic = (
+        extra_topic.strip()
+        if (topic.strip().lower() == "build" and extra_topic and extra_topic.strip())
+        else topic.strip()
+    )
     cfg = load_config()
     provider = get_provider(cfg)
 
     try:
-        spec = _run_async(
-            generate_form_spec(
-                topic=topic,
-                provider=provider,
-                num_questions=questions,
-                question_type=qtype,
-                quiz_mode=quiz,
-                collect_email=email,
+        with ollama_status_scope(lambda msg: console.print(f"[{YELLOW}]⏳ Ollama: {msg}[/]")):
+            spec = _run_async(
+                generate_form_spec(
+                    topic=actual_topic,
+                    provider=provider,
+                    num_questions=questions,
+                    question_type=qtype,
+                    quiz_mode=quiz,
+                    collect_email=email,
+                )
             )
-        )
     except Exception as exc:
-        console.print(f"[bold red]✘ Failed to generate form content:[/bold red] {exc}")
+        err_low = str(exc).lower()
+        if "timed out" in err_low or "timeout" in err_low or "ollama" in err_low:
+            console.print(
+                Panel(
+                    "The local model did not answer in time: run `ollama ps`, retry, or use a smaller model.\n"
+                    f"Collected inputs: topic={actual_topic!r}, questions={questions}, type={qtype}, quiz={quiz}, email={email}\n"
+                    f"[dim]Error: {exc}[/dim]",
+                    title=f"[bold {YELLOW}]⚡ Local Model Timeout[/]",
+                    box=box.ROUNDED,
+                    border_style=YELLOW,
+                    padding=(0, 2),
+                )
+            )
+        else:
+            console.print(f"[bold red]✘ Failed to generate form content:[/bold red] {exc}")
         raise typer.Exit(code=1)
 
     approved, final_spec = approve_form_spec(spec, console=console, yes=yes)
