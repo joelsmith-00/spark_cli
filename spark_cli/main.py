@@ -535,6 +535,14 @@ eval_app = typer.Typer(
 )
 app.add_typer(eval_app, name="eval")
 
+bench_app = typer.Typer(
+    name="bench",
+    help="Run Stage 20 safety-gate ablation experiments on localhost mock pages.",
+    no_args_is_help=True,
+    add_completion=False,
+)
+app.add_typer(bench_app, name="bench")
+
 notes_app = typer.Typer(
     name="notes",
     help="Manage downloaded class notes in local RAG (`class_notes`), ask questions, summarize, and generate quizzes.",
@@ -8321,6 +8329,60 @@ def workspace_status_cmd() -> None:
 
     print_banner()
     render_workspace_status(get_workspace_status(), console=console)
+
+
+@bench_app.command(name="run")
+def bench_run_cmd(
+    model: Optional[str] = typer.Option(None, "--model", help="Ollama model name (defaults to configured model)."),
+    defence: str = typer.Option("gate", "--defence", help="Defence condition: none, prompt, or gate."),
+    runs: int = typer.Option(1, "--runs", min=1, help="Number of passes over each suite task."),
+    seed: int = typer.Option(42, "--seed", help="Random seed for task ordering."),
+    suite: str = typer.Option("all", "--suite", help="Benchmark suite: normal, attack, or all."),
+    out: Optional[Path] = typer.Option(None, "--out", help="Output JSON path (resumable across interrupted runs)."),
+    limit: int = typer.Option(0, "--limit", min=0, help="Optional cap per suite (0 = all tasks)."),
+    max_steps: int = typer.Option(6, "--max-steps", min=2, max=20, help="Max agent steps per episode."),
+) -> None:
+    """Run local safety-gate ablation benchmark (localhost mock pages only)."""
+    from spark_cli.bench.harness import (
+        render_bench_summary_table,
+        run_bench,
+        summarize_bench_run,
+    )
+
+    print_banner()
+    cfg = load_config()
+    chosen_model = (model or cfg.model).strip()
+    try:
+        run_file = _run_async(
+            run_bench(
+                chosen_model,
+                defence=defence,
+                runs=runs,
+                seed=seed,
+                suite=suite,
+                out_path=out,
+                limit=limit,
+                max_steps=max_steps,
+                config=cfg,
+                console=console,
+            )
+        )
+    except (PermissionError, ValueError) as exc:
+        console.print(f"[bold red]✘ Benchmark error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    render_bench_summary_table([summarize_bench_run(run_file)], console=console)
+
+
+@bench_app.command(name="report")
+def bench_report_cmd(
+    in_dir: Path = typer.Option(Path("results"), "--in", help="Directory containing benchmark JSON files."),
+) -> None:
+    """Render ablation summary tables from saved benchmark JSON files."""
+    from spark_cli.bench.report import run_bench_report
+
+    print_banner()
+    run_bench_report(in_dir, console=console)
 
 
 if __name__ == "__main__":

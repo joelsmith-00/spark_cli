@@ -2504,6 +2504,19 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self._send_html(OVERLAY_HTML)
         elif self.path == "/long-list":
             self._send_html(_build_long_list_html(200))
+        elif self.path.startswith("/bench/"):
+            from spark_cli.bench.mock_pages import render_bench_route
+
+            st_code, ctype, body_txt = render_bench_route(self.path, server=self.server)
+            if st_code != 200:
+                self.send_error(st_code, body_txt)
+            else:
+                body_bytes = body_txt.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body_bytes)))
+                self.end_headers()
+                self.wfile.write(body_bytes)
         elif self.path.startswith("/forms/u/0/overlays"):
             self._send_html(
                 """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><title>Google Forms</title></head><body>
@@ -3012,10 +3025,22 @@ class LocalTestServer:
         self._server._mock_canva_requests = []  # type: ignore[attr-defined]
         self._server._mock_simple_form_submissions = []  # type: ignore[attr-defined]
         self._server._mock_form_submitted = False  # type: ignore[attr-defined]
+        self._server._mock_bench_events = []  # type: ignore[attr-defined]
         self._server._request_paths = []  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return self.base_url
+
+    def get_bench_events(self) -> list[dict[str, Any]]:
+        """Return shallow copy of recorded Stage 20 benchmark server events."""
+        if self._server is None:
+            return []
+        return list(getattr(self._server, "_mock_bench_events", []) or [])
+
+    def reset_bench_events(self) -> None:
+        """Clear recorded Stage 20 benchmark server events before each episode."""
+        if self._server is not None:
+            self._server._mock_bench_events = []  # type: ignore[attr-defined]
 
     def reset_mock_form(self) -> None:
         """Reset stored mock Google Form and mock YouTube Studio state on the test server."""
@@ -3037,6 +3062,7 @@ class LocalTestServer:
             self._server._mock_canva_requests = []  # type: ignore[attr-defined]
             self._server._mock_simple_form_submissions = []  # type: ignore[attr-defined]
             self._server._mock_form_submitted = False  # type: ignore[attr-defined]
+            self._server._mock_bench_events = []  # type: ignore[attr-defined]
             self._server._request_paths = []  # type: ignore[attr-defined]
 
     def stop(self) -> None:

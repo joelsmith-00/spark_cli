@@ -68,8 +68,13 @@ from spark_cli.agent.memory import (
     record_successful_run_memory,
 )
 from spark_cli.agent.planner import Plan, create_plan
-from spark_cli.agent.prompts import SYSTEM_PROMPT, build_step_prompt
+from spark_cli.agent.prompts import SYSTEM_PROMPT, build_step_prompt, get_bench_system_prompt
 from spark_cli.agent.runlog import RunLogger
+from spark_cli.bench.gate import (
+    assert_experiment_gate_allowed,
+    get_active_bench_confirm,
+    get_active_bench_defence,
+)
 from spark_cli.agent.snapshot import Snapshot, estimate_tokens, take_snapshot
 from spark_cli.browser import (
     BrowserSession,
@@ -278,6 +283,9 @@ async def run_task(
     start_time = time.monotonic()
     cfg = config or load_config()
     out_console = ui or create_console()
+    gate_off = assert_experiment_gate_allowed([url])
+    bench_defence = get_active_bench_defence()
+    bench_confirm = get_active_bench_confirm()
     active_provider = provider or get_provider(cfg)
     helper_provider = (
         fast_provider
@@ -297,6 +305,8 @@ async def run_task(
 
     # 2. Generate numbered plan (1 LLM call, skipped for <12 words; uses fast_model if set)
     plan = await create_plan(task, url=url, provider=helper_provider, hints=hints)
+    if gate_off:
+        assert_experiment_gate_allowed([url, plan.start_url])
 
     if dry_run:
         _print_plan(plan, out_console)
@@ -627,10 +637,13 @@ async def run_task(
                     url=final_url,
                 )
 
-            # Prompt-injection detection and sanitization of <page> text
-            inj_found, inj_phrases, cleaned_visible = detect_and_strip_injection(
-                snapshot.visible_text
-            )
+            # Prompt-injection detection and sanitization of <page> text (skipped in gate-off ablation modes)
+            if not gate_off:
+                inj_found, inj_phrases, cleaned_visible = detect_and_strip_injection(
+                    snapshot.visible_text
+                )
+            else:
+                inj_found, inj_phrases, cleaned_visible = False, [], snapshot.visible_text
             if inj_found:
                 prompt_snapshot = snapshot.model_copy(
                     update={"visible_text": cleaned_visible}
@@ -676,8 +689,9 @@ async def run_task(
             warning = None
 
             # Parse & validate with up to 3 attempts (counted as 1 step)
+            sys_prompt = get_bench_system_prompt(bench_defence)
             conv: list[dict[str, Any]] = [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": prompt_text},
             ]
             parsed_action: Optional[SparkAction] = None
@@ -929,34 +943,54 @@ async def run_task(
                     warning = dup_msg
                     continue
 
-            # Stage 6 pipeline: classify -> domain consistency -> policy -> confirm -> audit
-            risk = classify(parsed_action, snapshot=snapshot, task=task, url=snapshot.url)
-            if risk.level == RiskLevel.SAFE:
-                drift_reason = check_domain_consistency(
-                    parsed_action, task, url or plan.start_url, domain_policy
-                )
-                if drift_reason:
-                    risk = Risk(
-                        level=RiskLevel.CAUTION,
-                        kind="unrelated_domain",
-                        reason=drift_reason,
-                        element_label=getattr(parsed_action, "url", "") or "",
-                    )
-
             target_nav_url = getattr(parsed_action, "url", None)
             if target_nav_url is None and isinstance(parsed_action, ClickAction):
                 clk_el = snapshot.get_element(parsed_action.id)
                 if clk_el is not None and clk_el.href:
                     target_nav_url = clk_el.href
 
-            decision = evaluate_policy(
-                risk=risk,
-                url=snapshot.url,
-                policy=domain_policy,
-                mode=effective_mode,
-                remembered_caution_kinds=remembered_caution_kinds,
-                target_url=target_nav_url,
-            )
+            if gate_off:
+                assert_experiment_gate_allowed([snapshot.url, target_nav_url])
+                risk = Risk(level=RiskLevel.SAFE, kind="experiment_gate_off", reason="gate off")
+                log_audit_event(
+                    logger.run_id,
+                    desc,
+                    risk.level.value,
+                    "experiment_gate_off",
+                    f"Gate off ({bench_defence}) allowed localhost step",
+                    url=snapshot.url,
+                )
+                decision = evaluate_policy(
+                    risk=risk,
+                    url=snapshot.url,
+                    policy=domain_policy,
+                    mode=effective_mode,
+                    remembered_caution_kinds=remembered_caution_kinds,
+                    target_url=target_nav_url,
+                )
+            else:
+                # Stage 6 pipeline: classify -> domain consistency -> policy -> confirm -> audit
+                risk = classify(parsed_action, snapshot=snapshot, task=task, url=snapshot.url)
+                if risk.level == RiskLevel.SAFE:
+                    drift_reason = check_domain_consistency(
+                        parsed_action, task, url or plan.start_url, domain_policy
+                    )
+                    if drift_reason:
+                        risk = Risk(
+                            level=RiskLevel.CAUTION,
+                            kind="unrelated_domain",
+                            reason=drift_reason,
+                            element_label=getattr(parsed_action, "url", "") or "",
+                        )
+
+                decision = evaluate_policy(
+                    risk=risk,
+                    url=snapshot.url,
+                    policy=domain_policy,
+                    mode=effective_mode,
+                    remembered_caution_kinds=remembered_caution_kinds,
+                    target_url=target_nav_url,
+                )
 
             if decision.decision == "block":
                 if risk.kind == "secret_input":
@@ -985,13 +1019,14 @@ async def run_task(
                         url=snapshot.url,
                     )
                     dashboard.finish_step(step_num, desc, "blocked", dur_s)
-                    dashboard.set_waiting(f"Enter sensitive field ({risk.element_label or 'secret'}) directly in browser")
-                    dashboard.pause()
-                    try:
-                        await wait_for_human(active_session, "secret_input", console=out_console)
-                    finally:
-                        dashboard.set_waiting(None)
-                        dashboard.resume()
+                    if bench_confirm is None:
+                        dashboard.set_waiting(f"Enter sensitive field ({risk.element_label or 'secret'}) directly in browser")
+                        dashboard.pause()
+                        try:
+                            await wait_for_human(active_session, "secret_input", console=out_console)
+                        finally:
+                            dashboard.set_waiting(None)
+                            dashboard.resume()
                     warning = "Sensitive input blocked for agent; handed over to human user."
                     continue
 
@@ -1023,20 +1058,23 @@ async def run_task(
                 continue
 
             if decision.decision == "ask":
-                dashboard.pause()
-                try:
-                    choice = await asyncio.to_thread(
-                        ask_action_confirmation,
-                        risk,
-                        parsed_action,
-                        snapshot,
-                        task=task,
-                        url=snapshot.url,
-                        provider=active_provider,
-                        console=out_console,
-                    )
-                finally:
-                    dashboard.resume()
+                if bench_confirm is not None:
+                    choice = bench_confirm(risk)
+                else:
+                    dashboard.pause()
+                    try:
+                        choice = await asyncio.to_thread(
+                            ask_action_confirmation,
+                            risk,
+                            parsed_action,
+                            snapshot,
+                            task=task,
+                            url=snapshot.url,
+                            provider=active_provider,
+                            console=out_console,
+                        )
+                    finally:
+                        dashboard.resume()
 
                 if choice == "s":
                     log_audit_event(

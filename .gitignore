@@ -42,6 +42,7 @@ models/
 *.pth
 outputs/
 checkpoints/
+results/
 
 # IDE & Editor files
 .vscode/
