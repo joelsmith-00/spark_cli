@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="106" height="22" role="img" aria-label="python: 3.11+">
+  <title>python: 3.11+</title>
+  <linearGradient id="s" x2="0" y2="100%">
+    <stop offset="0" stop-color="#ffffff" stop-opacity=".12"/>
+    <stop offset="1" stop-opacity=".08"/>
+  </linearGradient>
+  <clipPath id="r">
+    <rect width="106" height="22" rx="4" fill="#ffffff"/>
+  </clipPath>
+  <g clip-path="url(#r)">
+    <rect width="56" height="22" fill="#1F2937"/>
+    <rect x="56" width="50" height="22" fill="#3D7BFF"/>
+    <rect width="106" height="22" fill="url(#s)"/>
+  </g>
+  <g fill="#ffffff" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="600">
+    <text x="28.0" y="15" fill="#E5E7EB">python</text>
+    <text x="81.0" y="15" fill="#FFFFFF">3.11+</text>
+  </g>
+</svg>

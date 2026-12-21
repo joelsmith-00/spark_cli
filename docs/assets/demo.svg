@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 390" width="880" height="390" role="img" aria-label="Spark CLI animated terminal demo across three fake workflows">
+  <title>Spark CLI Interactive Session Demo (Forms, Letters, Paper Layout)</title>
+  <defs>
+    <linearGradient id="term-hdr" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="logo-g" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFD500"/>
+      <stop offset="100%" stop-color="#FF8A00"/>
+    </linearGradient>
+  </defs>
+  <style>
+    .mono { font: 500 13.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #E2E8F0; }
+    .dim { font: 500 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94A3B8; }
+    .bold-gold { font: 700 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: url(#logo-g); }
+    .blue { fill: #60A5FA; }
+    .green { fill: #4ADE80; }
+    .amber { fill: #FBBF24; }
+    .cyan { fill: #22D3EE; }
+
+    @keyframes scene1 {
+      0%, 30% { opacity: 1; }
+      33%, 97% { opacity: 0; }
+      100% { opacity: 1; }
+    }
+    @keyframes scene2 {
+      0%, 32% { opacity: 0; }
+      35%, 63% { opacity: 1; }
+      66%, 100% { opacity: 0; }
+    }
+    @keyframes scene3 {
+      0%, 65% { opacity: 0; }
+      68%, 96% { opacity: 1; }
+      99%, 100% { opacity: 0; }
+    }
+    @keyframes sweepBar {
+      0% { width: 40px; }
+      30% { width: 780px; }
+      33% { width: 40px; }
+      63% { width: 780px; }
+      66% { width: 40px; }
+      96% { width: 780px; }
+      100% { width: 40px; }
+    }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 0.35; }
+      50% { opacity: 1; }
+    }
+    .s1 { animation: scene1 9s ease-in-out infinite; }
+    .s2 { animation: scene2 9s ease-in-out infinite; opacity: 0; }
+    .s3 { animation: scene3 9s ease-in-out infinite; opacity: 0; }
+    .pbar { animation: sweepBar 9s linear infinite; }
+    .cursor { animation: pulseDot 0.9s steps(2, start) infinite; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .s1 { animation: none; opacity: 1; }
+      .s2, .s3 { animation: none; opacity: 0; }
+      .pbar { animation: none; width: 780px; }
+      .cursor { animation: none; opacity: 1; }
+    }
+  </style>
+
+  <!-- Terminal frame -->
+  <rect width="880" height="390" rx="14" fill="#0B101B" stroke="#334155" stroke-width="1.5"/>
+  <path d="M1,15 Q1,1 15,1 L865,1 Q879,1 879,15 L879,40 L1,40 Z" fill="url(#term-hdr)"/>
+  <line x1="1" y1="40" x2="879" y2="40" stroke="#1E293B" stroke-width="1"/>
+  <circle cx="22" cy="20" r="5.5" fill="#EF4444"/>
+  <circle cx="40" cy="20" r="5.5" fill="#F59E0B"/>
+  <circle cx="58" cy="20" r="5.5" fill="#22C55E"/>
+  <text x="440" y="25" text-anchor="middle" class="dim">spark — interactive session (offline local model · qwen2.5:3b-instruct)</text>
+
+  <!-- Header banner inside terminal -->
+  <text x="24" y="68" class="dim">Spark v1.1.0 · ~/workspace · git:(main)</text>
+  <text x="24" y="92" class="bold-gold">SPARK</text>
+  <text x="82" y="92" class="dim">  ● Model: qwen2.5:3b-instruct (local)   ● Safety: normal   ● Ollama ready</text>
+
+  <!-- Input box chrome -->
+  <rect x="24" y="106" width="832" height="44" rx="8" fill="#0F172A" stroke="#3D7BFF" stroke-width="1.5"/>
+
+  <!-- SCENE 1: Google Form Builder -->
+  <g class="s1">
+    <text x="40" y="133" class="mono"><tspan class="blue">❯ </tspan>spark form build "Spark Test - Workshop Feedback" --questions 3 --yes</text>
+    <rect x="640" y="121" width="8" height="16" fill="#FFD500" class="cursor"/>
+
+    <text x="24" y="178" class="mono"><tspan class="cyan">Using recipe:</tspan> google-form   <tspan class="dim">[Flow 1/3 · Structured Quiz / Form]</tspan></text>
+    <rect x="24" y="192" width="832" height="122" rx="8" fill="#111827" stroke="#1E293B"/>
+    <text x="40" y="218" class="dim">  [1/6] Open Forms home &amp; dismiss onboarding overlays ............ done (3.2s)</text>
+    <text x="40" y="240" class="dim">  [2/6] Set title &amp; add 3 verified questions ..................... done (14.8s)</text>
+    <text x="40" y="262" class="dim">  [3/6] Publish &amp; verify responder preview (read-only) ........... done (4.1s)</text>
+    <text x="40" y="294" class="mono"><tspan class="green">✔ Built Form:</tspan> "Spark Test - Workshop Feedback" · 3 questions · saved to cleanup list</text>
+  </g>
+
+  <!-- SCENE 2: Formal Letter in Google Docs -->
+  <g class="s2">
+    <text x="40" y="133" class="mono"><tspan class="blue">❯ </tspan>write a leave letter to my MD for 15 and 16 December because of fever</text>
+    <rect x="650" y="121" width="8" height="16" fill="#FFD500" class="cursor"/>
+
+    <text x="24" y="178" class="mono"><tspan class="cyan">Using recipe:</tspan> google-doc-letter   <tspan class="dim">[Flow 2/3 · Formal Letter + Export]</tspan></text>
+    <rect x="24" y="192" width="832" height="122" rx="8" fill="#111827" stroke="#1E293B"/>
+    <text x="40" y="218" class="dim">  Draft approved: To Managing Director · Dates: 15 Dec - 16 Dec 2026 [y/e/r/n]: <tspan class="green">y</tspan></text>
+    <text x="40" y="240" class="dim">  [1/9] Create doc, set title &amp; write letter body ................ done (19.4s)</text>
+    <text x="40" y="262" class="dim">  [8/9] Export &amp; verify .docx + .pdf lines ....................... done (Exact match)</text>
+    <text x="40" y="294" class="mono"><tspan class="green">✔ Saved:</tspan> ~/Documents/SparkLetters/Spark Test - Leave Letter - 15 Dec 2026.docx (+ .pdf)</text>
+  </g>
+
+  <!-- SCENE 3: Two-Column Research Paper & File Search -->
+  <g class="s3">
+    <text x="40" y="133" class="mono"><tspan class="blue">❯ </tspan>spark paper --ref @papers/ieee_sample.pdf --docs</text>
+    <rect x="515" y="121" width="8" height="16" fill="#FFD500" class="cursor"/>
+
+    <text x="24" y="178" class="mono"><tspan class="cyan">Using recipe:</tspan> google-doc-paper   <tspan class="dim">[Flow 3/3 · 2-Col Paper &amp; Fidelity Check]</tspan></text>
+    <rect x="24" y="192" width="832" height="122" rx="8" fill="#111827" stroke="#1E293B"/>
+    <text x="40" y="218" class="dim">  Format summary: 2 columns · Times-like 10pt · 1x1 blank figure frame (zero text copied)</text>
+    <text x="40" y="240" class="dim">  Guided content collected per section · local safety &amp; allowlist checks: <tspan class="green">PASS</tspan></text>
+    <text x="40" y="262" class="dim">  Verified: 2-col XML=yes · 1 figure table · References intact · SSIM=0.86</text>
+    <text x="40" y="294" class="mono"><tspan class="green">✔ Paper ready:</tspan> Spark Test - Guided Paper Build.docx + .pdf (side-by-side preview saved)</text>
+  </g>
+
+  <!-- Live progress sweep bar + status toolbar -->
+  <rect x="24" y="330" width="832" height="5" rx="2.5" fill="#1E293B"/>
+  <rect x="24" y="330" width="120" height="5" rx="2.5" fill="url(#logo-g)" class="pbar"/>
+
+  <rect x="1" y="352" width="878" height="37" rx="0" fill="#0F172A"/>
+  <line x1="1" y1="352" x2="879" y2="352" stroke="#1E293B" stroke-width="1"/>
+  <text x="24" y="375" class="dim">~/workspace (main)   │   <tspan class="green">●</tspan> ollama ready · safety: normal   │   qwen2.5:3b-instruct · queue 0</text>
+</svg>

@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 220" width="920" height="220" role="img" aria-label="Spark CLI light banner">
+  <title>Spark CLI — Local-first browser, document, file-index, and productivity assistant</title>
+  <defs>
+    <linearGradient id="bg-light" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </linearGradient>
+    <linearGradient id="spark-grad-l" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#CC6A00"/>
+      <stop offset="55%" stop-color="#E67700"/>
+      <stop offset="100%" stop-color="#B34700"/>
+    </linearGradient>
+    <linearGradient id="accent-line-l" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF8A00" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#FF8A00" stop-opacity="0.9"/>
+      <stop offset="65%" stop-color="#3D7BFF" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#3D7BFF" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow-orb-l" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFAE00" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFAE00" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <style>
+    .title { font: 800 46px/1.1 system-ui, -apple-system, Segoe UI, sans-serif; letter-spacing: 2px; }
+    .sub { font: 500 17px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; fill: #334155; }
+    .chip-txt { font: 600 12px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #1E293B; }
+    @keyframes pulseGlow {
+      0%, 100% { opacity: 0.65; transform: scale(0.98); }
+      50% { opacity: 1; transform: scale(1.04); }
+    }
+    @keyframes sweepLine {
+      0% { transform: translateX(-140px); opacity: 0.35; }
+      50% { transform: translateX(0px); opacity: 1; }
+      100% { transform: translateX(140px); opacity: 0.35; }
+    }
+    @keyframes dotBlink {
+      0%, 100% { opacity: 0.45; }
+      50% { opacity: 1; }
+    }
+    .bolt { transform-origin: 96px 104px; animation: pulseGlow 2.8s ease-in-out infinite; }
+    .sweep { animation: sweepLine 4.5s ease-in-out infinite; }
+    .dot1 { animation: dotBlink 2.2s ease-in-out infinite; }
+    .dot2 { animation: dotBlink 2.2s ease-in-out 0.6s infinite; }
+    .dot3 { animation: dotBlink 2.2s ease-in-out 1.2s infinite; }
+    @media (prefers-reduced-motion: reduce) {
+      .bolt, .sweep, .dot1, .dot2, .dot3 { animation: none; }
+    }
+  </style>
+
+  <rect width="920" height="220" rx="16" fill="url(#bg-light)" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <g stroke="#E2E8F0" stroke-width="1" opacity="0.7">
+    <line x1="60" y1="0" x2="60" y2="220"/>
+    <line x1="860" y1="0" x2="860" y2="220"/>
+    <line x1="0" y1="48" x2="920" y2="48"/>
+    <line x1="0" y1="172" x2="920" y2="172"/>
+  </g>
+
+  <circle cx="96" cy="106" r="64" fill="url(#glow-orb-l)" class="bolt"/>
+  <rect x="46" y="58" width="96" height="96" rx="22" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.5"/>
+  <g class="bolt">
+    <polygon points="103,68 74,111 94,111 86,144 119,100 98,100" fill="url(#spark-grad-l)"/>
+  </g>
+
+  <text x="168" y="102" class="title" fill="url(#spark-grad-l)">SPARK CLI</text>
+  <text x="170" y="132" class="sub">Local-first browser, document, file-index, and productivity agent</text>
+
+  <rect x="170" y="144" width="380" height="2.5" rx="1.25" fill="url(#accent-line-l)" class="sweep"/>
+
+  <g transform="translate(170, 162)">
+    <rect x="0" y="0" width="134" height="26" rx="13" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <circle cx="14" cy="13" r="3.5" fill="#16A34A" class="dot1"/>
+    <text x="24" y="17" class="chip-txt">Ollama Local AI</text>
+
+    <rect x="146" y="0" width="172" height="26" rx="13" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <circle cx="160" cy="13" r="3.5" fill="#2563EB" class="dot2"/>
+    <text x="172" y="17" class="chip-txt">Playwright + Office</text>
+
+    <rect x="330" y="0" width="136" height="26" rx="13" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <circle cx="344" cy="13" r="3.5" fill="#D97706" class="dot3"/>
+    <text x="356" y="17" class="chip-txt">Safety Gated</text>
+
+    <rect x="478" y="0" width="118" height="26" rx="13" fill="#FFF7ED" stroke="#F59E0B"/>
+    <text x="498" y="17" class="chip-txt" fill="#B34700">v1.1.0 · MIT</text>
+  </g>
+</svg>

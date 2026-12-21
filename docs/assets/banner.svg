@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 220" width="920" height="220" role="img" aria-label="Spark CLI banner">
+  <title>Spark CLI — Local-first browser, document, file-index, and productivity assistant</title>
+  <defs>
+    <linearGradient id="spark-grad-a" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFD500"/>
+      <stop offset="55%" stop-color="#FFAE00"/>
+      <stop offset="100%" stop-color="#FF8A00"/>
+    </linearGradient>
+    <linearGradient id="accent-a" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF8A00" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#3D7BFF" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#3D7BFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <style>
+    .bg { fill: #FFFFFF; stroke: #CBD5E1; }
+    .title { font: 800 46px/1.1 system-ui, -apple-system, Segoe UI, sans-serif; letter-spacing: 2px; fill: url(#spark-grad-a); }
+    .sub { font: 500 17px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; fill: #334155; }
+    .card { fill: #F8FAFC; stroke: #CBD5E1; }
+    .chip { fill: #F1F5F9; stroke: #CBD5E1; }
+    .chip-txt { font: 600 12px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #1E293B; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0B101B; stroke: #1F2937; }
+      .sub { fill: #CBD5E1; }
+      .card { fill: #111827; stroke: #334155; }
+      .chip { fill: #1E293B; stroke: #334155; }
+      .chip-txt { fill: #E2E8F0; }
+    }
+    @keyframes pulseBolt { 0%, 100% { opacity: 0.7; } 50% { opacity: 1; } }
+    .bolt { animation: pulseBolt 2.8s ease-in-out infinite; }
+    @media (prefers-reduced-motion: reduce) { .bolt { animation: none; } }
+  </style>
+  <rect class="bg" width="920" height="220" rx="16" stroke-width="1.5"/>
+  <rect class="card" x="46" y="58" width="96" height="96" rx="22" stroke-width="1.5"/>
+  <polygon class="bolt" points="103,68 74,111 94,111 86,144 119,100 98,100" fill="url(#spark-grad-a)"/>
+  <text x="168" y="102" class="title">SPARK CLI</text>
+  <text x="170" y="132" class="sub">Local-first browser, document, file-index, and productivity agent</text>
+  <rect x="170" y="144" width="380" height="2.5" rx="1.25" fill="url(#accent-a)"/>
+  <g transform="translate(170, 162)">
+    <rect class="chip" x="0" y="0" width="134" height="26" rx="13"/>
+    <circle cx="14" cy="13" r="3.5" fill="#22C55E"/>
+    <text x="24" y="17" class="chip-txt">Ollama Local AI</text>
+    <rect class="chip" x="146" y="0" width="172" height="26" rx="13"/>
+    <circle cx="160" cy="13" r="3.5" fill="#3D7BFF"/>
+    <text x="172" y="17" class="chip-txt">Playwright + Office</text>
+    <rect class="chip" x="330" y="0" width="136" height="26" rx="13"/>
+    <circle cx="344" cy="13" r="3.5" fill="#FFD500"/>
+    <text x="356" y="17" class="chip-txt">Safety Gated</text>
+  </g>
+</svg>
