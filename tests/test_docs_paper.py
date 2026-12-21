@@ -349,3 +349,105 @@ def test_google_doc_paper_fallback_to_stage15c_local_and_drive_import(
 
         items = list_created_items()
         assert any(it.get("item_id") == "mock-doc-imported" for it in items)
+        assert res.outputs.get("route_used") == "local-build-and-import"
+
+
+def test_google_doc_paper_dimension_picker_keyboard_never_clicks_squares(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real Docs dimension picker uses ArrowRight/Enter keyboard navigation, never clicks squares, and verifies table."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    ensure_spark_home()
+
+    ws = tmp_path / "ws_dp"
+    dl_dir = tmp_path / "DownloadsDp"
+    ws.mkdir()
+    dl_dir.mkdir()
+    add_allowed_root(str(ws))
+    add_allowed_root(str(dl_dir))
+
+    ref_pdf, _ = _make_fake_ieee_pdf(ws / "conf_ref.pdf")
+    project = _collect_fake_project(ws, ref_pdf)
+    cfg = load_config()
+    buf = StringIO()
+    con = Console(file=buf, force_terminal=False, no_color=True)
+
+    with LocalTestServer() as srv:
+        assert srv._server is not None
+        srv._server._mock_docs_fail_menu = "dim_picker"  # type: ignore[attr-defined]
+
+        async def _run() -> Any:
+            async with BrowserSession(
+                profile="test_docs_dimpicker",
+                headless=True,
+                downloads_dir=str(dl_dir),
+                config=cfg,
+            ) as sess:
+                return await execute_google_docs_paper(
+                    project,
+                    sess,
+                    docs_url=f"{srv.base_url}/docs/new?hl=en",
+                    dl_dir=dl_dir,
+                    config=cfg,
+                    ui=con,
+                    yes=True,
+                    allow_fallback_prompt=False,
+                )
+
+        res = asyncio.run(_run())
+        assert res.success is True, buf.getvalue()
+        doc_state = getattr(srv._server, "_mock_doc_state", {})
+        assert doc_state.get("picker_clicked") is not True
+        assert len(doc_state.get("tables") or []) >= 1
+        assert res.outputs.get("route_used") == "direct-google-docs"
+
+
+def test_google_doc_paper_table_verify_fails_3_attempts_triggers_local_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When 1x1 table verification fails across all 3 attempts, fallback [l] builds locally and imports to Drive."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    ensure_spark_home()
+
+    ws = tmp_path / "ws_tv"
+    dl_dir = tmp_path / "DownloadsTv"
+    ws.mkdir()
+    dl_dir.mkdir()
+    add_allowed_root(str(ws))
+    add_allowed_root(str(dl_dir))
+
+    ref_pdf, _ = _make_fake_ieee_pdf(ws / "conf_ref.pdf")
+    project = _collect_fake_project(ws, ref_pdf)
+    cfg = load_config()
+    buf = StringIO()
+    con = Console(file=buf, force_terminal=False, no_color=True)
+
+    with LocalTestServer() as srv:
+        assert srv._server is not None
+        srv._server._mock_docs_fail_menu = "table_verify"  # type: ignore[attr-defined]
+
+        async def _run() -> Any:
+            async with BrowserSession(
+                profile="test_docs_tblfail",
+                headless=True,
+                downloads_dir=str(dl_dir),
+                config=cfg,
+            ) as sess:
+                return await execute_google_docs_paper(
+                    project,
+                    sess,
+                    docs_url=f"{srv.base_url}/docs/new?hl=en",
+                    drive_url=f"{srv.base_url}/drive/u/0/my-drive?hl=en",
+                    dl_dir=dl_dir,
+                    config=cfg,
+                    ui=con,
+                    yes=True,
+                    input_fn=lambda _p: "l",
+                )
+
+        res = asyncio.run(_run())
+        assert res.success is True, buf.getvalue()
+        assert res.outputs.get("used_local_fallback") is True
+        assert res.outputs.get("route_used") == "local-build-and-import"

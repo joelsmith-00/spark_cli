@@ -127,15 +127,19 @@ def check_for_updates(
     fetch_fn: Optional[Callable[[str], dict[str, Any]]] = None,
 ) -> UpdateCheckResult:
     """Query latest GitHub release tag and compare against *current_version* cleanly."""
-    resolved_repo = normalize_github_repo_url(repo_url or resolve_repo_url())
-    if not resolved_repo or any(ph in resolved_repo for ph in _PLACEHOLDER_HOSTS):
-        return UpdateCheckResult(
-            current_version=current_version,
-            repo_url=resolved_repo,
-            note="Repository URL is still a placeholder; set origin remote or SPARK_REPO_URL to check GitHub releases.",
-        )
-
-    api_url = github_latest_release_api_url(resolved_repo)
+    api_override = os.environ.get("SPARK_UPDATE_API_URL", "").strip()
+    if api_override and api_override.startswith(("http://127.0.0.1:", "http://localhost:")):
+        api_url = api_override
+        resolved_repo = normalize_github_repo_url(repo_url) if repo_url else "https://example.invalid/spark_cli"
+    else:
+        resolved_repo = normalize_github_repo_url(repo_url or resolve_repo_url())
+        if not resolved_repo or any(ph in resolved_repo for ph in _PLACEHOLDER_HOSTS):
+            return UpdateCheckResult(
+                current_version=current_version,
+                repo_url=resolved_repo,
+                note="Repository URL is still a placeholder; set origin remote or SPARK_REPO_URL to check GitHub releases.",
+            )
+        api_url = github_latest_release_api_url(resolved_repo)
     fetcher = fetch_fn or _default_fetch_release
     payload = fetcher(api_url)
 

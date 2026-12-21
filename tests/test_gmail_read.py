@@ -332,3 +332,72 @@ def test_mail_cli_commands(
         )
         assert r_draft.exit_code == 0, r_draft.output
         assert "Terminal preview only" in r_draft.output
+
+
+def test_gmail_recipe_explain_ordinal_word_second_mail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`explain the second mail` routes to gmail-search and opens index 2 cleanly."""
+    from spark_cli.recipes.registry import extract_recipe_inputs, get_recipe_by_name, match_recipe
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    ensure_spark_home()
+    recipe, score = match_recipe("explain the second mail", provider=None)
+    assert recipe is not None and recipe.name == "gmail-search" and score >= 0.5
+    with LocalTestServer() as srv:
+        mail_url = f"{srv.base_url}/mail"
+        rec = get_recipe_by_name("gmail-search")
+        assert rec is not None
+        inp = asyncio.run(extract_recipe_inputs(rec, "explain the second mail", mail_url, FakeGmailProvider()))
+        inp["url"] = mail_url
+        out_con = Console(file=StringIO(), no_color=True)
+        async def _run() -> Any:
+            async with BrowserSession(headless=True, downloads_dir=str(tmp_path), config=load_config()) as sess:
+                return await rec.execute(inp, sess, out_con, provider=FakeGmailProvider())
+        res = asyncio.run(_run())
+        assert res.success is True
+        assert res.outputs.get("index") == 2
+
+
+def test_gmail_strips_unasked_operators_and_skips_sidebar_h2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Translator strips unrequested has:attachment/is:unread/newer_than; reader prefers h2.hP over sidebar <h2>Search</h2>."""
+    from spark_cli.mail.reader import _open_message_element, translate_nl_to_gmail_query
+    from spark_cli.providers.base import BaseProvider
+
+    _setup_mail_env(tmp_path, monkeypatch)
+
+    class HallucinatingOpProv(BaseProvider):
+        name = "fake-op"
+        supports_vision = False
+        def chat(self, messages, json_schema=None): return "Short summary"
+        def chat_json(self, messages, schema, temperature=0.0):
+            return json.dumps({"query": "has:attachment is:unread newer_than:7d exam"})
+        def embed(self, text): return [0.1] * 4
+
+    q = translate_nl_to_gmail_query("mails about exam", provider=HallucinatingOpProv())
+    assert q == "exam"
+
+    html_doc = """<!doctype html><html><body>
+      <nav><h2>Search</h2></nav>
+      <main role="main">
+        <div role="row" data-mail-id="m1"><span class="bog">Old Mail</span></div>
+        <div role="row" data-mail-id="m2"><span class="bog">Semester Exam Notice</span></div>
+        <h2 class="hP">Semester Exam Notice</h2>
+        <span class="gD">Controller</span><span class="g3">Dec 21</span>
+        <div class="a3s">Exams start next Monday.</div>
+      </main>
+    </body></html>"""
+
+    async def _open_check() -> dict[str, Any]:
+        async with BrowserSession(headless=True, downloads_dir=str(tmp_path), config=load_config()) as sess:
+            await sess.page.set_content(html_doc)
+            return await _open_message_element(sess, 2, url="about:blank", console=Console(file=StringIO(), no_color=True))
+
+    async def _noop_login(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    with patch("spark_cli.mail.reader._ensure_gmail_logged_in", side_effect=_noop_login):
+        msg = asyncio.run(_open_check())
+    assert msg["subject"] == "Semester Exam Notice"
+    assert "Exams start" in msg["body"]

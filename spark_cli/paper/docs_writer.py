@@ -246,26 +246,141 @@ async def _apply_heading_style_and_update(
             await _click_menu_path(page, ["Format", "Paragraph styles", "Update 'Heading 1' to match"], state=state)
 
 
+async def _count_editor_tables(page: Any) -> dict[str, int]:
+    """Count rendered/accessible tables and mock table markers currently in the Docs surface."""
+    try:
+        counts = await page.evaluate(
+            """() => {
+                const domTables = document.querySelectorAll(
+                    'table, [role="table"], .kix-table-renderer, .mock-fig-table, .goog-dimension-picker-inserted'
+                ).length;
+                const ed = document.querySelector(
+                    '[role="textbox"][aria-label*="Document" i], [contenteditable="true"]:not([role="combobox"])'
+                );
+                const txt = ed ? (ed.innerText || '') : '';
+                const markerMatches = (txt.match(/\\[TABLE_1x1_\\d+\\]/g) || []).length;
+                const liveText = Array.from(
+                    document.querySelectorAll('[aria-live], .docs-live-region, .docs-accessibility-announcer')
+                ).map(el => el.textContent || '').join(' ');
+                return { domTables, markerMatches, hasTableLive: /table|row\\s*1,\\s*col/i.test(liveText) ? 1 : 0 };
+            }"""
+        )
+        if isinstance(counts, dict):
+            return {
+                "dom": int(counts.get("domTables") or 0),
+                "markers": int(counts.get("markerMatches") or 0),
+                "live": int(counts.get("hasTableLive") or 0),
+            }
+    except Exception:
+        pass
+    return {"dom": 0, "markers": 0, "live": 0}
+
+
+async def _is_caret_inside_google_docs_table(page: Any) -> bool:
+    """Return True on real Google Docs when Format > Table is enabled (caret inside a canvas table)."""
+    if "docs.google.com" not in (getattr(page, "url", "") or ""):
+        return False
+    try:
+        fmt = page.get_by_role("menuitem", name=re.compile(r"^\s*Format\s*$", re.I)).first
+        if await fmt.count() == 0 or not await fmt.is_visible():
+            return False
+        await fmt.click(timeout=2000)
+        await asyncio.sleep(0.2)
+        tbl_item = page.locator('[role="menuitem"]').filter(has_text=re.compile(r"^\s*Table\b", re.I)).first
+        enabled = False
+        if await tbl_item.count() > 0:
+            dis = (await tbl_item.get_attribute("aria-disabled") or "").strip().lower()
+            enabled = dis == "false"
+        await page.keyboard.press("Escape")
+        await asyncio.sleep(0.1)
+        return enabled
+    except Exception:
+        try:
+            await page.keyboard.press("Escape")
+        except Exception:
+            pass
+        return False
+
+
+async def _verify_table_exists(page: Any, before: dict[str, int]) -> bool:
+    """Confirm a newly inserted 1x1 table exists in DOM/ARIA tree, Docs canvas menu state, or mock text."""
+    for _ in range(4):
+        after = await _count_editor_tables(page)
+        if after["dom"] > before.get("dom", 0) or after["markers"] > before.get("markers", 0):
+            return True
+        if after["live"] > before.get("live", 0):
+            return True
+        await asyncio.sleep(0.12)
+    return await _is_caret_inside_google_docs_table(page)
+
+
 async def _insert_one_by_one_table(page: Any, *, state: Optional[dict[str, Any]] = None) -> bool:
-    """Insert a 1x1 table via Insert > Table > 1x1 menuitem or real Docs dimension picker."""
-    if await _click_menu_path(page, ["Insert", "Table", "1x1"], state=state):
-        return True
-    if await _click_menu_path(page, ["Insert", "Table"], state=state):
-        for sel in (
-            '[role="gridcell"][aria-label*="1x1" i]',
-            '[role="gridcell"][aria-label*="1 by 1" i]',
-            ".goog-dimension-picker-highlighted",
-            ".goog-dimension-picker-unhighlighted",
-        ):
-            grid = page.locator(sel).first
-            if await grid.count() > 0 and await grid.is_visible():
-                box = await grid.bounding_box()
-                if box and box.get("width", 0) > 4 and box.get("height", 0) > 4:
-                    await page.mouse.click(box["x"] + 8, box["y"] + 8)
-                else:
-                    await grid.click(timeout=3000, force=True)
-                await asyncio.sleep(0.15)
-                return True
+    """Insert a 1x1 table via Insert > Table (menuitem or keyboard arrow/Enter on size picker) and verify it exists."""
+    before = await _count_editor_tables(page)
+    await dismiss_overlays(page)
+
+    # 1. Open Insert > Table menu cleanly (never click dimension-picker squares)
+    opened_table_menu = await _click_menu_path(page, ["Insert", "Table"], state=state)
+    if not opened_table_menu:
+        await page.keyboard.press("Escape")
+        return False
+
+    # 2a. Mock / accessible dropdowns exposing an explicit '1x1' menuitem
+    opt_1x1 = page.get_by_role("menuitem", name=re.compile(r"^\s*1\s*[x×by]+\s*1\s*$", re.I)).first
+    if await opt_1x1.count() > 0 and await opt_1x1.is_visible():
+        record_locator_attempt(state, 'role=menuitem name~"1x1"', "aria_menuitem")
+        await opt_1x1.click(timeout=3000)
+        await asyncio.sleep(0.15)
+        if await _verify_table_exists(page, before):
+            return True
+
+    # 2b. Real Google Docs dimension picker: keyboard navigation ONLY (never click picker squares)
+    picker = page.locator(
+        '.goog-dimension-picker, .docs-dimension-picker, [role="grid"][aria-label*="table" i], [aria-label*="dimension" i]'
+    ).first
+    if await picker.count() == 0 or not await picker.is_visible():
+        # Ensure submenu opens via keyboard if hover/click left Table focused
+        await page.keyboard.press("ArrowRight")
+        await asyncio.sleep(0.15)
+
+    picker_visible = False
+    try:
+        picker_visible = await picker.count() > 0 and await picker.is_visible()
+    except Exception:
+        picker_visible = False
+
+    if picker_visible:
+        record_locator_attempt(state, "keyboard: Insert > Table > ArrowRight/Left -> Enter (1x1)", "keyboard_grid")
+
+        async def _picker_status() -> str:
+            try:
+                st_loc = page.locator('.goog-dimension-picker-status, [role="status"]').first
+                if await st_loc.count() > 0:
+                    return str(await st_loc.inner_text() or "").strip()
+            except Exception:
+                pass
+            return ""
+
+        status_txt = await _picker_status()
+        # Move into (1 x 1) with arrow keys; never click grid squares
+        if re.search(r"\b1\s*[x×by]\s*1\b", status_txt, re.I):
+            await page.keyboard.press("ArrowRight")
+            await asyncio.sleep(0.06)
+            await page.keyboard.press("ArrowLeft")
+            await asyncio.sleep(0.06)
+        else:
+            await page.keyboard.press("ArrowRight")
+            await asyncio.sleep(0.08)
+            status_after = await _picker_status()
+            if re.search(r"\b2\s*[x×by]\s*1\b", status_after, re.I):
+                await page.keyboard.press("ArrowLeft")
+                await asyncio.sleep(0.06)
+
+        await page.keyboard.press("Enter")
+        await asyncio.sleep(0.25)
+        if await _verify_table_exists(page, before):
+            return True
+
     await page.keyboard.press("Escape")
     return False
 
@@ -1057,14 +1172,21 @@ async def execute_google_docs_paper(
                     if fig_e.key in done:
                         continue
                     fnum = fig_e.fig_or_tbl_num or 1
-                    await _insert_one_by_one_table(page, state=state)
+                    if not await _insert_one_by_one_table(page, state=state):
+                        raise RuntimeError(
+                            f"Could not insert and verify 1x1 figure table for Figure {fnum} via keyboard route."
+                        )
                     await _type_text_in_chunks_verified(
                         sess,
                         state,
                         target_url,
                         f"Insert Figure {fnum} here",
                     )
-                    await page.keyboard.press("Enter")
+                    if "docs.google.com" in (getattr(page, "url", "") or ""):
+                        await page.keyboard.press("ArrowDown")
+                        await page.keyboard.press("ArrowDown")
+                    else:
+                        await page.keyboard.press("Enter")
                     cap_txt = fig_e.content.strip()
                     if not re.match(r"^(?:fig\.?|figure)\s*\d+", cap_txt, re.I):
                         cap_txt = f"Fig. {fnum}. {cap_txt}"
@@ -1078,14 +1200,21 @@ async def execute_google_docs_paper(
                     if tbl_e.key in done:
                         continue
                     tnum = tbl_e.fig_or_tbl_num or 1
-                    await _insert_one_by_one_table(page, state=state)
+                    if not await _insert_one_by_one_table(page, state=state):
+                        raise RuntimeError(
+                            f"Could not insert and verify 1x1 table slot for Table {tnum} via keyboard route."
+                        )
                     await _type_text_in_chunks_verified(
                         sess,
                         state,
                         target_url,
                         f"Table {tnum} slot (empty cells)",
                     )
-                    await page.keyboard.press("Enter")
+                    if "docs.google.com" in (getattr(page, "url", "") or ""):
+                        await page.keyboard.press("ArrowDown")
+                        await page.keyboard.press("ArrowDown")
+                    else:
+                        await page.keyboard.press("Enter")
                     cap_txt = tbl_e.content.strip()
                     await _apply_highlight_if_placeholder(page, cap_txt, state=state)
                     await _type_text_in_chunks_verified(sess, state, target_url, cap_txt)
@@ -1131,10 +1260,26 @@ async def execute_google_docs_paper(
                         try:
                             await sp_sel.select_option(label="Hanging")
                         except Exception:
-                            pass
-                    await _fill_dialog_input(dlg, r"amount", "0.25")
+                            try:
+                                await sp_sel.click(timeout=2000)
+                                await asyncio.sleep(0.15)
+                                hang_opt = page.get_by_role("option", name=re.compile(r"^\s*Hanging\s*$", re.I)).first
+                                if await hang_opt.count() > 0 and await hang_opt.is_visible():
+                                    await hang_opt.click(timeout=2000)
+                            except Exception:
+                                pass
+                    try:
+                        await _fill_dialog_input(dlg, r"amount", "0.25")
+                    except Exception:
+                        pass
                     app_btn = dlg.get_by_role("button", name=re.compile(r"Apply", re.I)).first
-                    await app_btn.click(timeout=3000)
+                    try:
+                        if await app_btn.count() > 0 and await app_btn.is_visible() and await app_btn.is_enabled():
+                            await app_btn.click(timeout=3000)
+                        else:
+                            await page.keyboard.press("Escape")
+                    except Exception:
+                        await page.keyboard.press("Escape")
 
             await _apply_highlight_if_placeholder(page, ref_entry.content, state=state)
             await _type_text_in_chunks_verified(sess, state, target_url, ref_entry.content)
@@ -1192,14 +1337,43 @@ async def execute_google_docs_paper(
             await sess.current_page(fallback_url=recovery_url)
             return out_path
 
+        async def _export_via_context_request_paper(ext: str) -> Optional[Path]:
+            from urllib.parse import urlparse
+
+            doc_id = str(state.get("doc_id") or "") or extract_doc_id_from_url(recovery_url)
+            parsed_u = urlparse(recovery_url)
+            if not doc_id or "docs.google.com" not in (parsed_u.netloc or "").lower():
+                return None
+            base_origin = f"{parsed_u.scheme or 'https'}://{parsed_u.netloc}"
+            export_url = f"{base_origin}/document/d/{doc_id}/export?format={ext}"
+            resp = await sess.context.request.get(export_url)
+            if not resp.ok:
+                return None
+            body = await resp.body()
+            if ext == "docx" and not body.startswith(b"PK"):
+                return None
+            if ext == "pdf" and not body.startswith(b"%PDF"):
+                return None
+            out_path = check_path(
+                resolved_dl_dir / sanitize_doc_filename(final_title, ext),
+                mode="write",
+            )
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(body)
+            return out_path
+
         for item_re, ext in ((r"Microsoft Word|\.docx", "docx"), (r"PDF Document|\.pdf", "pdf")):
-            try:
-                p = await _attempt_dl(item_re, ext)
-            except Exception as exc:
-                if not is_closed_page_error(exc):
-                    raise
-                await sess.current_page(fallback_url=recovery_url)
-                p = await _attempt_dl(item_re, ext)
+            direct_p = await _export_via_context_request_paper(ext)
+            if direct_p is not None:
+                p = direct_p
+            else:
+                try:
+                    p = await _attempt_dl(item_re, ext)
+                except Exception as exc:
+                    if not is_closed_page_error(exc):
+                        raise
+                    await sess.current_page(fallback_url=recovery_url)
+                    p = await _attempt_dl(item_re, ext)
             state[f"{ext}_path"] = str(p)
             downloaded.append(str(p))
 
@@ -1392,12 +1566,22 @@ async def execute_google_docs_paper(
     save_paper_project(project)
 
     dl_files = list(final_state.get("downloaded_files") or [])
+    route_used = "local-build-and-import" if used_local_fallback else "direct-google-docs"
+    if success:
+        out_con.print(
+            f"[bold {GREEN}]✔ Paper build completed via route:[/] {route_used}"
+            + (
+                f" | fidelity={fidelity_info.get('fidelity_score'):.2f}"
+                if isinstance(fidelity_info.get("fidelity_score"), (int, float))
+                else ""
+            )
+        )
     return RecipeResult(
         success=success,
         recipe_name="google-doc-paper",
         message=(
             f"Built & verified paper '{final_title}' in Google Docs"
-            + (" (via Stage 15C local build + Drive import)." if used_local_fallback else ".")
+            + (" (via Stage 15C local build + Drive import)." if used_local_fallback else " (direct Google Docs route).")
             if success
             else f"Google Docs paper build incomplete (saved session {project.paper_id})."
         ),
@@ -1408,6 +1592,7 @@ async def execute_google_docs_paper(
             "title": final_title,
             "doc_id": doc_id,
             "doc_url": doc_url,
+            "route_used": route_used,
             "docx_path": final_state.get("docx_path"),
             "pdf_path": final_state.get("pdf_path"),
             "downloaded_files": dl_files,

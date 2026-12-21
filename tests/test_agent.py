@@ -980,6 +980,63 @@ def test_verify_all_mock_form_regression_and_repeat_sig_forces_fastpath(
     assert res_late.success is True
 
 
+def test_planner_drops_redundant_nav_and_memory_skips_loopback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Planner strips redundant Navigate-to-URL subgoals and memory skips cross-endpoint loopback noise."""
+    from spark_cli.agent.memory import get_hints_for_task
+    from spark_cli.agent.planner import _parse_plan_payload
+
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    raw = json.dumps({
+        "subgoals": [
+            "Navigate to URL https://127.0.0.1:9999/search",
+            "Type Spark and click Search",
+            "Open the second result Result 2",
+        ]
+    })
+    plan = _parse_plan_payload(raw, fallback_task="fallback", given_url="http://127.0.0.1:9999/search")
+    assert plan.subgoals == ["Type Spark and click Search", "Open the second result Result 2"]
+    assert get_hints_for_task("search for Spark", url="http://127.0.0.1:9999/search") == []
+
+    shop_raw = json.dumps({"subgoals": ["Click 'Add to Cart'", "Click 'Proceed to Checkout'"]})
+    shop_plan = _parse_plan_payload(
+        shop_raw,
+        fallback_task="add Keyboard to cart and finish WITHOUT clicking Checkout",
+        given_url="http://127.0.0.1:9999/shop",
+    )
+    assert shop_plan.subgoals == ["Click 'Add to Cart'"]
+
+
+def test_loop_finishes_on_leaf_navigation(
+    test_server: LocalTestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Loop completes immediately when a click opens an interactive-free target page verified done."""
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    cfg = SparkConfig(headless=True, max_steps=10)
+    prov = ScriptedProvider([
+        json.dumps({"action": "type", "id": 1, "text": "Spark", "clear": True, "submit": True}),
+        json.dumps({"action": "click", "id": 2}),
+        json.dumps({"action": "click", "id": 4}),
+        json.dumps({"done": True}),
+    ])
+    res = asyncio.run(
+        run_task(
+            task="search for Spark and open Result 2",
+            url=f"{test_server.base_url}/search",
+            provider=prov,
+            config=cfg,
+            ui=Console(file=StringIO(), no_color=True),
+            headless=True,
+            yolo=True,
+            no_dashboard=True,
+        )
+    )
+    assert res.success is True
+    assert "/search/result-2" in (res.final_url or "")
+    assert res.steps <= 3
+
+
 @pytest.mark.live
 @pytest.mark.skipif(
     not os.environ.get("SPARK_LIVE_TEST"),

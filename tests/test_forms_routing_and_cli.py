@@ -223,3 +223,47 @@ def test_slash_form_and_outputs_lists_forms(
     out_res = runner.invoke(app, ["outputs"])
     assert out_res.exit_code == 0
     assert "forms/python_quiz_demo.json" in out_res.stdout
+
+
+def test_google_form_nl_explicit_title_preserves_subject_and_typo_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`create a google form with 5 MCQs on Python basics, title Spark Test - Python` & feedback/typo forms extract cleanly."""
+    from spark_cli.providers.base import BaseProvider
+    from spark_cli.recipes.registry import extract_recipe_inputs, match_recipe
+
+    class _EmptyJsonProv(BaseProvider):
+        name = "fake-empty"
+        supports_vision = False
+        def chat(self, messages, json_schema=None): return "{}"
+        def chat_json(self, messages, schema, temperature=0.1): return "{}"
+        def embed(self, text): return [0.1] * 4
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    ensure_spark_home()
+
+    prov = _EmptyJsonProv()
+    p1 = "create a google form with 5 MCQs on Python basics, title Spark Test - Python"
+    r1, _ = match_recipe(p1, provider=None)
+    assert r1 is not None and r1.name == "google-form"
+    in1 = asyncio.run(extract_recipe_inputs(r1, p1, None, prov))
+    assert in1["questions"] == 5
+    assert in1["type"] == "mcq"
+    assert in1["quiz"] is False
+    assert in1["form_title"] == "Spark Test - Python"
+    assert "Python basics" in in1["topic"]
+
+    p2 = "create a quiz form with 3 questions on Big Data with correct answers and collect email"
+    in2 = asyncio.run(extract_recipe_inputs(r1, p2, None, prov))
+    assert in2["questions"] == 3
+    assert in2["quiz"] is True
+    assert in2["email"] is True
+    assert "Big Data" in in2["topic"]
+
+    p3 = "creat a fedback form for my college event with 4 questions"
+    r3, sc3 = match_recipe(p3, provider=None)
+    assert r3 is not None and r3.name == "google-form" and sc3 >= 0.4
+    in3 = asyncio.run(extract_recipe_inputs(r3, p3, None, prov))
+    assert in3["questions"] == 4
+    assert "with 4 questions" not in in3["topic"].lower()

@@ -121,7 +121,10 @@ def _prompt_yes_no(
         else:
             return False
     try:
-        ans = (reader(prompt) or "n").strip().lower()
+        from spark_cli.ui.dashboard import paused_active_dashboard
+
+        with paused_active_dashboard():
+            ans = (reader(prompt) or "n").strip().lower()
         return ans in ("y", "yes")
     except (EOFError, KeyboardInterrupt):
         return False
@@ -241,8 +244,9 @@ def translate_nl_to_gmail_query(
                 {
                     "role": "system",
                     "content": (
-                        "Convert the user's natural-language email request into a concise Gmail search query "
-                        "using Gmail operators (from:, subject:, newer_than:7d, has:attachment, label:, quotes). "
+                        "Convert the user's natural-language email request into a concise Gmail search query. "
+                        "ONLY include operators explicitly implied by the request (e.g. from:, subject:, after:/newer_than: if dates/days given, has:attachment only if attachment mentioned). "
+                        "NEVER add has:attachment, is:unread, or newer_than unless the user asked for them. "
                         "Return strict JSON {\"query\": \"...\"}."
                     ),
                 },
@@ -253,6 +257,15 @@ def translate_nl_to_gmail_query(
         )
         data = _parse_dict_tolerantly(raw) or {}
         q = str(data.get("query") or "").strip()
+        low_in = cleaned.lower()
+        if q:
+            if not re.search(r"\b(attach|attachment|attachments|file|pdf)\b", low_in):
+                q = re.sub(r"\bhas:attachment\b", "", q, flags=re.I).strip()
+            if not re.search(r"\b(unread|unseen)\b", low_in):
+                q = re.sub(r"\bis:unread\b", "", q, flags=re.I).strip()
+            if not re.search(r"\b(today|week|month|day|days|recent|yesterday|since)\b", low_in):
+                q = re.sub(r"\bnewer_than:\S+", "", q, flags=re.I).strip()
+            q = re.sub(r"\s+", " ", q).strip()
         if q:
             return q
     except Exception:
@@ -338,24 +351,26 @@ async def search_gmail(
     raw_rows: list[dict[str, Any]] = await page.evaluate(
         """(limit) => {
             const out = [];
-            const rows = document.querySelectorAll('[role="row"][data-mail-id], tr[data-mail-id], [role="row"]');
+            const rows = document.querySelectorAll('[role="row"][data-mail-id], tr[data-mail-id], tr.zA, [role="main"] [role="row"]');
             for (const r of rows) {
                 if (out.length >= limit) break;
                 const senderEl = r.querySelector('[data-sender], [email], .yW span, .zF');
                 const subjEl = r.querySelector('[data-subject], .bog, a[href*="/mail/m/"]');
                 const snipEl = r.querySelector('[data-snippet], .y2');
                 const dateEl = r.querySelector('[data-date], .xW span');
-                const linkEl = r.querySelector('a[href*="/mail/m/"], a[href*="#"]');
+                const linkEl = r.querySelector('a[href*="/mail/m/"]');
                 const subj = (subjEl ? subjEl.innerText : '').trim();
                 const sender = (senderEl ? (senderEl.getAttribute('email') || senderEl.innerText) : '').trim();
                 if (!subj && !sender) continue;
+                const rawHref = linkEl ? (linkEl.getAttribute('href') || '') : '';
+                const safeHref = (rawHref.includes('/mail/m/') || /#[^/]+\\/[A-Za-z0-9_-]{6,}/.test(rawHref)) ? rawHref : '';
                 out.push({
                     mail_id: r.getAttribute('data-mail-id') || '',
                     sender: sender,
                     date: (dateEl ? dateEl.innerText : '').trim(),
                     subject: subj,
                     snippet: (snipEl ? snipEl.innerText : '').trim(),
-                    href: linkEl ? (linkEl.getAttribute('href') || '') : '',
+                    href: safeHref,
                 });
             }
             return out;
@@ -412,7 +427,7 @@ async def _open_message_element(
         await _ensure_gmail_logged_in(session, str(nav_ref["href"]), headless=headless, console=out)
     else:
         await _ensure_gmail_logged_in(session, url, headless=headless, console=out)
-        rows = page.locator('[role="row"][data-mail-id], tr[data-mail-id], [role="row"]')
+        rows = page.locator('[role="row"][data-mail-id], tr[data-mail-id], tr.zA, [role="main"] [role="row"]')
         cnt = await rows.count()
         if msg_num < 1 or msg_num > cnt:
             raise IndexError(f"Message #{msg_num} not found (only {cnt} row(s) visible).")
@@ -423,13 +438,20 @@ async def _open_message_element(
         else:
             await target_row.click()
         await page.wait_for_load_state("domcontentloaded")
+        try:
+            await page.wait_for_selector('[data-msg-body], .a3s, h2.hP', timeout=5000)
+        except Exception:
+            pass
 
     base_url = page.url or url
     extracted: dict[str, Any] = await page.evaluate(
         """() => {
-            const subj = (document.querySelector('[data-msg-subject], h2.hP, h2') || {}).innerText || '';
-            const sender = (document.querySelector('[data-msg-sender], .gD') || {}).innerText || '';
-            const date = (document.querySelector('[data-msg-date], .g3') || {}).innerText || '';
+            const subjEl = document.querySelector('[data-msg-subject], h2.hP') || document.querySelector('[role="main"] h2') || document.querySelector('h2');
+            const senderEl = document.querySelector('[data-msg-sender], [role="main"] .gD, .gD');
+            const dateEl = document.querySelector('[data-msg-date], [role="main"] .g3, .g3');
+            const subj = subjEl ? (subjEl.innerText || '') : '';
+            const sender = senderEl ? (senderEl.innerText || '') : '';
+            const date = dateEl ? (dateEl.innerText || '') : '';
 
             const bodyContainer = document.querySelector('[data-msg-body], .a3s') || document.querySelector('article') || document.body;
             let bodyText = '';
@@ -840,6 +862,10 @@ class GmailSearchRecipe(Recipe):
         "which emails",
         "check my mail",
         "explain mail",
+        "explain the second mail",
+        "explain the first mail",
+        "second mail",
+        "first mail",
         "2nd mail",
         "1st mail",
         "need action from me",
@@ -867,12 +893,14 @@ class GmailSearchRecipe(Recipe):
         question = str(spec["question"])
         gmail_url = str(spec.get("url") or GMAIL_URL)
         m_open = re.search(
-            r"\b(?:explain|open|read|summarize)\s+(?:the\s+)?(\d+)(?:st|nd|rd|th)?\s+(?:mail|email|message)\b",
+            r"\b(?:explain|open|read|summarize)\s+(?:the\s+)?(\d+|first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)(?:st|nd|rd|th)?\s+(?:mail|email|message)\b",
             question,
             re.I,
         )
         if m_open:
-            idx_num = int(m_open.group(1))
+            raw_ord = m_open.group(1).lower()
+            ord_map = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5, "5th": 5}
+            idx_num = ord_map.get(raw_ord) if raw_ord in ord_map else int(re.sub(r"\D+", "", raw_ord) or "1")
             exp = await open_and_explain_mail(
                 session,
                 idx_num,

@@ -521,14 +521,20 @@ async def _set_question_type(page: Page, card: Locator, q: Question, state: dict
         [
             ('role=combobox name~"Question type"', lambda: card.get_by_role("combobox", name=re.compile(r"Question type", re.I))),
             ('role=listbox name~"Question type"', lambda: card.get_by_role("listbox", name=re.compile(r"Question type", re.I))),
+            ('[aria-label*="Question type" i] selected option', lambda: card.locator('[aria-label*="Question type" i] [role="option"][aria-selected="true"]')),
             ('[aria-label*="Question type" i]', lambda: card.locator('[aria-label*="Question type" i]')),
             ('card role=listbox', lambda: card.get_by_role("listbox")),
             ('card selected option', lambda: card.locator('[role="option"][aria-selected="true"]')),
         ],
         timeout_ms=4000,
     )
-    current_label = (await type_btn.inner_text() or "").strip()
-    if target_label.lower() in current_label.lower():
+    selected_inside = type_btn.locator('[role="option"][aria-selected="true"]').first
+    if await selected_inside.count() > 0:
+        raw_lbl = await selected_inside.inner_text() or ""
+    else:
+        raw_lbl = await type_btn.inner_text() or ""
+    current_label = re.sub(r"\s+", " ", raw_lbl.replace("\xa0", " ")).strip()
+    if current_label.lower() == target_label.lower():
         return
 
     await type_btn.click()
@@ -544,6 +550,7 @@ async def _set_question_type(page: Page, card: Locator, q: Question, state: dict
         timeout_ms=4000,
     )
     await opt_loc.click()
+    await asyncio.sleep(0.35)
 
 
 async def _fill_choice_options(card: Locator, options: list[str]) -> None:
@@ -560,16 +567,25 @@ async def _fill_choice_options(card: Locator, options: list[str]) -> None:
         if idx < count:
             target_inp = existing.nth(idx)
         else:
-            add_btn, _ = await _find_first_visible(
-                card,
-                [
-                    ('role=textbox exact "Add option"', lambda: card.get_by_role("textbox", name=re.compile(r"^\s*Add option\s*$", re.I))),
-                    ('role=button exact "Add option"', lambda: card.get_by_role("button", name=re.compile(r"^\s*Add option\s*$", re.I))),
-                    ('input placeholder="Add option"', lambda: card.locator('input[placeholder*="Add option" i], [aria-label="Add option" i]')),
-                    ('text exact "Add option"', lambda: card.get_by_text(re.compile(r"^\s*Add option\s*$", re.I))),
-                ],
-                timeout_ms=3000,
-            )
+            add_btn = None
+            try:
+                add_btn, _ = await _find_first_visible(
+                    card,
+                    [
+                        ('input[aria-label="Add option"]', lambda: card.locator('input[aria-label="Add option" i], input[placeholder*="Add option" i]')),
+                        ('role=textbox exact "Add option"', lambda: card.get_by_role("textbox", name=re.compile(r"^\s*Add option\s*$", re.I))),
+                        ('role=button exact "Add option"', lambda: card.get_by_role("button", name=re.compile(r"^\s*Add option\s*$", re.I))),
+                    ],
+                    timeout_ms=1500,
+                )
+            except SparkBrowserError:
+                add_btn, _ = await _find_first_visible(
+                    card,
+                    [
+                        ('text exact "Add option"', lambda: card.locator(':not([aria-hidden="true"])').get_by_text(re.compile(r"^\s*Add option\s*$", re.I))),
+                    ],
+                    timeout_ms=2000,
+                )
             await add_btn.click()
             await asyncio.sleep(0.2)
             existing = card.locator(opt_selector)
@@ -1506,11 +1522,22 @@ async def build_google_form(
                     timeout_ms=4000,
                 )
                 await _fill_textbox(q_inp, _q.text)
+                # Google Forms smart type-detection (e.g. "How would you rate..." -> Linear scale) fires asynchronously after typing
+                await asyncio.sleep(0.45)
 
                 loc_desc = f'card[{_q_idx}] type={_q.type}'
                 await _set_question_type(sess.page, card, _q, state)
 
                 if _q.type in CHOICE_QUESTION_TYPES and _q.options:
+                    opt_probe = card.locator(
+                        '.options-list input[type="text"], '
+                        'input[aria-label="option value" i], '
+                        '[role="textbox"][aria-label="option value" i], '
+                        'input[aria-label^="Option " i]'
+                    )
+                    if await opt_probe.count() == 0:
+                        await asyncio.sleep(0.35)
+                        await _set_question_type(sess.page, card, _q, state)
                     loc_desc = f'card[{_q_idx}] options ({len(_q.options)})'
                     await _fill_choice_options(card, _q.options)
 

@@ -923,15 +923,21 @@ async def generate_letter_spec(
                     fields["purpose"] = cand_pur
 
     if template.letter_type == "permission" and not fields.get("purpose"):
-        m_perm = re.findall(
-            r"\bfor\s+([^.,;]+)",
-            request,
-            flags=re.IGNORECASE,
-        )
-        for cand_p in reversed(m_perm):
-            cp = cand_p.strip()
-            if cp and not parse_natural_dates(cp, today=ref_date)[0]:
-                fields["purpose"] = cp
+        # Split on every 'for ' clause so "for 15 December for attending seminar" doesn't swallow the second 'for'
+        for raw_seg in reversed(re.split(r"\bfor\s+", request, flags=re.IGNORECASE)[1:]):
+            cp = re.split(r"[.,;]", raw_seg, maxsplit=1)[0].strip()
+            if not cp:
+                continue
+            # Strip trailing date prepositions like "... on 15 December"
+            cp_nodate = re.sub(
+                r"\s+\b(?:on|from|between|during)\s+.+$",
+                "",
+                cp,
+                flags=re.IGNORECASE,
+            ).strip()
+            candidate = cp_nodate if (cp_nodate and parse_natural_dates(cp, today=ref_date)[0]) else cp
+            if candidate and not parse_natural_dates(candidate, today=ref_date)[0]:
+                fields["purpose"] = candidate
                 break
 
     if template.letter_type == "event_permission" and not fields.get("event_name"):

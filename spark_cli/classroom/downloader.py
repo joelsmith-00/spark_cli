@@ -173,7 +173,10 @@ def _prompt_yes_no(
         else:
             return False
     try:
-        ans = (reader(prompt) or "n").strip().lower()
+        from spark_cli.ui.dashboard import paused_active_dashboard
+
+        with paused_active_dashboard():
+            ans = (reader(prompt) or "n").strip().lower()
         return ans in ("y", "yes")
     except (EOFError, KeyboardInterrupt):
         return False
@@ -1326,14 +1329,19 @@ class ClassroomDownloadRecipe(Recipe):
     description = "List or download Google Classroom materials/attachments read-only via queue"
     keywords = [
         "classroom",
+        "classrooms",
         "google classroom",
         "download classroom",
         "classwork",
         "download class notes",
         "list my classes",
+        "list my classrooms",
         "show my classes",
+        "show my classrooms",
         "my classes",
+        "my classrooms",
         "download all pdf notes",
+        "download all notes",
         "download pdf notes",
         "download notes from",
         "fetch slides",

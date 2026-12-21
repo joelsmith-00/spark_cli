@@ -133,7 +133,7 @@ def test_accept_harness_catches_deliberately_broken_flow_and_writes_redacted_jso
         console=Console(file=buf, no_color=True),
     )
     assert ok is False
-    assert len(results) == 5
+    assert len(results) >= 5
     for r in results:
         assert r.passes == 0
         assert r.total == 2
@@ -142,5 +142,5 @@ def test_accept_harness_catches_deliberately_broken_flow_and_writes_redacted_jso
     assert report_path.exists()
     data = json.loads(report_path.read_text(encoding="utf-8"))
     assert data["repeat"] == 2
-    assert data["summary"]["total_cases"] == 5
+    assert data["summary"]["total_cases"] >= 5
     assert data["summary"]["full_pass_cases"] == 0

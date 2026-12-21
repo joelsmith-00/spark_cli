@@ -318,3 +318,41 @@ def test_classroom_lazy_scroll_collapsed_and_detail_pages(
     assert all("Calendar" not in n for n in names)
     assert stats.get("items_opened", 0) >= 2
     assert any(a.attachment_name == "handbook_doc" and a.kind == "docs" for a in docs_atts)
+
+
+def test_classroom_recipe_routing_classrooms_and_my_class_phrase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`list my classrooms` and `download all notes from my <cls> classroom` extract cleanly."""
+    from spark_cli.providers.base import BaseProvider
+    from spark_cli.recipes.registry import extract_recipe_inputs, match_recipe
+
+    class _DummyProv(BaseProvider):
+        name = "fake-cls"
+        supports_vision = False
+        def chat(self, messages, json_schema=None): return "{}"
+        def chat_json(self, messages, schema, temperature=0.1): return "{}"
+        def embed(self, text): return [0.1] * 4
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    ensure_spark_home()
+
+    prov = _DummyProv()
+    r1, _ = match_recipe("list my classrooms", provider=None)
+    assert r1 is not None and r1.name == "classroom-download"
+    in1 = asyncio.run(extract_recipe_inputs(r1, "list my classrooms", None, prov))
+    assert in1["class_name"] == "__list__"
+
+    r2, _ = match_recipe("download all notes from my Algorithms classroom cap 1", provider=None)
+    assert r2 is not None and r2.name == "classroom-download"
+    in2 = asyncio.run(extract_recipe_inputs(r2, "download all notes from my Algorithms classroom cap 1", None, prov))
+    assert in2["class_name"] == "Algorithms"
+    assert int(in2["max_files"]) == 1
+
+    r3, _ = match_recipe("spark download notes from the Trees topic in Algorithms cap 1", provider=None)
+    assert r3 is not None and r3.name == "classroom-download"
+    in3 = asyncio.run(extract_recipe_inputs(r3, "spark download notes from the Trees topic in Algorithms cap 1", None, prov))
+    assert in3["class_name"] == "Algorithms"
+    assert in3["topic"] == "Trees"
+    assert int(in3["max_files"]) == 1

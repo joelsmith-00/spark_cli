@@ -1,48 +1,53 @@
-# Stage 7G — Live Google Forms Verification Results
+# Stage 19B Acceptance & Live Verification Results
 
-**Date:** 2026-12-03  
-**Workspace:** `~/spark_cli`  
-**Mode:** Visible Chromium (`--show`) using saved `default` profile, English UI (`hl=en`)  
-**Commits:** `11ac2af` (editor/options/Publish/preview fixes), `ac9e02f` (quiz/email/answer-key fixes)
+Date: 2026-12-21  
+Environment: Ubuntu 26.04, Python 3.11, local Ollama (`qwen2.5:3b-instruct` main + `qwen2.5:1.5b-instruct` fast), Playwright bundled Chromium (offline/mock sandbox) + Chrome 152 (live Google services).
 
-> **Safety & Privacy Scope:** Only new draft forms prefixed `"Spark Test - "` were created. Existing user forms were never opened or modified, sharing permissions and collaborator lists were never altered, and no created form was ever submitted as a respondent.
+> [!NOTE]
+> Privacy policy: This report records **no** real account names, email addresses, real email subjects, Google course names, document/form IDs, or private URLs. Live tests that create Google items use `Spark Test - ...` titles tracked in `spark cleanup list`. Gmail sending and real YouTube uploads are never auto-executed (offline preview/dry-run only).
 
----
+## 1. Live Google Interface Results (`SPARK_LIVE_TEST=1`, interactive PTY)
 
-## Target Checklist (`a` – `h`)
+All prompts were entered through the real interactive PTY session (`run_pty_interaction`) and verified against actual exported `.docx`/`.pdf` artifacts, live responder previews, or read-only DOM output.
 
-| Item | Requirement | Status | Observed Evidence |
-| --- | --- | --- | --- |
-| **a** | Open Forms and start a Blank form | **PASS** | `spark inspect https://forms.google.com` confirmed signed-in Workspace session (`[10] option "Blank form"`). Runs `20261203_220206_3bf2a8`, `20261203_231444_a00335`, and `20261203_232252_c17629` opened Blank forms cleanly on attempt 1. |
-| **b** | Set title and description | **PASS** | Dismissed blocking modals and populated `Form title` (`"Spark Test - ..."`) and `Form description` via `aria-labelledby` resolution and real keyboard input (`generator.py` preserves `"Spark Test - "` prefix). |
-| **c** | Add 3 MCQ questions with 3–4 options each and set Required | **PASS** | Verified all 3 cards in both standard (`20261203_220206_3bf2a8`) and quiz (`20261203_231444_a00335`) runs had all 4 populated options (zero leftover `"Option 2"`/`"Option 3"` placeholders) and `Required` toggled. |
-| **d** | Autosave detected and edit URL read correctly | **PASS** | Autosave check (`All changes saved in Drive` / idle `/forms/d/.../edit` check) completed on attempt 1 across live runs, recording `/forms/d/<id>/edit`. |
-| **e** | Responder link extracted from Send/Publish and dialog closed without changing sharing | **PASS** | Updated 2026 Google Forms `"Publish"` -> confirm `"Publish"` -> `"Open published form settings"` -> read `input[aria-label*="Link for sharing"]` / `"Copy responder link"` returning live `/forms/d/e/.../viewform?usp=publish-editor` links without opening sharing or adding collaborators. |
-| **f** | Preview verification opens responder link in a new tab (view-only) and counts question blocks | **PASS** | `verify_responder_preview` reported `✔ Verified 3/3 questions in responder preview.` on both standard (`20261203_220206_3bf2a8`) and quiz+email (`20261203_231444_a00335`) runs (filtering out the `Email` block when `collect_email=True`). |
-| **g** | Quiz mode + email collection (`--quiz --email`): `Make this a quiz` on, Answer key + points per question, `collect email` on | **PASS** | Run `20261203_231444_a00335` (`spark form "Spark Test - Quiz" --questions 3 --type mcq --quiz --email --yes --show --no-dashboard`) completed all 10 steps in `57.4s` (1 attempt each, 0 fallbacks). Direct inspection of the live form confirmed `Total points: 3`, `"This form is collecting emails"`, `Make this a quiz: true`, `"Responder input"` selected, and all 3 cards populated. |
-| **h** | Ctrl+C (`SIGINT`) interrupt after Q2 + `spark recipe resume <run_id>` with no duplicate questions | **PASS** | Interrupted `"Spark Test - Resume Quiz"` (`run_id=20261203_232252_c17629`) via `SIGINT` at `completed_questions=2` (`completed_steps=[0..5]`). Executed `spark recipe resume 20261203_232252_c17629 --show --no-dashboard`; all 5 resume steps completed on attempt 1 (0 fallbacks), preview reported `✔ Verified 3/3 questions in responder preview.`, and editor inspection confirmed `CARD COUNT: 3` (distinct Q1, Q2, Q3 with no duplicates) and `Total points: 3`. |
+| Feature | Case / Prompt | Result | Run ID | Notes & Honest Status |
+|---|---|---|---|---|
+| Google Forms | `spark form build "Spark Test - Networking" --questions 5 --yes` (`gf_cli_flag`) | PASS | `20261221_130312_92d25a` | Created 5-question form, verified responder preview (`158.0s`). |
+| Google Forms | `create a google form with 5 MCQs on Python basics, title Spark Test - Python --yes` (`gf_mcq_title`) | PASS | `20261221_130605_5d1500` | Created 5-MCQ form and verified responder preview (`188.3s`). |
+| Google Forms | `create a quiz form with 3 questions on Big Data with correct answers and collect email --yes` (`gf_quiz_email`) | PASS | `20261221_130913_4b9424` | Quiz settings, email collection, and answer keys verified (`161.7s`). |
+| Google Forms | `create a feedback form for my college event with 4 questions --yes` (`gf_feedback`) | PASS (after fix) | `20261221_140822_590604` | First live run caught Forms async auto-detect switching `"How would you rate..."` to Linear scale while collapsed listbox innerText contained `"Multiple choice"`. Fixed `_set_question_type` + `Add option` input priority in `builder.py`; re-run passed in `148.6s`. |
+| Google Forms | `creat a gogle form with 3 mcqs on Data Structures, title Spark Test - DS --yes` (`gf_var_typo`) | PASS | `20261221_131800_6a659e` | Fuzzy recipe match + builder succeeded (`133.2s`). |
+| Google Docs Letters | `write a leave letter to my MD for 15 and 16 December because of fever` (`gd_leave_md`) | PASS | `20261221_141119_89e399` | Exported `.docx` + `.pdf` via authenticated request; verified `"15"`, `"16"`, `"december"`, `"managing director"`, single salutation (`89.8s`). |
+| Google Docs Letters | `write a permission letter to my HOD for 15 December for attending seminar` (`gd_perm_hod`) | PASS (after fix) | `20261221_142547_77704d` | First live run stalled asking missing `purpose` because greedy `for ...` regex swallowed `for attending seminar` into `for 15 December`. Fixed `generator.py` to split across `for ` segments; re-run exported verified `.docx` + `.pdf` (`86.2s`). |
+| Google Docs Letters | `write a resignation letter to my manager, last working day 31 December` (`gd_resign`) | PASS | `20261221_141651_14e2e2` | Verified exported `.docx` + `.pdf` (`85.2s`). |
+| Google Docs Letters | `spark write a leave letter to my Principal for 20 December due to conference` (`gd_var_spark`) | PASS | `20261221_141814_1c823d` | Bare `spark ...` strip + verified `.docx` + `.pdf` (`83.7s`). |
+| Google Docs Letters | `write an event permission letter to my Dean for Tech Fest on 22 December` (`gd_event`) | PASS | `20261221_141940_37a0d5` | Verified exported `.docx` + `.pdf` (`89.6s`). |
+| Guided Paper (Docs) | `spark paper --ref <generated 2-col IEEE PDF> --docs --show` | PASS via `[l]` fallback | `recipe_1797844247` (`20261221_144045_ff8e16`) | Direct Docs route completed steps 0–9 (including canvas table detection via `Format > Table` and `Write References` after Material dialog fix) and failed step 10 (`Verify downloaded .docx`: Docs export lacked OOXML `w:cols num>=2`). Automatic `[l] local-build-and-import` produced verified 2-col `.docx` (`1 table, 11 paragraphs`), `.pdf`, Drive copy, and visual fidelity `0.67` (`SSIM=0.86`, `columns=0.95`, `margins=0.99`). |
+| Classroom (read-only) | `list my classrooms` / `download all notes ... cap 1` | PASS | `20261221_130238_c1da40`, `20261221_144401_18bd04`, `20261221_144442_cae695` | Listed 58 enrolled courses in `7.7s`; read-only Classwork scan & dashboard prompt pause worked cleanly (`0` downloadable files matched in the checked courses; attachment byte download itself verified on mock `/classroom`). |
+| Gmail Read (read-only) | `mails about exam` / `explain the second mail` | PASS (after fix) | `20261221_145009_73c8e1`, `20261221_145140_778f55` | Fixed unrequested `has:attachment`/`is:unread` injection and sidebar `<h2>Search</h2>` shadowing `h2.hP`. Live query `exam` returned 25 messages; `explain the second mail` opened and summarized real message #2 read-only (`33.2s`). |
 
----
+## 2. Offline / Mock Sandbox Matrix (`spark accept --mock-only --repeat 1`, 15 Features / 78 Prompts)
 
-## Real Google Forms UI Findings Addressed
+| Feature | Prompts Passed | Notable Root-Cause Fixes Verified |
+|---|---|---|
+| `google-form` | 5 / 5 | Explicit `title` vs subject preservation; fuzzy typo normalization |
+| `google-doc` | 5 / 5 | Bundled Chromium on offline sandbox; authenticated Docs export; double-`for` permission extraction |
+| `paper-guided` | 5 / 5 | Keyboard-only 1x1 `Insert > Table` + `local-build-and-import` fallback + zero reference-text leak |
+| `classroom` | 5 / 5 | `paused_active_dashboard()` around `[y/n]` prompts; topic extraction before class name (`cls_topic`); strict non-stale file check |
+| `gmail-read` | 5 / 5 | `paused_active_dashboard()` around search confirmation; ordinal words (`second`, `2nd`); `h2.hP` priority |
+| `file-index` | 5 / 5 | Single-word `recent` NL route; index search/duplicates/summarization |
+| `workspace` | 5 / 5 | Init, inbox sort preview + move + undo, `/` status |
+| `pdfx` | 5 / 5 | AcroForm read-back, flat-form auto-fit, `pdf-analyze`, `@path` & typo routing |
+| `office` | 8 / 8 | Word, Excel, PowerPoint build/convert, PDF merge/split, `fill-template`, `doc-from-reference` |
+| `youtube-preview` | 5 / 5 | Strictly offline metadata preview + upload queue dry-run (`Made for kids?` answered without live upload) |
+| `chat` | 5 / 5 | Real interactive `/chat` multi-turn session, model reply check, clean `/exit` |
+| `bg-jobs` | 5 / 5 | Two concurrent `/bg` jobs in isolated tabs reaching `done` (`43–51s`) |
+| `scheduler` | 5 / 5 | `add -> run-now latest -> remove latest` roundtrip without modifying host timers |
+| `system-safety` | 5 / 5 | `/status`, `/status --json`, password-field refusal (`ask`/`blocked`), `update --check` against mock release API |
+| `agent-mock` | 5 / 5 | Stopped cross-endpoint loopback RAG pollution (`127.0.0.1`), stripped forbidden `WITHOUT` planner subgoals, added leaf-page navigation & repeat-click completion verification (`31.7s`–`92.3s`) |
 
-1. **Blank form tile role:** The template gallery renders `"Blank form"` with `role="option"` rather than `role="button"`.
-2. **Blocking Workspace modals:** New forms can display a Gemini `"Getting started"` dialog or an unsolicited `"Publish form"` notice modal; `_dismiss_onboarding_dialogs` closes blocking `role="dialog"` modals before editing.
-3. **`aria-labelledby` form/question boxes:** `Form title`, `Form description`, and `Question` (`role="textbox"`) expose their accessible names via `aria-labelledby` references instead of `aria-label`. `_get_question_cards` resolves both attributes dynamically.
-4. **Closure option value reverts:** Typing rapidly into newly appended `<input aria-label="option value">` fields can revert `"Option 2"`/`"Option 3"` asynchronously unless blurred and re-verified. `_fill_choice_options` blurs each option via `Tab` and runs a 2-pass readback verification loop.
-5. **Settings tab quiz & email controls:**
-   - `"Make this a quiz"` is a `role="checkbox"` toggle.
-   - Email collection sits behind Settings -> `button "View responses settings"` -> `listbox "Select how to collect responder emails"` (`"Responder input"` / `"Verified"`).
-6. **Detached Answer Key container & feedback modal:** Clicking `"Answer key and points"` mounts `"Choose correct answers:"`, `spinbutton "points"`, option `checkbox`es, and `"Done"` outside the original collapsed question card container, while `"Add answer feedback"` opens a page-level `"Add feedback"` `role="dialog"` with `"Enter feedback"` and `"Save"`.
-7. **Spinbutton commit events for points:** `<input type="number" aria-label="points">` (`role="spinbutton"`) requires real typing plus `input`/`change` event dispatch, `Enter`, and `Tab` blur so `Total points` updates persistently.
-8. **2026 `"Publish"` flow replacing `"Send"`:** Modern Google Forms uses `"Publish"` -> `"Publish"` confirmation -> `"Open published form settings"` and exposes the responder URL via `input[aria-label*="Link for sharing" i]` / `"Copy responder link"`.
-9. **Mock regression coverage:** Both non-quiz modern (`aria-labelledby` + `Publish`) and quiz+email+detached-Answer-Key flows were reproduced in `spark_cli/browser/test_page.py` (`/forms/u/0/modern` -> `/forms/d/mock-modern-123/edit`) and covered by automated tests in `tests/test_forms_builder.py`.
-
----
-
-## Known Limitations & Operational Notes
-
-- Signed-in `"default"` browser profile must already be authenticated (`spark inspect https://forms.google.com` or `spark login google`); the automation never enters credentials or handles CAPTCHA/2FA challenges.
-- Live runs against `docs.google.com` enforce Stage 6 Safety Gate (`CAUTION` prompts for creating or resuming edits on Google Forms unless `--yolo` or user confirmation `[y]`/`[a]` is given).
-- Clipboard copy in `"Copy responder link"` requires X11/Wayland clipboard tooling (`xclip`/`xsel`/`wl-paste`) on Linux; reading `<input aria-label*="Link for sharing" i]` directly provides a reliable primary/fallback path.
-- Default `Option 1`..`Option N` timing relies on settled Chromium focus; aggressive external window focus stealing during headless=False typing can still trigger a retry (handled by per-step `retries=2` + `stale_done` cleanup).
+## 3. Known Limits
+- **Two-column research papers on Google Docs:** Google Docs Format > Columns exports often omit `<w:cols w:num="2"/>` in downloaded `.docx` files. Spark detects this honestly in step 10 and finishes cleanly via `[l] local-build-and-import`. For exact conference typography, use the official `.docx`/`.dotx` template directly (`spark doc-from-reference` / `spark paper`).
+- **Chrome 152 persistent-profile downloads:** System Chrome 152 crashes on browser download dialogs in 2nd+ persistent profile opens; Spark mitigates this via authenticated `context.request.get` for Docs exports and Playwright bundled Chromium for offline/mock runs.
+- **Classroom live attachment byte downloads:** Read-only course enumeration and Classwork inspection ran cleanly against live courses with 0 matching files; full byte download verification was exercised against the local mock Classroom sandbox (`5/5 PASS`).
+- **Never auto-tested live:** Gmail sending (`gmail-send-files`), real YouTube uploads (`youtube-upload`), and live Canva editing (`blocked by Canva`).

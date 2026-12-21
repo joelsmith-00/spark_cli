@@ -766,6 +766,10 @@ async def execute_google_docs_build(
             return out_path
 
         async def _trigger_menu_download(item_regex: str, ext: str) -> Path:
+            # On real Google Docs, authenticated context export avoids Chrome 152 download UI crashes on repeat runs
+            exported_direct = await _export_via_context_request(ext)
+            if exported_direct is not None:
+                return exported_direct
             try:
                 return await _attempt_menu_download(item_regex, ext)
             except Exception as exc:

@@ -273,12 +273,41 @@ class BrowserSession:
         dl_fut: asyncio.Future[Download] = loop.create_future()
         self._pending_downloads.clear()
         self._download_waiters.append(dl_fut)
+        watchers: list[asyncio.Task[None]] = []
+
+        def _watch_page(pg: Page) -> None:
+            async def _wait_dl() -> None:
+                try:
+                    dl_ev = await pg.wait_for_event("download", timeout=timeout_ms)
+                    if not dl_fut.done():
+                        dl_fut.set_result(dl_ev)
+                except Exception:
+                    pass
+
+            try:
+                watchers.append(asyncio.create_task(_wait_dl()))
+            except Exception:
+                pass
+
+        for existing_pg in self.pages:
+            _watch_page(existing_pg)
+        if self._context is not None:
+            self._context.on("page", _watch_page)
+
         try:
             await trigger_fn()
             if not dl_fut.done() and self._pending_downloads:
                 dl_fut.set_result(self._pending_downloads.pop(0))
             return await asyncio.wait_for(dl_fut, timeout=max(1.0, timeout_ms / 1000.0))
         finally:
+            if self._context is not None:
+                try:
+                    self._context.remove_listener("page", _watch_page)
+                except Exception:
+                    pass
+            for w in watchers:
+                if not w.done():
+                    w.cancel()
             if dl_fut in self._download_waiters:
                 self._download_waiters.remove(dl_fut)
 
@@ -343,9 +372,16 @@ class BrowserSession:
 
     def _resolve_launch_channel(self) -> Optional[str]:
         """Determine the Playwright channel argument ('chrome' or None for Chromium)."""
+        env_ch = os.environ.get("SPARK_BROWSER_CHANNEL", "").strip().lower()
+        if env_ch == "chromium":
+            return None
+        if env_ch == "chrome":
+            return "chrome"
         if self.channel == "chrome":
             return "chrome"
         if self.channel == "chromium":
+            return None
+        if os.environ.get("SPARK_LIVE_TEST") == "0":
             return None
         return "chrome" if is_system_chrome_installed() else None
 

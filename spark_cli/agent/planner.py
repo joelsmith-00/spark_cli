@@ -116,10 +116,26 @@ def _parse_plan_payload(raw: str, fallback_task: str, given_url: Optional[str]) 
     if not subgoals:
         return Plan(subgoals=[fallback_task], start_url=given_url)
 
-    # Filter out passive "Wait ..." sub-goals when concrete action sub-goals exist
-    non_wait = [g for g in subgoals if not re.match(r"^\s*wait\b", g, re.I)]
-    if non_wait:
-        subgoals = non_wait
+    # Filter out passive "Wait ...", redundant "Navigate to URL ..." sub-goals, and explicitly excluded actions
+    nav_pat = r"^\s*(?:wait\b|navigate\s+to\b|go\s+to\s+https?://|open\s+https?://)"
+    forb_words: set[str] = set()
+    for m_neg in re.finditer(
+        r"\b(?:without|not|never)\s+(?:clicking|pressing|selecting|doing|any)?\s*([a-z][a-z0-9_-]{2,24})",
+        (fallback_task or "").lower(),
+    ):
+        forb_words.add(m_neg.group(1))
+    filtered: list[str] = []
+    for g in subgoals:
+        if re.match(r"^\s*wait\b", g, re.I):
+            continue
+        if given_url and re.match(nav_pat, g, re.I):
+            continue
+        g_low = g.lower()
+        if forb_words and any(re.search(rf"\b{re.escape(fw)}\b", g_low) for fw in forb_words):
+            continue
+        filtered.append(g)
+    if filtered:
+        subgoals = filtered
 
     # Keep between 1 and 4 concise sub-goals, stripping pre-snapshot "[ID]" hallucinations
     trimmed_goals = [re.sub(r"\[\d+\]\s*", "", g)[:120].strip() for g in subgoals[:4]]
@@ -146,8 +162,10 @@ async def create_plan(
         {
             "role": "system",
             "content": (
-                "Break the browser task into 1 to 4 concrete UI outcome sub-goals "
+                "Break ONLY the given Task into 1 to 4 concrete UI outcome sub-goals "
                 "(e.g. 'Type Spark in search box and click Search', 'Click Result 2', 'Submit form'). "
+                "Use ONLY names, queries, and targets from the Task; NEVER copy unrelated button labels or URLs from Hints or examples. "
+                "NEVER emit sub-goals for actions that the Task explicitly says WITHOUT or NOT to do. "
                 "If the task asks to search, enter, or type text before clicking, put typing FIRST. "
                 "If a wizard or form has >4 actions, combine each page's 'Fill <field> and click Next' into ONE sub-goal so the final Submit/Finish step always fits inside 4 sub-goals. "
                 "Never emit 'Wait for ...' or 'Navigate to URL' sub-goals (target URL is already open). "

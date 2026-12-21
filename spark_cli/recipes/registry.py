@@ -157,6 +157,18 @@ def parse_google_form_command_flags(task: str) -> Optional[dict[str, Any]]:
         return None
 
     low_tokens = [t.lower() for t in tokens]
+    url_override: Optional[str] = None
+    if low_tokens and low_tokens[0].startswith(("http://", "https://")) and len(tokens) >= 2:
+        url_override = tokens[0]
+        rest_str = strip_leading_spark_command(" ".join(tokens[1:]))
+        try:
+            tokens = shlex.split(rest_str)
+        except ValueError:
+            tokens = rest_str.split()
+        low_tokens = [t.lower() for t in tokens]
+        if not tokens:
+            return None
+
     is_cli_form_cmd = low_tokens[0] in ("form", "/form", "google-form", "form-draft")
     has_explicit_flags = any(
         t.startswith(("--questions", "-n", "--type", "--quiz", "--email", "--topic", "--copy"))
@@ -170,6 +182,9 @@ def parse_google_form_command_flags(task: str) -> Optional[dict[str, Any]]:
         idx += 1
 
     out: dict[str, Any] = {}
+    if url_override:
+        out["forms_url"] = url_override
+        out["url"] = url_override
     pos: list[str] = []
     while idx < len(tokens):
         tok = tokens[idx]
@@ -264,6 +279,48 @@ def _infer_form_quiz_from_nl(task: str, topic_hint: Optional[str] = None) -> boo
     )
 
 
+_RECIPE_TYPO_VOCAB = (
+    "google",
+    "form",
+    "forms",
+    "feedback",
+    "create",
+    "build",
+    "quiz",
+    "questions",
+    "classroom",
+    "classrooms",
+    "download",
+    "notes",
+    "letter",
+    "leave",
+    "gmail",
+    "mails",
+    "explain",
+    "second",
+    "template",
+    "slides",
+    "reference",
+    "youtube",
+    "upload",
+    "preview",
+)
+
+
+def _fuzzy_normalize_recipe_text(task_low: str) -> str:
+    """Correct common single-word typing slips for recipe keyword scoring."""
+    from difflib import get_close_matches
+
+    def _rep(m: re.Match[str]) -> str:
+        w = m.group(0)
+        if w in _RECIPE_TYPO_VOCAB or len(w) < 3 or len(w) > 12:
+            return w
+        hit = get_close_matches(w, _RECIPE_TYPO_VOCAB, n=1, cutoff=0.78)
+        return hit[0] if hit else w
+
+    return re.sub(r"\b[a-z]{3,12}\b", _rep, task_low)
+
+
 def _keyword_match_score(task: str, recipe: Recipe) -> float:
     """Compute a deterministic [0.0, 1.0] keyword & phrase match score."""
     cleaned_task = strip_leading_spark_command(task)
@@ -272,6 +329,8 @@ def _keyword_match_score(task: str, recipe: Recipe) -> float:
         return 0.0
     if recipe.name == "google-form" and parse_google_form_command_flags(cleaned_task) is not None:
         return 0.96
+
+    fuzzy_task_low = _fuzzy_normalize_recipe_text(task_low)
 
     best = 0.0
     name_low = recipe.name.lower().replace("-", " ")
@@ -285,12 +344,19 @@ def _keyword_match_score(task: str, recipe: Recipe) -> float:
         if re.search(r"\b" + re.escape(kw_low) + r"\b", task_low):
             weight = 0.78 if len(kw_low.split()) >= 3 else (0.72 if " " in kw_low else 0.55)
             best = max(best, weight)
+        elif re.search(r"\b" + re.escape(kw_low) + r"\b", fuzzy_task_low):
+            weight = 0.74 if len(kw_low.split()) >= 3 else (0.68 if " " in kw_low else 0.50)
+            best = max(best, weight)
 
-    # Token overlap over keywords (require >=2 shared content tokens so 1 generic word like 'form' never triggers)
-    task_tokens = set(re.findall(r"[a-z0-9]{3,}", task_low))
+    # Token overlap over meaningful content keywords (exclude stopwords so 2 stopwords like 'what'/'the' never match)
+    _STOPWORDS = frozenset(
+        {"the", "and", "for", "from", "what", "which", "this", "that", "with", "into", "your", "are", "how", "all"}
+    )
+    task_tokens = set(re.findall(r"[a-z0-9]{3,}", task_low)) - _STOPWORDS
     kw_tokens = set()
     for kw in recipe.keywords:
         kw_tokens.update(re.findall(r"[a-z0-9]{3,}", kw.lower()))
+    kw_tokens -= _STOPWORDS
     shared = task_tokens & kw_tokens
     if kw_tokens and len(shared) >= 2:
         overlap = len(shared) / max(1, min(len(task_tokens), len(kw_tokens)))
@@ -398,6 +464,9 @@ async def extract_recipe_inputs(
     if recipe.name == "google-form":
         cli_parsed = parse_google_form_command_flags(task)
         if cli_parsed is not None:
+            if url:
+                cli_parsed["forms_url"] = url
+                cli_parsed["url"] = url
             return recipe.resolve_inputs(cli_parsed)
 
     if recipe.name in ("google-doc-letter", "meeting-minutes", "notice", "report-outline"):
@@ -531,32 +600,47 @@ async def extract_recipe_inputs(
 
     if recipe.name == "classroom-download":
         cleaned_task = (task or "").strip()
-        low_c = cleaned_task.lower()
+        low_c = _fuzzy_normalize_recipe_text(cleaned_task.lower())
         cls_inputs: dict[str, Any] = {}
-        if re.search(r"\b(?:list|show|what\s+are)\s+(?:my\s+)?(?:google\s+)?(?:classroom\s+)?(?:classes|courses)\b", low_c):
+        if url:
+            cls_inputs["url"] = url
+        if re.search(
+            r"\b(?:list|show|what\s+are)\s+(?:my\s+)?(?:google\s+)?(?:classroom\s+)?(?:classes|classrooms?|courses)\b",
+            low_c,
+        ):
             cls_inputs["class_name"] = "__list__"
             return recipe.resolve_inputs(cls_inputs)
-        m_cls = re.search(r"\b(?:from|in)\s+(?:classroom\s+)?[\"']?([^\"'\n]+?)[\"']?(?:\s+--|\s+topic|\s*$)", cleaned_task, re.I)
-        if m_cls:
-            cand_c = re.sub(r"^(?:the|my)\s+", "", m_cls.group(1).strip(), flags=re.I)
-            cand_c = re.sub(r"\s+topic$", "", cand_c, flags=re.I)
-            if cand_c:
-                cls_inputs["class_name"] = cand_c
-        m_top = re.search(r"\bfrom\s+(?:the\s+)?[\"']?([^\"'\n]+?)[\"']?\s+topic\b", cleaned_task, re.I)
+        m_lim = re.search(r"\b(?:cap|max|limit)\s+(\d+)\b", low_c)
+        if m_lim:
+            cls_inputs["max_files"] = int(m_lim.group(1))
+        task_no_lim = re.sub(r"\b(?:cap|max|limit)\s+\d+\b", "", cleaned_task, flags=re.I).strip()
+        m_top = re.search(r"\b(?:from|in|under)\s+(?:the\s+)?[\"']?([^\"'\n]+?)[\"']?\s+topic\b", task_no_lim, re.I)
+        task_for_cls = task_no_lim
         if m_top:
             cls_inputs["topic"] = m_top.group(1).strip()
+            task_for_cls = (task_no_lim[: m_top.start()] + " " + task_no_lim[m_top.end() :]).strip()
+        m_cls = re.search(
+            r"\b(?:from|in)\s+(?:my\s+)?(?:classroom\s+)?[\"']?([^\"'\n]+?)[\"']?(?:\s+--|\s+topic|\s*$)",
+            task_for_cls,
+            re.I,
+        )
+        if m_cls:
+            cand_c = re.sub(r"^(?:the|my)\s+", "", m_cls.group(1).strip(), flags=re.I)
+            cand_c = re.sub(r"\s+(?:topic|classroom|class|course)$", "", cand_c, flags=re.I).strip()
+            if cand_c:
+                cls_inputs["class_name"] = cand_c
         if "pdf" in low_c:
             cls_inputs["kinds"] = "pdf"
         elif "slides" in low_c:
             cls_inputs["kinds"] = "slides"
-        m_lim = re.search(r"\b(?:cap|max|limit)\s+(\d+)\b", low_c)
-        if m_lim:
-            cls_inputs["max_files"] = int(m_lim.group(1))
         if cls_inputs.get("class_name"):
             return recipe.resolve_inputs(cls_inputs)
 
     if recipe.name == "gmail-search":
-        return recipe.resolve_inputs({"question": (task or "").strip()})
+        gm_inputs: dict[str, Any] = {"question": (task or "").strip()}
+        if url:
+            gm_inputs["url"] = url
+        return recipe.resolve_inputs(gm_inputs)
 
     if recipe.name == "youtube-upload":
         t_low = (task or "").lower()
@@ -622,12 +706,17 @@ async def extract_recipe_inputs(
 
     # Deterministic fallbacks for URL and Google Form quantities/types when LLM omits them or times out
     input_names = {i.name for i in recipe.inputs}
-    if url and "url" in input_names and not extracted.get("url"):
+    if url and ("url" in input_names or recipe.name == "google-form") and not extracted.get("url"):
         extracted["url"] = url
-    elif "url" in input_names and not extracted.get("url"):
+        if recipe.name == "google-form":
+            extracted["forms_url"] = url
+    elif ("url" in input_names or recipe.name == "google-form") and not extracted.get("url"):
         m = _URL_IN_TASK_RE.search(task or "")
         if m:
-            extracted["url"] = m.group(0).rstrip(".,;)")
+            found_u = m.group(0).rstrip(".,;)")
+            extracted["url"] = found_u
+            if recipe.name == "google-form":
+                extracted["forms_url"] = found_u
 
     if "questions" in input_names and not extracted.get("questions"):
         m_num = re.search(r"\b(\d{1,2})\s+(?:questions?|mcqs?|short\s+answer|checkbox(?:es)?|dropdowns?|items?)\b", task or "", re.I)
@@ -649,16 +738,37 @@ async def extract_recipe_inputs(
 
     if recipe.name == "google-form":
         clean_nl = strip_leading_spark_command(task)
-        m_title_explicit = re.search(r'\btitle\s+["\']?([^"\'\n]+?)["\']?(?:$|\s+with\s+|\s+--)', clean_nl, re.I)
+        clean_nl_no_title = re.sub(
+            r'[,;]?\s*(?:\btitled?\b|--title)\s+["\']?[^"\'\n]+?["\']?(?=$|\s+with\s+|\s+--)',
+            "",
+            clean_nl,
+            flags=re.I,
+        ).strip()
+        m_on = re.search(r"\b(?:on|about|for)\s+([^,.;]+)", clean_nl_no_title, re.I)
+        subj_phrase = ""
+        if m_on:
+            subj_phrase = re.sub(
+                r"\s+(?:with\s+(?:\d+\s+(?:questions?|mcqs?|items?)|correct\s+answers?|answer\s+key|emails?)|and\s+collect\s+email).*$",
+                "",
+                m_on.group(1).strip(),
+                flags=re.I,
+            ).strip()
+
+        m_title_explicit = re.search(
+            r'(?:\btitled?\b|--title)\s+["\']?([^"\'\n]+?)["\']?(?:$|\s+with\s+|\s+--)',
+            clean_nl,
+            re.I,
+        )
         if m_title_explicit:
-            extracted["topic"] = m_title_explicit.group(1).strip()
+            explicit_title = m_title_explicit.group(1).strip()
+            extracted["form_title"] = explicit_title
+            extracted["topic"] = subj_phrase or explicit_title
         else:
             m_q = re.search(r'["\']([^"\']+)["\']', clean_nl)
             if m_q and (not extracted.get("topic") or "quiz" in m_q.group(1).lower()):
                 extracted["topic"] = m_q.group(1).strip()
-            elif not extracted.get("topic"):
-                m_on = re.search(r"\b(?:on|about|for)\s+([^,.;]+)", clean_nl, re.I)
-                extracted["topic"] = (m_on.group(1).strip() if m_on else clean_nl) or "Generated Form"
+            elif not extracted.get("topic") or re.search(r"\b\d+\s+questions?\b", str(extracted.get("topic") or ""), re.I):
+                extracted["topic"] = subj_phrase or clean_nl or "Generated Form"
 
     if "topic" in input_names and not extracted.get("topic"):
         extracted["topic"] = strip_leading_spark_command(task)

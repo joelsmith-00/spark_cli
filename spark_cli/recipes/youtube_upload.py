@@ -126,7 +126,10 @@ def prompt_made_for_kids(
     while True:
         out.print(f"[{YELLOW}]Required by YouTube:[/] Is this upload Made for Kids? (no automatic default)")
         try:
-            ans = (reader("Made for kids? [yes/no]: ") or "").strip().lower()
+            from spark_cli.ui.dashboard import paused_active_dashboard
+
+            with paused_active_dashboard():
+                ans = (reader("Made for kids? [yes/no]: ") or "").strip().lower()
         except (EOFError, KeyboardInterrupt) as exc:
             raise ValueError("Upload cancelled: '--made-for-kids yes|no' is required.") from exc
         if ans in ("yes", "y"):
@@ -1041,7 +1044,10 @@ class YouTubeUploadRecipe(Recipe):
                 approved = bool(confirm_fn(items))
             elif os.environ.get("SPARK_NON_INTERACTIVE") != "1":
                 try:
-                    ans = (builtins.input("Start YouTube upload queue? [y/n]: ") or "n").strip().lower()
+                    from spark_cli.ui.dashboard import paused_active_dashboard
+
+                    with paused_active_dashboard():
+                        ans = (builtins.input("Start YouTube upload queue? [y/n]: ") or "n").strip().lower()
                     approved = ans in ("y", "yes")
                 except (EOFError, KeyboardInterrupt):
                     approved = False

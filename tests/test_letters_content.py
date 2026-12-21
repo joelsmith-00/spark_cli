@@ -585,3 +585,45 @@ def test_bonafide_event_deterministic_extraction_and_timeout_fallback(
     assert gen_bon.spec.letter_type == "bonafide"
     assert gen_bon.spec.recipient_title == "Head of the Department"
     assert gen_bon.had_missing_fields is False
+
+
+def test_permission_letter_double_for_date_and_purpose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'for 15 December for attending seminar' extracts BOTH date and purpose without prompting."""
+    from spark_cli.docs.profile import UserProfile, save_user_profile
+
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path))
+    save_user_profile(UserProfile(name="Test Person"))
+    provider = FakeLetterProvider(
+        responses=[
+            json.dumps(
+                {
+                    "letter_type": "permission",
+                    "recipient_title": "Head of the Department",
+                    "raw_dates": "15 December",
+                    "purpose": None,
+                }
+            ),
+            json.dumps(
+                {
+                    "subject": "Request for Permission for Attending Seminar on 15 December 2026",
+                    "paragraphs": ["I respectfully request permission to attend the seminar on 15 December 2026."],
+                }
+            ),
+        ]
+    )
+    gen = asyncio.run(
+        generate_letter_spec(
+            "write a permission letter to my HOD for 15 December for attending seminar",
+            provider=provider,
+            ask_missing=False,
+            console=Console(file=StringIO(), no_color=True),
+            today=date(2026, 12, 14),
+        )
+    )
+    assert gen.spec.letter_type == "permission"
+    assert gen.spec.recipient_title == "Head of the Department"
+    assert gen.spec.fields.get("purpose") == "attending seminar"
+    assert "15 December 2026" in (gen.spec.fields.get("start_date") or "")
+    assert "purpose" not in gen.missing_fields

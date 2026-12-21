@@ -46,6 +46,7 @@ from spark_cli.agent.actions import (
     validate_action,
 )
 from spark_cli.agent.completion import (
+    CompletionSignal,
     detect_completion_signal,
     is_state_changing_goal_action,
     verify_completion_yes_no,
@@ -330,6 +331,7 @@ async def run_task(
     logger.set_plan(plan)
 
     guard = AgentGuard()
+    dup_click_streak = 0
     recent_actions: list[str] = []
     action_summaries: list[str] = []
     files_collected: list[str] = []
@@ -860,6 +862,52 @@ async def run_task(
                 el_dup = snapshot.get_element(parsed_action.id)
                 lbl_dup = (el_dup.label if el_dup else "") or ""
                 if not re.search(r"\b(next|continue|step)\b", lbl_dup, re.I):
+                    dup_click_streak += 1
+                    if dup_click_streak >= 2 and not is_error_page(snapshot.url, snapshot.title, snapshot.visible_text):
+                        rep_sig = CompletionSignal(
+                            kind="repeat_guard",
+                            reason=f"Already clicked [{parsed_action.id}] ('{lbl_dup}') and updated page.",
+                            snippet=re.sub(r"\s+", " ", (snapshot.visible_text or ""))[:200],
+                            strong=False,
+                        )
+                        is_done_rep, rep_done_msg = await verify_completion_yes_no(
+                            task,
+                            snapshot,
+                            snapshot,
+                            rep_sig,
+                            helper_provider,
+                        )
+                        if is_done_rep:
+                            final_success = True
+                            loop_completed = True
+                            final_url = snapshot.url
+                            final_text = rep_done_msg
+                            dur_s = time.monotonic() - step_start
+                            rep_fin_res = ActionResult(
+                                ok=True,
+                                changed=False,
+                                message=f"loop-completed: {final_text}",
+                                new_url=final_url,
+                            )
+                            fin_snap = await take_snapshot(active_session.page, include_screenshot=True)
+                            logger.log_step(
+                                step_num,
+                                snapshot,
+                                prompt_text,
+                                raw_output,
+                                parsed_action,
+                                rep_fin_res,
+                                dur_s,
+                                screenshot_jpeg=fin_snap.screenshot_jpeg,
+                            )
+                            for _idx in range(1, len(plan.subgoals) + 1):
+                                plan.mark_done(_idx)
+                            plan.current_index = len(plan.subgoals)
+                            dashboard.set_plan(plan)
+                            dashboard.finish_step(step_num, "Loop-completed", "ok", dur_s)
+                            if not dashboard.use_live:
+                                out_console.print(f"[{CYAN}][{step_num}][/] [{GREEN}]✔ Loop-completed:[/] {final_text}")
+                            break
                     dup_msg = (
                         f"You already clicked [{parsed_action.id}] ('{lbl_dup}') and updated the page. "
                         "Do NOT click it again — pick a visible link or a different element now."
@@ -1517,6 +1565,64 @@ async def run_task(
                                 f"[{CYAN}][{step_num}][/] [{GREEN}]✔ Loop-completed:[/] {final_text}"
                             )
                         break
+
+            # Leaf-page navigation check: clicked a link/button cleanly to a terminal content page with 0 elements
+            if (
+                noop_res is None
+                and res.ok
+                and isinstance(parsed_action, ClickAction)
+                and after_snap.url != snapshot.url
+                and not after_snap.elements
+                and bool((after_snap.visible_text or "").strip())
+                and not is_error_page(after_snap.url, after_snap.title, after_snap.visible_text)
+            ):
+                dup_click_streak = 0
+                leaf_sig = CompletionSignal(
+                    kind="leaf_navigation",
+                    reason=f"Navigated cleanly to {after_snap.url}",
+                    snippet=re.sub(r"\s+", " ", (after_snap.visible_text or ""))[:200],
+                    strong=False,
+                )
+                is_leaf_done, leaf_done_msg = await verify_completion_yes_no(
+                    task,
+                    snapshot,
+                    after_snap,
+                    leaf_sig,
+                    helper_provider,
+                )
+                if is_leaf_done:
+                    final_success = True
+                    loop_completed = True
+                    final_url = after_snap.url
+                    final_text = leaf_done_msg
+                    dur_s = time.monotonic() - step_start
+                    leaf_fin_res = ActionResult(
+                        ok=True,
+                        changed=True,
+                        message=f"loop-completed: {final_text}",
+                        new_url=final_url,
+                    )
+                    logger.log_step(
+                        step_num,
+                        snapshot,
+                        prompt_text,
+                        raw_output,
+                        parsed_action,
+                        leaf_fin_res,
+                        dur_s,
+                        screenshot_jpeg=after_snap.screenshot_jpeg,
+                    )
+                    for _idx in range(1, len(plan.subgoals) + 1):
+                        plan.mark_done(_idx)
+                    plan.current_index = len(plan.subgoals)
+                    dashboard.set_plan(plan)
+                    dashboard.finish_step(step_num, "Loop-completed", "ok", dur_s)
+                    if not dashboard.use_live:
+                        out_console.print(f"[{CYAN}][{step_num}][/] [{GREEN}]✔ Loop-completed:[/] {final_text}")
+                    break
+
+            if res.ok and res.changed:
+                dup_click_streak = 0
 
             # Auto-finish extraction-only tasks or repeated identical non-empty extracts (prevent 40-step Extract loops)
             if (

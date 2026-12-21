@@ -285,3 +285,14 @@ def test_updater_version_check_and_interactive_confirm(
     assert "v9.9.0" in msg
     assert any(c[:2] == ["git", "pull"] for c in calls)
     assert any("pip" in c for c in calls)
+
+    # CLI `spark update --check` shows update available without touching files or prompting
+    with (
+        patch("spark_cli.updater._default_fetch_release", return_value=fake_release_newer),
+        patch("spark_cli.updater.apply_update", side_effect=AssertionError("Must not update on --check!")) as _m2,
+    ):
+        res_chk = cli_runner.invoke(app, ["update", "--check"])
+    assert res_chk.exit_code == 0
+    plain_chk = re.sub(r"\x1b\[[0-9;]*m", "", res_chk.output)
+    assert "v99.0.0" in plain_chk or "v9.9.0" in plain_chk
+    assert "Check-only mode" in plain_chk

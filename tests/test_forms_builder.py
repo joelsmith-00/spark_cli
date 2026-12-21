@@ -559,6 +559,64 @@ def test_forms_idempotent_crash_retry_reuses_same_form_id_and_cleanup_cli(
     assert "mock-form-123" in out_links.stdout
 
 
+def test_forms_smart_autodetect_linear_scale_override_recovered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When Forms auto-switches a card to Linear scale after typing 'How would you rate...', builder switches back to Multiple choice."""
+    from spark_cli.recipes.forms.builder import _fill_choice_options, _fill_textbox, _set_question_type
+
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
+    html_page = """<!doctype html><html><body>
+      <div class="card">
+        <textarea aria-label="Question"></textarea>
+        <div role="listbox" aria-label="Question type" id="qtype">Multiple choice</div>
+        <div id="opts"><input aria-label="option value" value="Option 1" /></div>
+      </div>
+      <div id="menu" style="display:none">
+        <div role="option" onclick="setType('Multiple choice')">Multiple choice</div>
+        <div role="option" onclick="setType('Linear scale')">Linear scale</div>
+      </div>
+      <script>
+        const qt = document.getElementById('qtype');
+        const opts = document.getElementById('opts');
+        const menu = document.getElementById('menu');
+        function setType(t) {
+          qt.textContent = t;
+          menu.style.display = 'none';
+          if (t === 'Multiple choice') {
+            opts.innerHTML = '<input aria-label="option value" value="Option 1" /><button type="button" aria-label="Add option" onclick="addOpt()">Add option</button>';
+          } else {
+            opts.innerHTML = '<span id="scale">1 to 5</span>';
+          }
+        }
+        function addOpt() {
+          const inp = document.createElement('input');
+          inp.setAttribute('aria-label', 'option value');
+          opts.insertBefore(inp, opts.querySelector('button'));
+        }
+        qt.onclick = () => { menu.style.display = 'block'; };
+        document.querySelector('textarea').addEventListener('input', (e) => {
+          if (e.target.value.toLowerCase().includes('how would you rate')) {
+            setTimeout(() => setType('Linear scale'), 150);
+          }
+        });
+      </script>
+    </body></html>"""
+
+    async def _run() -> list[str]:
+        async with BrowserSession(headless=True) as sess:
+            await sess.page.set_content(html_page)
+            card = sess.page.locator(".card")
+            q = Question(type="multiple_choice", text="How would you rate the event?", options=["Good", "Excellent"])
+            await _fill_textbox(card.get_by_role("textbox", name="Question"), q.text)
+            await asyncio.sleep(0.45)
+            await _set_question_type(sess.page, card, q, {})
+            await _fill_choice_options(card, q.options)
+            inps = card.locator('input[aria-label="option value"]')
+            return [await inps.nth(i).input_value() for i in range(await inps.count())]
+
+    vals = asyncio.run(_run())
+    assert vals == ["Good", "Excellent"]
+
+
 @pytest.mark.live
 @pytest.mark.skipif(
     os.environ.get("SPARK_LIVE_TEST") != "1",

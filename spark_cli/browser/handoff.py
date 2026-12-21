@@ -228,14 +228,17 @@ async def wait_for_human(
     except Exception:
         pass
 
-    out_console.print(
-        Panel(
-            f"[bold]Action required:[/bold] Please complete the [bold {YELLOW}]{reason}[/] "
-            "in the browser window, then press [bold cyan]Enter[/bold cyan] in this terminal to continue.",
-            title=f"[bold {YELLOW}]⚡ Human Handoff ({reason})[/]",
-            border_style=PURPLE,
-            padding=(0, 2),
-        )
-    )
+    from spark_cli.ui.dashboard import paused_active_dashboard
 
-    await asyncio.to_thread(input, "")
+    with paused_active_dashboard():
+        out_console.print(
+            Panel(
+                f"[bold]Action required:[/bold] Please complete the [bold {YELLOW}]{reason}[/] "
+                "in the browser window, then press [bold cyan]Enter[/bold cyan] in this terminal to continue.",
+                title=f"[bold {YELLOW}]⚡ Human Handoff ({reason})[/]",
+                border_style=PURPLE,
+                padding=(0, 2),
+            )
+        )
+
+        await asyncio.to_thread(input, "")

@@ -122,7 +122,7 @@ class GoogleFormRecipe(Recipe):
     def resolve_inputs(self, raw_inputs: dict[str, Any]) -> dict[str, Any]:
         """Resolve standard RecipeInput fields while preserving optional internal overrides."""
         resolved = super().resolve_inputs(raw_inputs)
-        for passthrough in ("forms_url", "form_spec", "spec_json", "source_text", "yes"):
+        for passthrough in ("url", "forms_url", "form_spec", "spec_json", "source_text", "form_title", "yes"):
             if passthrough in raw_inputs and raw_inputs[passthrough] is not None:
                 resolved[passthrough] = raw_inputs[passthrough]
         return resolved
@@ -154,12 +154,20 @@ class GoogleFormRecipe(Recipe):
                 source_text=inputs.get("source_text"),
             )
 
+        explicit_title = str(inputs.get("form_title") or "").strip()
+        if explicit_title:
+            form_spec = form_spec.model_copy(update={"title": explicit_title[:120]})
+
         if os.environ.get("SPARK_LIVE_TEST") == "1" and "spark test" not in (form_spec.title or "").lower():
             form_spec = form_spec.model_copy(update={"title": f"Spark Test - {form_spec.title}"})
 
+        env_forms = os.environ.get("SPARK_TEST_FORMS_URL", "").strip()
+        eff_forms_url = str(inputs.get("forms_url") or inputs.get("url") or "")
+        if not eff_forms_url and env_forms.startswith(("http://127.0.0.1:", "http://localhost:")):
+            eff_forms_url = env_forms
         return {
             "form_spec": form_spec.model_dump(),
-            "url": str(inputs.get("forms_url") or DEFAULT_FORMS_HOME_URL),
+            "url": eff_forms_url or DEFAULT_FORMS_HOME_URL,
             "copy": bool(inputs.get("copy", False)),
             "yes": bool(inputs.get("yes", True)),
         }

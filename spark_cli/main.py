@@ -701,7 +701,7 @@ def run_task(
         local_route = classify_local_route(task)
         if local_route is not None:
             try:
-                if _run_async(execute_local_route(local_route, console=console, out_path=out)):
+                if _run_async(execute_local_route(local_route, console=console, out_path=out, headless=headless)):
                     return
             except PermissionError as err:
                 _handle_files_permission_error(err, str(local_route.get("path") or local_route.get("target") or ""))
@@ -787,7 +787,7 @@ def run_task(
         local_route = classify_local_route(task)
         if local_route is not None:
             try:
-                if _run_async(execute_local_route(local_route, console=console, out_path=out)):
+                if _run_async(execute_local_route(local_route, console=console, out_path=out, headless=headless)):
                     return
             except PermissionError as err:
                 _handle_files_permission_error(err, str(local_route.get("path") or ""))
@@ -1950,6 +1950,11 @@ def version_cmd(
 
 @app.command(name="update")
 def update_cmd(
+    check: bool = typer.Option(
+        False,
+        "--check",
+        help="Check the latest GitHub release tag over HTTPS without modifying files.",
+    ),
     yes: bool = typer.Option(
         False,
         "--yes",
@@ -1989,6 +1994,9 @@ def update_cmd(
             border_style=PURPLE,
         )
     )
+    if check:
+        console.print("[dim]Check-only mode (--check): no files modified.[/dim]")
+        return
     if not yes:
         try:
             ans = (builtins.input(f"Update Spark CLI to {res.release.tag_name}? [y/N]: ") or "").strip().lower()
@@ -6476,6 +6484,14 @@ def paper_cmd(
         from spark_cli.browser import BrowserSession
 
         async def _run_docs_flow() -> Any:
+            docs_u = "https://docs.new?hl=en"
+            drive_u = "https://drive.google.com/drive/u/0/my-drive?hl=en"
+            env_d = os.environ.get("SPARK_TEST_DOCS_URL", "").strip()
+            if env_d.startswith(("http://127.0.0.1:", "http://localhost:")):
+                docs_u = env_d
+            env_dr = os.environ.get("SPARK_TEST_DRIVE_URL", "").strip()
+            if env_dr.startswith(("http://127.0.0.1:", "http://localhost:")):
+                drive_u = env_dr
             async with BrowserSession(
                 profile=cfg.profile,
                 headless=eff_headless,
@@ -6485,6 +6501,8 @@ def paper_cmd(
                 return await execute_google_docs_paper(
                     project,
                     sess,
+                    docs_url=docs_u,
+                    drive_url=drive_u,
                     dl_dir=out,
                     provider=provider,
                     config=cfg,
@@ -6500,6 +6518,7 @@ def paper_cmd(
         aspects_line = ", ".join(f"{k}={v:.2f}" for k, v in aspects_map.items()) if aspects_map else "-"
         console.print(
             Panel(
+                f"Route: {res.outputs.get('route_used') or '-'}\n"
                 f"Title: {res.outputs.get('title')}\n"
                 f"Google Docs URL: {res.outputs.get('doc_url') or '-'}\n"
                 f"Word (.docx): {res.outputs.get('docx_path') or '-'}\n"

@@ -254,11 +254,13 @@ def save_schedules(entries: list[ScheduleEntry]) -> None:
 
 
 def get_schedule(schedule_id: str) -> ScheduleEntry:
-    """Find a schedule by exact ID (or unambiguous prefix)."""
+    """Find a schedule by exact ID (or unambiguous prefix, or 'latest'/'last')."""
     entries = load_schedules()
     for e in entries:
         if e.id == schedule_id:
             return e
+    if schedule_id.lower() in ("latest", "last") and entries:
+        return entries[-1]
     matches = [e for e in entries if e.id.startswith(schedule_id)]
     if len(matches) == 1:
         return matches[0]

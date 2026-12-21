@@ -192,6 +192,8 @@ def classify_local_route(task: str) -> Optional[dict[str, Any]]:
             "ref": ref_target,
             "path": ref_target or "",
             "resume": m_resume.group(1) if m_resume else None,
+            "docs": ("google docs" in low or "in docs" in low or "--docs" in low),
+            "headless": "--headless" in low,
             "yes": "--yes" in low,
         }
 
@@ -309,8 +311,8 @@ def classify_local_route(task: str) -> Optional[dict[str, Any]]:
     ):
         return {"route": "index_ask", "question": raw, "query": _strip_mentions_prefix(raw)}
 
-    # 5. Date queries: "what did I download today", "files changed this week", "recent files"
-    if any(
+    # 5. Date queries: "what did I download today", "files changed this week", "recent files", "recent"
+    if re.match(r"^recent(?:\s+(?:pdf|docx|txt|md|mp4|files?)s?)?$", low) or any(
         phrase in low
         for phrase in (
             "download today",
@@ -388,6 +390,7 @@ async def execute_local_route(
     provider: Optional[BaseProvider] = None,
     input_fn: Optional[Callable[[str], str]] = None,
     out_path: Optional[str] = None,
+    headless: Optional[bool] = None,
 ) -> bool:
     """Execute a routed local file/index/app task via allowlist-guarded tools."""
     out = console or create_console()
@@ -767,7 +770,12 @@ async def execute_local_route(
         return True
 
     if rtype == "paper_guided":
+        import os
+        from spark_cli.browser import BrowserSession
+        from spark_cli.config import load_config
         from spark_cli.paper.collector import collect_paper_content
+        from spark_cli.paper.docs_writer import execute_google_docs_paper
+        from spark_cli.ui.theme import GREEN
 
         active_provider = provider
         if active_provider is None:
@@ -777,7 +785,7 @@ async def execute_local_route(
                 active_provider = get_provider(warn_on_fallback=False)
             except Exception:
                 active_provider = None
-        await collect_paper_content(
+        project = await collect_paper_content(
             ref_path=route_spec.get("ref"),
             resume_id=route_spec.get("resume"),
             provider=active_provider,
@@ -785,6 +793,64 @@ async def execute_local_route(
             input_fn=input_fn,
             yes=bool(route_spec.get("yes")),
         )
+        if project.status in ("approved", "completed"):
+            should_docs = bool(route_spec.get("docs"))
+            if not should_docs and not route_spec.get("yes"):
+                from spark_cli.office.recipes import _prompt_confirm_line
+
+                ans = _prompt_confirm_line("Write approved paper in Google Docs now? [y/n] ", input_fn=input_fn)
+                should_docs = bool(ans and ans.strip().lower() in ("y", "yes"))
+            if should_docs:
+                cfg = load_config()
+                eff_headless = (
+                    headless
+                    if headless is not None
+                    else (True if route_spec.get("headless") else cfg.headless)
+                )
+                docs_url = "https://docs.new?hl=en"
+                drive_url = "https://drive.google.com/drive/u/0/my-drive?hl=en"
+                env_docs = os.environ.get("SPARK_TEST_DOCS_URL", "").strip()
+                if env_docs.startswith(("http://127.0.0.1:", "http://localhost:")):
+                    docs_url = env_docs
+                env_drive = os.environ.get("SPARK_TEST_DRIVE_URL", "").strip()
+                if env_drive.startswith(("http://127.0.0.1:", "http://localhost:")):
+                    drive_url = env_drive
+                async with BrowserSession(
+                    profile=cfg.profile,
+                    headless=eff_headless,
+                    downloads_dir=out_path or cfg.downloads_dir,
+                    config=cfg,
+                ) as sess:
+                    res = await execute_google_docs_paper(
+                        project,
+                        sess,
+                        docs_url=docs_url,
+                        drive_url=drive_url,
+                        dl_dir=out_path,
+                        provider=active_provider,
+                        config=cfg,
+                        ui=out,
+                        yes=bool(route_spec.get("yes")),
+                        input_fn=input_fn,
+                    )
+                fid_val = res.outputs.get("fidelity_score")
+                aspects_map = res.outputs.get("aspect_scores") or {}
+                aspects_line = ", ".join(f"{k}={v:.2f}" for k, v in aspects_map.items()) if aspects_map else "-"
+                out.print(
+                    Panel(
+                        f"Route: {res.outputs.get('route_used') or '-'}\n"
+                        f"Title: {res.outputs.get('title')}\n"
+                        f"Google Docs URL: {res.outputs.get('doc_url') or '-'}\n"
+                        f"Word (.docx): {res.outputs.get('docx_path') or '-'}\n"
+                        f"PDF (.pdf): {res.outputs.get('pdf_path') or '-'}\n"
+                        f"Verification: {res.outputs.get('verification') or '-'}\n"
+                        f"Fidelity Score: {f'{fid_val:.2f}' if isinstance(fid_val, (int, float)) else '-'}\n"
+                        f"Aspect Scores: {aspects_line}\n"
+                        f"Side-by-side PNG: {res.outputs.get('side_by_side_path') or '-'}",
+                        title=f"[bold {YELLOW}]⚡ Google Docs Paper Complete[/]",
+                        border_style=GREEN,
+                    )
+                )
         return True
 
     if rtype == "pdf_fill":

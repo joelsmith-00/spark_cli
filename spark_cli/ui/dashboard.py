@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import threading
 import time
-from typing import TYPE_CHECKING, Any, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Literal, Optional, Sequence
 
 from rich import box
 from rich.console import Console, RenderableType
@@ -35,6 +37,25 @@ from spark_cli.ui.theme import (
 StatusState = Literal["running", "waiting", "error", "done"]
 
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+_ACTIVE_DASHBOARDS_LOCK = threading.Lock()
+_ACTIVE_DASHBOARDS: list["SparkDashboard"] = []
+
+
+@contextmanager
+def paused_active_dashboard() -> Iterator[None]:
+    """Pause any active Rich Live dashboard while interactive terminal prompts run."""
+    with _ACTIVE_DASHBOARDS_LOCK:
+        active = list(_ACTIVE_DASHBOARDS)
+    paused_here: list[SparkDashboard] = []
+    for dash in active:
+        if dash.use_live and dash._live is not None and not dash._paused:
+            dash.pause()
+            paused_here.append(dash)
+    try:
+        yield
+    finally:
+        for dash in reversed(paused_here):
+            dash.resume()
 
 
 @dataclass
@@ -153,10 +174,16 @@ class SparkDashboard:
         )
         self._live.start()
         self._paused = False
+        with _ACTIVE_DASHBOARDS_LOCK:
+            if self not in _ACTIVE_DASHBOARDS:
+                _ACTIVE_DASHBOARDS.append(self)
         self._sync_animator()
 
     def stop(self) -> None:
         """Stop the Rich Live display and background animation timer cleanly."""
+        with _ACTIVE_DASHBOARDS_LOCK:
+            if self in _ACTIVE_DASHBOARDS:
+                _ACTIVE_DASHBOARDS.remove(self)
         self._animator.stop()
         if self._live is not None:
             try:

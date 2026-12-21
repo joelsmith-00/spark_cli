@@ -97,6 +97,9 @@ SLASH_COMMANDS: dict[str, str] = {
     "/duplicates": "Find duplicate indexed files by SHA-256 (/duplicates [path])",
     "/folder-summary": "Summarize folder counts, newest files & size (/folder-summary <path>)",
     "/outputs": "List saved outputs in ~/.spark/outputs",
+    "/office": "Run local Word/Excel/PPTX/PDF tools (/office word|excel|pptx|pdf ...)",
+    "/schedule": "Manage recurring schedules (list | add | show | run-now | remove)",
+    "/update": "Check GitHub releases or update Spark CLI (/update [--check] [--yes])",
     "/clear": "Clear the terminal screen",
     "/exit": "Exit Spark interactive session",
 }
@@ -168,6 +171,18 @@ SUBCOMMANDS: dict[str, dict[str, str]] = {
         "github": "Sign in to GitHub",
         "linkedin": "Sign in to LinkedIn",
         "classroom": "Sign in to Google Classroom",
+    },
+    "/schedule": {
+        "list": "List scheduled tasks",
+        "add": "Add a recurring schedule",
+        "show": "Inspect one schedule",
+        "run-now": "Run a schedule once immediately",
+        "pause": "Pause a schedule",
+        "resume": "Resume a paused schedule",
+        "remove": "Delete a schedule",
+    },
+    "/update": {
+        "--check": "Check latest release without applying changes",
     },
 }
 
@@ -2131,6 +2146,18 @@ class InteractiveSession:
                     )
                 return True
 
+            if cmd in ("/schedule", "/update", "/office", "/version"):
+                from spark_cli.main import app as _cli_app
+
+                _cli_app([cmd.lstrip("/"), *args], standalone_mode=False)
+                return True
+
+            if cmd in ("/word", "/excel", "/pptx", "/pdf"):
+                from spark_cli.main import app as _cli_app
+
+                _cli_app(["office", cmd.lstrip("/"), *args], standalone_mode=False)
+                return True
+
             self.console.print(
                 f"[yellow]Unknown command '{tokens[0]}'.[/yellow] Type [cyan]/help[/cyan] for commands."
             )
@@ -2205,6 +2232,46 @@ class InteractiveSession:
 
         tokens = _split_tokens(raw_stripped)
         if not tokens:
+            return True
+
+        # Dispatch known Spark CLI subcommands typed without a leading `/` inside the interactive session
+        head_tok = tokens[0].lower()
+        rest_low = tokens[1].lower() if len(tokens) > 1 else ""
+        is_office_sub = (
+            (head_tok == "word" and rest_low in ("replace", "fill", "merge", "--help"))
+            or (head_tok == "excel" and rest_low in ("from-csv", "summarize", "clean", "--help"))
+            or (head_tok == "pptx" and rest_low in ("build", "--help"))
+            or (head_tok == "pdf" and rest_low in ("merge", "split", "extract", "rotate", "watermark", "to-text", "--help"))
+        )
+        is_explicit_cli_subcmd = (
+            head_tok in ("workspace", "schedule", "update", "version", "fill-pdf", "pdf-analyze", "selftest", "office")
+            or (head_tok == "paper" and (len(tokens) == 1 or tokens[1].startswith("--")))
+            or (head_tok == "duplicates" and (len(tokens) == 1 or tokens[1].startswith(("-", "/", "~", "."))))
+            or is_office_sub
+            or (head_tok == "cleanup" and rest_low in ("list", "--help"))
+        )
+        if is_explicit_cli_subcmd:
+            if head_tok in ("workspace", "fill-pdf", "pdf-analyze", "paper", "duplicates", "schedule", "update", "version", "office"):
+                slash_equiv = "/" + raw_stripped
+                return self.handle_slash_command(slash_equiv)
+            cli_argv = ["office", *tokens] if is_office_sub else tokens
+            try:
+                from click.exceptions import Exit as _ClickExit
+                from spark_cli.main import app as _cli_app
+
+                _cli_app(cli_argv, standalone_mode=False)
+            except (typer.Exit, SystemExit, _ClickExit):
+                pass
+            except KeyboardInterrupt:
+                self.console.print("[yellow]Cancelled.[/yellow]")
+            except Exception as exc:
+                render_friendly_error(
+                    self.console,
+                    exc,
+                    verbose="--verbose" in tokens,
+                    context=head_tok,
+                    config=self._explicit_config,
+                )
             return True
 
         # Preserve explicit `form build "<topic>" --questions 5 --yes` / `form "<topic>"` flags cleanly

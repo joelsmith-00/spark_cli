@@ -352,6 +352,17 @@ def _render_mock_docs_editor_html(server: ThreadingHTTPServer) -> str:
     initial_json = _json.dumps(state)
     cols_hidden_attr = " hidden" if fail_menu == "columns" else ""
     page_setup_hidden_attr = " hidden" if fail_menu == "page_setup" else ""
+    table_1x1_hidden_attr = " hidden" if fail_menu == "dim_picker" else ""
+    dim_picker_html = (
+        '<div class="goog-dimension-picker" role="grid" aria-label="Insert table dimension picker" tabindex="0">'
+        '<div class="goog-dimension-picker-highlighted" role="gridcell" aria-label="1 by 1" onclick="markPickerClicked()"></div>'
+        '<div class="goog-dimension-picker-unhighlighted" role="gridcell" aria-label="2 by 1" onclick="markPickerClicked()"></div>'
+        '<div class="goog-dimension-picker-status" role="status">0 x 0</div>'
+        "</div>"
+        if fail_menu == "dim_picker"
+        else ""
+    )
+    table_verify_fail_js = "true" if fail_menu == "table_verify" else "false"
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -403,7 +414,8 @@ def _render_mock_docs_editor_html(server: ThreadingHTTPServer) -> str:
         </div>
         <button type="button" role="menuitem" id="menu-table" class="menu-item" onclick="toggleSubmenu('table-submenu')">Table ▸</button>
         <div id="table-submenu" class="submenu-popup" hidden>
-          <button type="button" role="menuitem" id="menu-table-1x1" class="menu-item" onclick="insertOneByOneTable()">1x1</button>
+          <button type="button" role="menuitem" id="menu-table-1x1" class="menu-item" onclick="insertOneByOneTable()"{table_1x1_hidden_attr}>1x1</button>
+          {dim_picker_html}
         </div>
       </div>
     </div>
@@ -651,8 +663,36 @@ function toggleItalicCmd() {{
   placeCaretAtEnd(editor);
   pushDocState();
 }}
+function markPickerClicked() {{
+  docState.picker_clicked = true;
+  pushDocState();
+}}
+let pickerDim = {{ cols: 0, rows: 0 }};
+document.addEventListener('keydown', (e) => {{
+  const sub = document.getElementById('table-submenu');
+  if (!sub || sub.hidden) return;
+  const st = sub.querySelector('.goog-dimension-picker-status');
+  if (!st) return;
+  if (e.key === 'ArrowRight') {{
+    e.preventDefault();
+    pickerDim.rows = Math.max(1, pickerDim.rows);
+    pickerDim.cols = Math.min(5, pickerDim.cols + 1);
+    st.textContent = `${{pickerDim.cols}} x ${{pickerDim.rows}}`;
+  }} else if (e.key === 'ArrowLeft') {{
+    e.preventDefault();
+    pickerDim.cols = Math.max(1, pickerDim.cols - 1);
+    st.textContent = `${{pickerDim.cols}} x ${{pickerDim.rows}}`;
+  }} else if (e.key === 'Enter' && pickerDim.cols >= 1 && pickerDim.rows >= 1) {{
+    e.preventDefault();
+    insertOneByOneTable();
+    pickerDim = {{ cols: 0, rows: 0 }};
+  }}
+}});
 function insertOneByOneTable() {{
   closeAllMenus();
+  if ({table_verify_fail_js}) {{
+    return;
+  }}
   const idx = docState.tables.length + 1;
   docState.tables.push({{num: idx, rows: 1, cols: 1}});
   const tbl = document.createElement('table');
@@ -2477,6 +2517,21 @@ class _TestRequestHandler(BaseHTTPRequestHandler):
             self._send_html(MOCK_FORMS_HOME_HTML)
         elif self.path.startswith("/forms/signin"):
             self._send_html(LOGIN_HTML)
+        elif self.path.startswith("/api/github/releases/latest"):
+            import json as _rel_json
+
+            body_bytes = _rel_json.dumps(
+                {
+                    "tag_name": "v99.0.0",
+                    "html_url": "https://example.invalid/releases/v99.0.0",
+                    "body": "Mock release notes for offline update check.",
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body_bytes)))
+            self.end_headers()
+            self.wfile.write(body_bytes)
         elif self.path.startswith("/forms/d/mock-overlay-form-123/edit"):
             base_html = _render_mock_forms_modern_editor_html(self.server)  # type: ignore[arg-type]
             extra_overlays = """

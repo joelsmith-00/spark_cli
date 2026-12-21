@@ -105,6 +105,13 @@ def extract_domain(url: Optional[str]) -> str:
         return "general"
 
 
+def _is_loopback_url(url: Optional[str]) -> bool:
+    if not url:
+        return False
+    host = (urlparse(url).hostname or "").strip().lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
 def get_hints_for_task(
     task: str,
     url: Optional[str] = None,
@@ -114,6 +121,8 @@ def get_hints_for_task(
     k: int = 3,
 ) -> list[str]:
     """Query past_runs, site_memory, and recipes collections for relevant short hints."""
+    if store is None and _is_loopback_url(url):
+        return []
     domain = extract_domain(url)
     query = f"{task} {domain}".strip()
     try:
@@ -129,6 +138,9 @@ def get_hints_for_task(
         hints: list[str] = []
         for item in results:
             doc = (item.get("document") or "").replace("\n", " ").strip()
+            low_doc = doc.lower()
+            if "domain: 127.0.0.1" in low_doc or "domain: localhost" in low_doc or "site 127.0.0.1:" in low_doc or "site localhost:" in low_doc:
+                continue
             if doc and float(item.get("score", 0.0)) > 0.15:
                 hints.append(doc[:180])
         return hints[:k]
@@ -146,6 +158,8 @@ def record_successful_run_memory(
     store: Optional[RAGStore] = None,
 ) -> None:
     """Persist a redacted summary of a successful run to `past_runs` and `site_memory`."""
+    if store is None and _is_loopback_url(final_url):
+        return
     domain = extract_domain(final_url)
     steps_summary = " -> ".join(action_summaries[:12])
     safe_result = redact_prompt_secrets(result_text[:200])
