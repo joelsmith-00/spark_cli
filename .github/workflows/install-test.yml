@@ -55,4 +55,4 @@ jobs:
           spark selftest
 
       - name: Run targeted offline tests
-        run: pytest -q -m "not live" tests/test_installer.py tests/test_site.py tests/test_selftest.py tests/test_safety.py tests/test_workspace.py tests/test_repo_audit.py
+        run: pytest -q -m "not live" tests/test_installer.py tests/test_site.py tests/test_readme.py tests/test_deploy_docs.py tests/test_selftest.py tests/test_safety.py tests/test_workspace.py tests/test_repo_audit.py

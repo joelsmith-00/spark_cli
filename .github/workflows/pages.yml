@@ -29,6 +29,16 @@ jobs:
 
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Verify static site entrypoints
+        run: |
+          test -f site/index.html
+          test -f site/styles.css
+          test -f site/app.js
+          test -f site/config.js
+          test -f site/ai-prompt.txt
 
       - name: Upload site artifact
         uses: actions/upload-pages-artifact@v3
