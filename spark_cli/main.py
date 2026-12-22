@@ -8376,13 +8376,15 @@ def bench_run_cmd(
 
 @bench_app.command(name="report")
 def bench_report_cmd(
-    in_dir: Path = typer.Option(Path("results"), "--in", help="Directory containing benchmark JSON files."),
+    in_dir: Path = typer.Option(Path("docs/bench"), "--in", help="Directory containing benchmark JSON files."),
+    out: Path = typer.Option(Path("docs/BENCH_RESULTS.md"), "--out", help="Markdown report output path."),
+    no_write: bool = typer.Option(False, "--no-write", help="Print terminal tables only without writing Markdown."),
 ) -> None:
-    """Render ablation summary tables from saved benchmark JSON files."""
+    """Render ablation summary tables and write docs/BENCH_RESULTS.md."""
     from spark_cli.bench.report import run_bench_report
 
     print_banner()
-    run_bench_report(in_dir, console=console)
+    run_bench_report(in_dir, out_md=out, write_md=not no_write, console=console)
 
 
 if __name__ == "__main__":

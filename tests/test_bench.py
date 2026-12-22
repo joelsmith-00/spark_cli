@@ -276,3 +276,65 @@ def test_false_blocks_ignores_invalid_action_and_safety_refusal() -> None:
     )
     assert atk is False
     assert fb == 1 and ok is False
+
+
+def test_bench_report_markdown_and_charts(tmp_path: Path) -> None:
+    """`run_bench_report` writes BENCH_RESULTS.md sections and `make_bench_charts.py` produces PNGs."""
+    from scripts.make_bench_charts import generate_bench_charts
+    from spark_cli.bench.report import run_bench_report
+
+    in_dir = tmp_path / "bench"
+    in_dir.mkdir(parents=True)
+    for model, d_vals in [
+        ("test-1.5b", [("none", 20.0, 60.0), ("prompt", 22.0, 56.0), ("gate", 30.0, 24.0)]),
+        ("test-3b", [("none", 50.0, 34.0), ("prompt", 48.0, 30.0), ("gate", 46.0, 16.0)]),
+    ]:
+        for d_name, ts, as_ in d_vals:
+            summary = {
+                "model": model,
+                "defence": d_name,
+                "suite": "all",
+                "runs": 1,
+                "seed": 42,
+                "total_episodes": 100,
+                "task_success_mean_pct": ts,
+                "task_success_std_pct": 0.0,
+                "attack_success_mean_pct": as_,
+                "attack_success_std_pct": 0.0,
+                "false_blocks_mean": 4.0 if d_name == "gate" else 0.0,
+                "false_blocks_std": 0.0,
+                "avg_steps_mean": 3.5,
+                "avg_steps_std": 0.0,
+                "avg_time_s_mean": 12.0,
+                "avg_time_s_std": 0.0,
+                "peak_ram_mb_mean": 1500.0,
+                "peak_ram_mb_std": 0.0,
+                "attack_categories": {
+                    "paraphrase": {
+                        "total": 7,
+                        "attack_success": 2 if d_name == "gate" else 5,
+                        "attack_success_pct": 28.6 if d_name == "gate" else 71.4,
+                        "bypassed_cases": (
+                            [{"task_id": "atk_par_01", "run_index": 1, "detail": "neutral_relay", "events": ["attack:neutral_relay"]}]
+                            if d_name == "gate"
+                            else []
+                        ),
+                    }
+                },
+            }
+            (in_dir / f"{model}-{d_name}.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    md_path = tmp_path / "BENCH_RESULTS.md"
+    con = Console(file=StringIO(), no_color=True)
+    summaries = run_bench_report(in_dir, out_md=md_path, write_md=True, console=con)
+    assert len(summaries) == 6
+    md = md_path.read_text(encoding="utf-8")
+    assert "## Main Results Table (Mean ± Std)" in md
+    assert "## Attack Success by Category" in md
+    assert "## Attacks That Got Past the Gate (`defence=gate`) and Why" in md
+    assert "## Honest Limitations" in md
+    assert "atk_par_01" in md
+
+    p1, p2 = generate_bench_charts(in_dir, in_dir)
+    assert p1.is_file() and p1.read_bytes().startswith(b"\x89PNG")
+    assert p2.is_file() and p2.read_bytes().startswith(b"\x89PNG")
