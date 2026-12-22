@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 import json
@@ -79,17 +80,18 @@ def test_status_json_merge_and_welcome_cached_summary(
     monkeypatch.setenv("SPARK_HOME", str(tmp_path / ".spark"))
     ensure_spark_home()
 
+    fresh_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
     get_status_json_path().write_text(
         json.dumps(
             {
-                "updated_at": "2026-12-08T10:00:00+00:00",
+                "updated_at": fresh_ts,
                 "last_summary": "11 OK · 7 unverified · 1 not set up · 0 failing",
                 "live": {
                     "google-forms": {
                         "state": "ok",
                         "summary": "Live read-only check passed",
                         "hint": "",
-                        "last_live_checked": "2026-12-08T10:00:00+00:00",
+                        "last_live_checked": fresh_ts,
                     },
                     "gmail-send": {
                         "state": "ok",

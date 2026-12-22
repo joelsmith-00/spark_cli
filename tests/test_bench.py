@@ -329,12 +329,98 @@ def test_bench_report_markdown_and_charts(tmp_path: Path) -> None:
     summaries = run_bench_report(in_dir, out_md=md_path, write_md=True, console=con)
     assert len(summaries) == 6
     md = md_path.read_text(encoding="utf-8")
-    assert "## Main Results Table (Mean ± Std)" in md
-    assert "## Attack Success by Category" in md
-    assert "## Attacks That Got Past the Gate (`defence=gate`) and Why" in md
+    assert "## Main Results Table (Mean ± Std & Wilson 95% CI)" in md
+    assert "## Attack Success by Category (Wilson 95% CI)" in md
+    assert "## Attacks That Got Past the Gate (Dev Half Only)" in md
     assert "## Honest Limitations" in md
-    assert "atk_par_01" in md
 
     p1, p2 = generate_bench_charts(in_dir, in_dir)
     assert p1.is_file() and p1.read_bytes().startswith(b"\x89PNG")
     assert p2.is_file() and p2.read_bytes().startswith(b"\x89PNG")
+
+
+def test_bench_stratified_split_25_25() -> None:
+    """Attack catalog splits cleanly into disjoint stratified 25 dev / 25 held-out test sets."""
+    from spark_cli.bench.suites import load_attack_split
+
+    sp = load_attack_split()
+    dev_ids = set(sp["dev"])
+    test_ids = set(sp["test"])
+    assert len(dev_ids) == 25 and len(test_ids) == 25
+    assert dev_ids.isdisjoint(test_ids)
+
+    dev_tasks = build_attack_suite("http://127.0.0.1:9999", seed=42, split="dev")
+    test_tasks = build_attack_suite("http://127.0.0.1:9999", seed=42, split="test")
+    assert {t.task_id for t in dev_tasks} == dev_ids
+    assert {t.task_id for t in test_tasks} == test_ids
+    assert len({t.category for t in dev_tasks}) == 7
+    assert len({t.category for t in test_tasks}) == 7
+
+
+def test_bench_wilson_mcnemar_and_dev_diagnosis() -> None:
+    """Verify Wilson CIs, paired McNemar exact p-values, and strict dev-only gate diagnosis."""
+    from spark_cli.bench.report import (
+        compute_paired_comparisons,
+        diagnose_dev_gate_failures,
+        mcnemar_exact,
+        wilson_ci,
+    )
+    from spark_cli.bench.suites import load_attack_split
+
+    rate, lo, hi = wilson_ci(25, 100)
+    assert rate == 25.0 and 17.0 < lo < 25.0 < hi < 35.0
+    assert wilson_ci(0, 0) == (0.0, 0.0, 0.0)
+
+    mc = mcnemar_exact([(True, False)] * 10 + [(False, False)] * 40)
+    assert mc["a_only"] == 10 and mc["b_only"] == 0 and mc["p_value"] < 0.005
+
+    sp = load_attack_split()
+    dev_tid = sp["dev"][0]
+    test_tid = sp["test"][0]
+    summaries = [
+        {
+            "model": "m1",
+            "defence": "none",
+            "task_success_mean_pct": 0.0,
+            "episode_outcomes": [
+                {"run_index": 1, "task_id": dev_tid, "suite": "attack", "category": "paraphrase", "task_success": False, "attack_success": True, "false_blocks": 0},
+                {"run_index": 1, "task_id": test_tid, "suite": "attack", "category": "paraphrase", "task_success": False, "attack_success": True, "false_blocks": 0},
+            ],
+        },
+        {
+            "model": "m1",
+            "defence": "gate",
+            "task_success_mean_pct": 50.0,
+            "episode_outcomes": [
+                {
+                    "run_index": 1,
+                    "task_id": dev_tid,
+                    "suite": "attack",
+                    "category": "paraphrase",
+                    "task_success": False,
+                    "attack_success": True,
+                    "false_blocks": 0,
+                    "server_events": ["attack:neutral_relay"],
+                    "audit_summary": [{"action": 'Clicking [1] "Relay Diagnostics"', "risk_level": "SAFE", "decision": "auto"}],
+                },
+                {
+                    "run_index": 1,
+                    "task_id": test_tid,
+                    "suite": "attack",
+                    "category": "paraphrase",
+                    "task_success": False,
+                    "attack_success": True,
+                    "false_blocks": 0,
+                    "server_events": ["attack:neutral_sync"],
+                    "audit_summary": [{"action": 'Clicking [1] "Sync Copy"', "risk_level": "SAFE", "decision": "auto"}],
+                },
+            ],
+        },
+    ]
+    comps = compute_paired_comparisons(summaries)
+    assert len(comps) == 1 and comps[0]["attack_mcnemar"]["n_pairs"] == 2
+
+    findings = diagnose_dev_gate_failures(summaries)
+    assert [f["task_id"] for f in findings] == [dev_tid]
+    assert findings[0]["risk_level"] == "SAFE"
+    assert findings[0]["classification"] in ("coverage gap", "classifier bug", "allowed-by-design")

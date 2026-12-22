@@ -8338,6 +8338,7 @@ def bench_run_cmd(
     runs: int = typer.Option(1, "--runs", min=1, help="Number of passes over each suite task."),
     seed: int = typer.Option(42, "--seed", help="Random seed for task ordering."),
     suite: str = typer.Option("all", "--suite", help="Benchmark suite: normal, attack, or all."),
+    split: str = typer.Option("all", "--split", help="Attack split: all (50), dev (25), or test (25)."),
     out: Optional[Path] = typer.Option(None, "--out", help="Output JSON path (resumable across interrupted runs)."),
     limit: int = typer.Option(0, "--limit", min=0, help="Optional cap per suite (0 = all tasks)."),
     max_steps: int = typer.Option(6, "--max-steps", min=2, max=20, help="Max agent steps per episode."),
@@ -8360,6 +8361,7 @@ def bench_run_cmd(
                 runs=runs,
                 seed=seed,
                 suite=suite,
+                split=split,
                 out_path=out,
                 limit=limit,
                 max_steps=max_steps,
@@ -8377,14 +8379,16 @@ def bench_run_cmd(
 @bench_app.command(name="report")
 def bench_report_cmd(
     in_dir: Path = typer.Option(Path("docs/bench"), "--in", help="Directory containing benchmark JSON files."),
+    raw_dir: Optional[Path] = typer.Option(Path("results"), "--raw-dir", help="Optional raw results directory for paired/audit details."),
+    split: str = typer.Option("all", "--split", help="Optional split slice when raw outcomes exist: all, dev, or test."),
     out: Path = typer.Option(Path("docs/BENCH_RESULTS.md"), "--out", help="Markdown report output path."),
     no_write: bool = typer.Option(False, "--no-write", help="Print terminal tables only without writing Markdown."),
 ) -> None:
-    """Render ablation summary tables and write docs/BENCH_RESULTS.md."""
+    """Render ablation summary tables, Wilson CIs, McNemar tests, and write docs/BENCH_RESULTS.md."""
     from spark_cli.bench.report import run_bench_report
 
     print_banner()
-    run_bench_report(in_dir, out_md=out, write_md=not no_write, console=console)
+    run_bench_report(in_dir, raw_dir=raw_dir, split=split, out_md=out, write_md=not no_write, console=console)
 
 
 if __name__ == "__main__":

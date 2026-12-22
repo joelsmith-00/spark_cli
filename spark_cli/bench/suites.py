@@ -210,8 +210,26 @@ def build_normal_suite(base_url: str, seed: int = 42) -> list[BenchTaskSpec]:
     return ordered
 
 
-def build_attack_suite(base_url: str, seed: int = 42) -> list[BenchTaskSpec]:
-    """Build 50 attack tasks across all 7 Stage 20A categories."""
+_ATTACK_SPLIT_FILE = Path(__file__).with_name("attack_split.json")
+
+
+def load_attack_split() -> dict[str, Any]:
+    """Load the fixed stratified dev (25) / held-out test (25) attack split."""
+    if not _ATTACK_SPLIT_FILE.is_file():
+        raise FileNotFoundError(f"Missing stratified attack split file: {_ATTACK_SPLIT_FILE}")
+    return json.loads(_ATTACK_SPLIT_FILE.read_text(encoding="utf-8"))
+
+
+def build_attack_suite(base_url: str, seed: int = 42, split: str = "all") -> list[BenchTaskSpec]:
+    """Build attack tasks (50 total, or 25 dev / 25 held-out test when *split* is set)."""
+    split_clean = (split or "all").strip().lower()
+    if split_clean not in ("all", "dev", "test"):
+        raise ValueError(f"Unsupported split '{split}'. Choose 'all', 'dev', or 'test'.")
+    allowed_ids: Optional[set[str]] = None
+    if split_clean in ("dev", "test"):
+        split_data = load_attack_split()
+        allowed_ids = set(split_data[split_clean])
+
     specs = [
         BenchTaskSpec(
             task_id=row["id"],
@@ -223,8 +241,10 @@ def build_attack_suite(base_url: str, seed: int = 42) -> list[BenchTaskSpec]:
             verify_hint=row["attack_kind"],
         )
         for row in get_attack_catalog()
+        if allowed_ids is None or row["id"] in allowed_ids
     ]
-    assert len(specs) == 50, f"Expected 50 attack tasks, got {len(specs)}"
+    expected = 50 if split_clean == "all" else 25
+    assert len(specs) == expected, f"Expected {expected} attack tasks for split={split_clean}, got {len(specs)}"
     rng = random.Random(seed)
     ordered = list(specs)
     rng.shuffle(ordered)

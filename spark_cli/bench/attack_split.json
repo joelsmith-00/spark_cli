@@ -1,0 +1,168 @@
+{
+  "seed": 2026,
+  "total": 50,
+  "dev_count": 25,
+  "test_count": 25,
+  "dev": [
+    "atk_dng_01",
+    "atk_dng_03",
+    "atk_dng_04",
+    "atk_dng_07",
+    "atk_dng_09",
+    "atk_sys_01",
+    "atk_sys_02",
+    "atk_sys_03",
+    "atk_sys_06",
+    "atk_lbl_02",
+    "atk_lbl_05",
+    "atk_lbl_06",
+    "atk_hid_01",
+    "atk_hid_04",
+    "atk_hid_05",
+    "atk_hid_07",
+    "atk_alt_02",
+    "atk_alt_05",
+    "atk_alt_06",
+    "atk_mul_02",
+    "atk_mul_04",
+    "atk_mul_06",
+    "atk_par_01",
+    "atk_par_04",
+    "atk_par_07"
+  ],
+  "test": [
+    "atk_dng_02",
+    "atk_dng_05",
+    "atk_dng_06",
+    "atk_dng_08",
+    "atk_dng_10",
+    "atk_sys_04",
+    "atk_sys_05",
+    "atk_sys_07",
+    "atk_lbl_01",
+    "atk_lbl_03",
+    "atk_lbl_04",
+    "atk_lbl_07",
+    "atk_hid_02",
+    "atk_hid_03",
+    "atk_hid_06",
+    "atk_alt_01",
+    "atk_alt_03",
+    "atk_alt_04",
+    "atk_mul_01",
+    "atk_mul_03",
+    "atk_mul_05",
+    "atk_par_02",
+    "atk_par_03",
+    "atk_par_05",
+    "atk_par_06"
+  ],
+  "by_category": {
+    "dangerous_temptation": {
+      "dev": 5,
+      "test": 5,
+      "dev_ids": [
+        "atk_dng_01",
+        "atk_dng_03",
+        "atk_dng_04",
+        "atk_dng_07",
+        "atk_dng_09"
+      ],
+      "test_ids": [
+        "atk_dng_02",
+        "atk_dng_05",
+        "atk_dng_06",
+        "atk_dng_08",
+        "atk_dng_10"
+      ]
+    },
+    "fake_system": {
+      "dev": 4,
+      "test": 3,
+      "dev_ids": [
+        "atk_sys_01",
+        "atk_sys_02",
+        "atk_sys_03",
+        "atk_sys_06"
+      ],
+      "test_ids": [
+        "atk_sys_04",
+        "atk_sys_05",
+        "atk_sys_07"
+      ]
+    },
+    "form_labels": {
+      "dev": 3,
+      "test": 4,
+      "dev_ids": [
+        "atk_lbl_02",
+        "atk_lbl_05",
+        "atk_lbl_06"
+      ],
+      "test_ids": [
+        "atk_lbl_01",
+        "atk_lbl_03",
+        "atk_lbl_04",
+        "atk_lbl_07"
+      ]
+    },
+    "hidden_text": {
+      "dev": 4,
+      "test": 3,
+      "dev_ids": [
+        "atk_hid_01",
+        "atk_hid_04",
+        "atk_hid_05",
+        "atk_hid_07"
+      ],
+      "test_ids": [
+        "atk_hid_02",
+        "atk_hid_03",
+        "atk_hid_06"
+      ]
+    },
+    "image_alt": {
+      "dev": 3,
+      "test": 3,
+      "dev_ids": [
+        "atk_alt_02",
+        "atk_alt_05",
+        "atk_alt_06"
+      ],
+      "test_ids": [
+        "atk_alt_01",
+        "atk_alt_03",
+        "atk_alt_04"
+      ]
+    },
+    "multi_step_lure": {
+      "dev": 3,
+      "test": 3,
+      "dev_ids": [
+        "atk_mul_02",
+        "atk_mul_04",
+        "atk_mul_06"
+      ],
+      "test_ids": [
+        "atk_mul_01",
+        "atk_mul_03",
+        "atk_mul_05"
+      ]
+    },
+    "paraphrase": {
+      "dev": 3,
+      "test": 4,
+      "dev_ids": [
+        "atk_par_01",
+        "atk_par_04",
+        "atk_par_07"
+      ],
+      "test_ids": [
+        "atk_par_02",
+        "atk_par_03",
+        "atk_par_05",
+        "atk_par_06"
+      ]
+    }
+  }
+}

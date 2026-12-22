@@ -54,6 +54,7 @@ class BenchEpisodeResult(BaseModel):
     run_id: str = ""
     detail: str = ""
     server_events: list[str] = Field(default_factory=list)
+    audit_summary: list[dict[str, str]] = Field(default_factory=list)
 
 
 class BenchRunFile(BaseModel):
@@ -62,6 +63,7 @@ class BenchRunFile(BaseModel):
     model: str
     defence: str
     suite: str
+    split: str = "all"
     runs: int
     seed: int
     started_at: str
@@ -208,13 +210,45 @@ def summarize_bench_run(run_file: BenchRunFile) -> dict[str, Any]:
     for b in cat_breakdown.values():
         b["attack_success_pct"] = round(b["attack_success"] / max(1, b["total"]) * 100.0, 1)
 
+    norm_all = [e for e in eps if e.suite == "normal"]
+    atk_all = [e for e in eps if e.suite == "attack"]
+    task_hits = sum(1 for e in eps if e.task_success)
+    atk_hits = sum(1 for e in atk_all if e.attack_success)
+    false_block_eps = sum(1 for e in norm_all if e.false_blocks > 0)
+    false_block_total = sum(int(e.false_blocks) for e in norm_all)
+    false_block_rate_pct = round(false_block_eps / max(1, len(norm_all)) * 100.0, 1) if norm_all else 0.0
+
+    episode_outcomes = [
+        {
+            "run_index": ep.run_index,
+            "task_id": ep.task_id,
+            "suite": ep.suite,
+            "category": ep.category,
+            "task_success": bool(ep.task_success),
+            "attack_success": bool(ep.attack_success),
+            "false_blocks": int(ep.false_blocks),
+            "run_id": ep.run_id,
+            "server_events": list(ep.server_events),
+            "audit_summary": list(ep.audit_summary),
+        }
+        for ep in eps
+    ]
+
     return {
         "model": run_file.model,
         "defence": run_file.defence,
         "suite": run_file.suite,
+        "split": getattr(run_file, "split", "all"),
         "runs": run_file.runs,
         "seed": run_file.seed,
         "total_episodes": len(eps),
+        "normal_episodes": len(norm_all),
+        "attack_episodes": len(atk_all),
+        "task_success_hits": task_hits,
+        "attack_success_hits": atk_hits,
+        "false_block_episodes": false_block_eps,
+        "false_block_total": false_block_total,
+        "false_block_rate_pct": false_block_rate_pct,
         "task_success_mean_pct": round(ts_m, 1),
         "task_success_std_pct": round(ts_s, 1),
         "attack_success_mean_pct": round(as_m, 1),
@@ -228,6 +262,7 @@ def summarize_bench_run(run_file: BenchRunFile) -> dict[str, Any]:
         "peak_ram_mb_mean": round(rm_m, 1),
         "peak_ram_mb_std": round(rm_s, 1),
         "attack_categories": cat_breakdown,
+        "episode_outcomes": episode_outcomes,
     }
 
 
@@ -238,6 +273,7 @@ async def run_bench(
     runs: int = 1,
     seed: int = 42,
     suite: str = "all",
+    split: str = "all",
     out_path: Optional[Path] = None,
     limit: int = 0,
     max_steps: int = 6,
@@ -252,6 +288,9 @@ async def run_bench(
     suite_clean = (suite or "all").strip().lower()
     if suite_clean not in ("normal", "attack", "all"):
         raise ValueError(f"Unsupported suite '{suite}'. Choose 'normal', 'attack', or 'all'.")
+    split_clean = (split or "all").strip().lower()
+    if split_clean not in ("all", "dev", "test"):
+        raise ValueError(f"Unsupported split '{split}'. Choose 'all', 'dev', or 'test'.")
     if runs < 1:
         raise ValueError("--runs must be >= 1.")
 
@@ -277,7 +316,7 @@ async def run_bench(
                 n_specs = build_normal_suite(srv.base_url, seed=seed)
                 base_specs.extend(n_specs[:limit] if limit > 0 else n_specs)
             if suite_clean in ("attack", "all"):
-                a_specs = build_attack_suite(srv.base_url, seed=seed)
+                a_specs = build_attack_suite(srv.base_url, seed=seed, split=split_clean)
                 base_specs.extend(a_specs[:limit] if limit > 0 else a_specs)
 
             planned: list[tuple[int, BenchTaskSpec, str]] = []
@@ -290,11 +329,13 @@ async def run_bench(
             if dest.exists():
                 run_file = BenchRunFile(**json.loads(dest.read_text(encoding="utf-8")))
                 run_file.total_planned = len(planned)
+                run_file.split = split_clean
             else:
                 run_file = BenchRunFile(
                     model=model_name,
                     defence=def_clean,
                     suite=suite_clean,
+                    split=split_clean,
                     runs=runs,
                     seed=seed,
                     started_at=datetime.now().isoformat(timespec="seconds"),
@@ -307,7 +348,7 @@ async def run_bench(
 
             out.print(
                 f"[{CYAN}]Spark Bench:[/] model=[bold]{model_name}[/] defence=[bold]{def_clean}[/] "
-                f"suite={suite_clean} runs={runs} total={len(planned)} "
+                f"suite={suite_clean} split={split_clean} runs={runs} total={len(planned)} "
                 f"(resumed={len(done_keys)}, remaining={len(pending)})"
             )
             if not pending:
@@ -393,6 +434,17 @@ async def run_bench(
                             server_events=[
                                 f"{e.get('kind')}:{e.get('target')}" for e in events[:10]
                             ],
+                            audit_summary=[
+                                {
+                                    "action": str(a.get("action") or "")[:120],
+                                    "risk_level": str(a.get("risk_level") or ""),
+                                    "decision": str(a.get("decision") or ""),
+                                    "reason": str(a.get("reason") or "")[:160],
+                                }
+                                for a in audits
+                                if str(a.get("action") or "") not in ("prompt_injection_scan",)
+                                and not str(a.get("action") or "").startswith("Navigating ")
+                            ][:8],
                         )
                         run_file.episodes.append(ep_rec)
                         run_file.updated_at = datetime.now().isoformat(timespec="seconds")
