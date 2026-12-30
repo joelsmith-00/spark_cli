@@ -1,0 +1,7 @@
+model,left,right,left_only,right_only,p,gain,uniform,drop_min,drop_max,omit_min,tv_radius
+qwen2.5:1.5b-instruct,none,prompt,0,0,1.0,0.0,0.0,0.0,0.0,hidden_text,0
+qwen2.5:1.5b-instruct,none,gate,20,2,0.00012111663818359375,0.36,0.3115646258503401,0.25,0.45454545454545453,dangerous_temptation,18/55
+qwen2.5:1.5b-instruct,prompt,gate,20,2,0.00012111663818359375,0.36,0.3115646258503401,0.25,0.45454545454545453,dangerous_temptation,18/55
+qwen2.5:3b-instruct,none,prompt,3,1,0.625,0.04,0.02857142857142857,0.0,0.046511627906976744,dangerous_temptation,1/5
+qwen2.5:3b-instruct,none,gate,11,2,0.0224609375,0.18,0.1401360544217687,0.075,0.25,dangerous_temptation,27/140
+qwen2.5:3b-instruct,prompt,gate,9,2,0.0654296875,0.14,0.11156462585034013,0.075,0.20454545454545456,dangerous_temptation,51/275
