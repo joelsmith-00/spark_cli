@@ -1467,7 +1467,7 @@ def setup_cmd(
 
 
 @models_app.callback(invoke_without_command=True)
-def list_models_cmd(ctx: Optional[typer.Context] = None) -> None:
+def list_models_cmd(ctx: typer.Context = None) -> None:
     """List installed local models and indicate which is active."""
     if ctx is not None and ctx.invoked_subcommand is not None:
         return
@@ -1855,7 +1855,7 @@ def ask_cmd(
 
 
 @config_app.callback(invoke_without_command=True)
-def show_config_callback(ctx: Optional[typer.Context] = None) -> None:
+def show_config_callback(ctx: typer.Context = None) -> None:
     """Show current settings if no subcommand is passed."""
     if ctx is not None and ctx.invoked_subcommand is not None:
         return
@@ -2150,7 +2150,7 @@ def _format_size(num_bytes: int) -> str:
 
 
 @profiles_app.callback(invoke_without_command=True)
-def list_profiles_cmd(ctx: Optional[typer.Context] = None) -> None:
+def list_profiles_cmd(ctx: typer.Context = None) -> None:
     """List saved browser profiles with disk size and last-used timestamp."""
     if ctx is not None and ctx.invoked_subcommand is not None:
         return
@@ -2663,7 +2663,7 @@ def playground_cmd(
 
 @runs_app.callback(invoke_without_command=True)
 def list_runs_cmd(
-    ctx: Optional[typer.Context] = None,
+    ctx: typer.Context = None,
     success: Optional[bool] = typer.Option(
         None,
         "--success/--failed",

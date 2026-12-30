@@ -8,8 +8,9 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Optional
-import chromadb
-from chromadb.api.models.Collection import Collection
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from chromadb.api.models.Collection import Collection
 
 from spark_cli.config import get_spark_home
 
@@ -30,6 +31,8 @@ class RAGStore:
         Args:
             persist_dir: Optional directory path. Defaults to ~/.spark/rag.
         """
+        import chromadb
+
         self.persist_dir = persist_dir or (get_spark_home() / "rag")
         self.persist_dir.mkdir(parents=True, exist_ok=True)
         self.client = chromadb.PersistentClient(path=str(self.persist_dir))
